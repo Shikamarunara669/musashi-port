@@ -3208,7 +3208,8 @@ void PS2Runtime::run()
         PaceDisplay();
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
-        s_frameGen = ps2xov::g_set.frameGen && ps2xfg::screenFast();
+        s_frameGen = ps2xov::g_set.frameGen && ps2xfg::possible();
+        ps2xov::holdVsync(s_frameGen && !ps2xfg::screenFast());
         const bool pushFrame = s_frameGen && s_newDisplayFrame;
         if (pushFrame) // the last picture becomes the older one of the pair
             std::swap(frameTex, prevTex);
@@ -3224,6 +3225,7 @@ void PS2Runtime::run()
                 ps2xov::frame(m_memory.getRDRAM(), m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0ull);
                 EndDrawing();
                 ++s_generated;
+                ++ps2xov::g_generatedFrames;
                 // The game's own picture half a frame later.
                 std::this_thread::sleep_until(t0 + std::chrono::microseconds(7800));
             }

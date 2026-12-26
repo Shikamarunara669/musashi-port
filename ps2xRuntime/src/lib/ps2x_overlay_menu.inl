@@ -289,12 +289,21 @@ namespace ps2xov
                      GetScreenWidth(), GetScreenHeight(), GetRenderWidth(), GetRenderHeight());
     }
 
+    static bool g_vsyncHeld = false;        // frame generation on a slow screen: V-Sync stays off meanwhile
+    static uint64_t g_generatedFrames = 0u; // pictures made by frame generation and shown (ps2_runtime.cpp counts)
     static void applyVsync(bool on)
     {
-        if (on)
+        if (on && !g_vsyncHeld)
             SetWindowState(FLAG_VSYNC_HINT);
         else
             ClearWindowState(FLAG_VSYNC_HINT);
+    }
+    static void holdVsync(bool hold)
+    {
+        if (hold == g_vsyncHeld)
+            return;
+        g_vsyncHeld = hold;
+        applyVsync(g_set.vsync);
     }
 
     // ---------------------------------------------------------------- drawing helpers
@@ -1135,8 +1144,8 @@ void main()
         case I_HUD: hint = "Health dials and radar"; break;
         case I_BLUR: hint = "Off: no ghost images"; break;
         case I_VSYNC: hint = "On avoids tearing"; break;
-        case I_FGEN: hint = ps2xfg::screenFast() ? "Smoother; controls half a frame later" : "No effect on this 60 Hz screen"; break;
-        case I_FPS: hint = "Shows game and display frame rates"; break;
+        case I_FGEN: hint = ps2xfg::screenFast() ? "Smoother; controls half a frame later" : ps2xfg::possible() ? "This screen is too slow to show them all" : "No effect on this 60 Hz screen"; break;
+        case I_FPS: hint = "Frame rates: game, generated, display"; break;
         case I_APPLY: hint = dirty ? "Apply and save the changes" : "Nothing to apply"; break;
         case I_BACK: hint = dirty ? "Leave without applying the changes" : "Back to the game"; break;
         default: break;
@@ -1376,10 +1385,16 @@ void main()
     {
         static double t0 = GetTime();
         static uint64_t v0 = vsyncTick;
-        static float gameFps = 0.0f;
+        static float gameFps = 0.0f, shownFps = 0.0f, madeFps = 0.0f;
+        static uint64_t shown = 0u, made0 = 0u; // this runs once for every picture put on the screen
+        ++shown;
         const double now = GetTime();
         if (now - t0 >= 0.5)
         {
+            shownFps = static_cast<float>(shown / (now - t0));
+            madeFps = static_cast<float>((g_generatedFrames - made0) / (now - t0));
+            shown = 0u;
+            made0 = g_generatedFrames;
             gameFps = static_cast<float>((vsyncTick - v0) / (now - t0));
             t0 = now;
             v0 = vsyncTick;
@@ -1387,8 +1402,11 @@ void main()
         const float H = static_cast<float>(GetScreenHeight());
         const float u = std::max(8.0f, H / 30.0f);
         ensureFonts(static_cast<int>(u * 1.1f));
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "Game %.0f   Display %d", gameFps, GetFPS());
+        char buf[96];
+        if (g_set.frameGen)
+            std::snprintf(buf, sizeof(buf), "Game %.0f   Generated %.0f   Display %.0f", gameFps, madeFps, shownFps);
+        else
+            std::snprintf(buf, sizeof(buf), "Game %.0f   Display %.0f", gameFps, shownFps);
         const float fs = u * 0.75f;
         const Vector2 m = MeasureTextEx(g_fonts.body, buf, fs, 1.0f);
         DrawRectangleRounded(Rectangle{u * 0.5f, u * 0.5f, m.x + u, m.y + u * 0.4f}, 0.4f, 8, Color{0, 0, 0, 150});

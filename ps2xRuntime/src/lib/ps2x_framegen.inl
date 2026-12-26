@@ -230,4 +230,14 @@ namespace ps2xfg
         static const bool force = std::getenv("PS2X_FG_FORCE") != nullptr;
         return force || GetMonitorRefreshRate(GetCurrentMonitor()) >= 90;
     }
+    // On a slower screen it can still run on Windows and Linux, without V-Sync (which would hold the game at half speed);
+    // the screen then leaves out about half of the pictures.
+    static bool possible()
+    {
+#if defined(__APPLE__)
+        return screenFast();
+#else
+        return true;
+#endif
+    }
 }

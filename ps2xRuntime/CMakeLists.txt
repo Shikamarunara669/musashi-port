@@ -517,6 +517,9 @@ target_sources(ps2_runtime PRIVATE src/lib/gs/gs_vk_raster.cpp src/lib/gs/gs_pgs
 # PS2X_GS_PGS=1 at run time. Built only if its checkout (with the Granite submodule) is present.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/parallel-gs/Granite/CMakeLists.txt)
     set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
+    if(MSVC AND NOT CMAKE_MSVC_RUNTIME_LIBRARY) # paraLLEl-GS picks the static runtime by itself; everything else uses the DLL one
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
     add_subdirectory(third_party/parallel-gs ${CMAKE_BINARY_DIR}/parallel-gs EXCLUDE_FROM_ALL)
     target_link_libraries(ps2_runtime PRIVATE parallel-gs)
     target_compile_definitions(ps2_runtime PRIVATE PS2X_WITH_PARALLEL_GS=1)

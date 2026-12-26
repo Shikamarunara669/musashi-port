@@ -2,7 +2,8 @@
 import glob,os,json; from look import *; from concurrent.futures import ProcessPoolExecutor
 UP='/mnt/user-data/uploads/Musashi Windows/textures-ai/results/'; O='/home/claude/ai/done/'; os.makedirs(O,exist_ok=True)
 par=json.load(open('parents.json'))
-REJECT={IDX[k] for k in (2,3,4,578,1296,1326)}
+REJECT={IDX[k] for k in (2,3,4,578,1296,1326,62,375,169,304,372,551,571,1199)}
+SOFT={IDX[k]:.45 for k in (121,142,561)}  # plain surfaces: only half of the new detail
 def src(t): i,a=T.load(D+t+'.tex'); return P.clean(a)
 def one(job):
     z,t=job; png=zipfile.ZipFile(z).read(t+'.png'); new,old,rgb,info=finish(t,png)
@@ -35,7 +36,12 @@ if __name__=='__main__':
         if im is None:
             if not os.path.exists(r): continue
             im=cv2.imread(r,-1)
+        if t in SOFT:
+            i,a=T.load(D+t+'.tex'); c=P.clean(a); o=cv2.cvtColor(cv2.imread(C+t+'.png',-1),cv2.COLOR_BGRA2RGBA); o=P.tame(i,c,P.detail(i,c,P.dust(c[...,3],o)))
+            im[...,:3]=(im[...,:3]*SOFT[t]+cv2.cvtColor(o[...,:3],cv2.COLOR_RGB2BGR)*(1-SOFT[t])).round()
         cv2.imwrite(O+t+'.png',im)
+    for t in REJECT:
+        if os.path.exists(O+t+'.png'): os.remove(O+t+'.png')
     print(len(jobs),'new;',len(log),'total')
 def contact(ids,out,cell=300,n=6):
     W=[]

@@ -3,13 +3,13 @@ from prep import *
 def pad(w,h): return max(4,w//PAD),max(4,h//PAD)
 C='/home/claude/tex/cache/'
 def firm(fl,g):
-    # the shift is only known where there are edges; it spreads smoothly from there
-    x,y=cv2.Sobel(g,cv2.CV_32F,1,0),cv2.Sobel(g,cv2.CV_32F,0,1); out=np.zeros_like(fl)
+    # shifts of more than 1.6 source pixels are mismatches between look-alike lines
+    x,y=cv2.Sobel(g,cv2.CV_32F,1,0),cv2.Sobel(g,cv2.CV_32F,0,1); out=np.zeros_like(fl); ok=(np.abs(fl).max(2)<6.5).astype(np.float32)
     for k,d in ((0,x),(1,y)):
-        w=np.minimum(d*d,3000)+1e-3; num=0; den=0
-        for sg,f in ((8,1),(30,.05),(90,.002)): num=num+f*cv2.GaussianBlur(fl[...,k]*w,(0,0),sg); den=den+f*cv2.GaussianBlur(w,(0,0),sg)
+        w=np.minimum(d*d,3000)*ok+1e-3; num=0; den=.02
+        for sg,f in ((14,1),(40,.05),(110,.002)): num=num+f*cv2.GaussianBlur(fl[...,k]*ok*w,(0,0),sg); den=den+f*cv2.GaussianBlur(w,(0,0),sg)
         out[...,k]=num/den
-    return cv2.GaussianBlur(out,(0,0),5)
+    return cv2.GaussianBlur(out,(0,0),8)
 def finish(tid,png,dbg=False):
     i,a=T.load(D+tid+'.tex'); c=P.clean(a); rgb=c[...,:3]; h,w=rgb.shape[:2]; tx,ty=wrapmodes(i,rgb); pw,ph=pad(w,h)
     r=cv2.cvtColor(cv2.imdecode(np.frombuffer(png,np.uint8),1),cv2.COLOR_BGR2RGB)

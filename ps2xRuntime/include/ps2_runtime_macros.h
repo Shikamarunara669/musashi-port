@@ -14,6 +14,28 @@
 
 #include "ps2_runtime.h"
 
+// Float to integer saturates on the PS2 (and on ARM); x86 gives 0x80000000 for everything out of range instead.
+static inline int32_t Ps2FloatToI32(float v)
+{
+    if (v >= 2147483648.0f)
+        return INT32_MAX;
+    if (v < -2147483648.0f)
+        return INT32_MIN;
+    if (v != v)
+        return (std::bit_cast<uint32_t>(v) >> 31) ? INT32_MIN : INT32_MAX; // no NaN on the PS2: a very large number
+    return static_cast<int32_t>(v);
+}
+#if !defined(USE_SSE2NEON)
+static inline __m128i Ps2CvttpsSaturate(__m128 v)
+{
+    const __m128i raw = _mm_cvttps_epi32(v); // 0x80000000 where out of range
+    const __m128 tooBig = _mm_or_ps(_mm_cmpge_ps(v, _mm_set1_ps(2147483648.0f)),
+                                    _mm_andnot_ps(_mm_castsi128_ps(_mm_srai_epi32(_mm_castps_si128(v), 31)), _mm_cmpunord_ps(v, v)));
+    return _mm_xor_si128(raw, _mm_castps_si128(tooBig)); // 0x7FFFFFFF for large positive values
+}
+#define _mm_cvttps_epi32(v) Ps2CvttpsSaturate(v) // the recompiled code calls it by this name
+#endif
+
 static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
 {
     switch (index & 3)
@@ -938,13 +960,13 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_TRUNC_L_S(a) ((int64_t)(float)(a))
 #define FPU_CEIL_L_S(a) ((int64_t)ceilf((float)(a)))
 #define FPU_FLOOR_L_S(a) ((int64_t)floorf((float)(a)))
-#define FPU_ROUND_W_S(a) ((int32_t)nearbyintf((float)(a)))
-#define FPU_TRUNC_W_S(a) ((int32_t)(float)(a))
-#define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
-#define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
+#define FPU_ROUND_W_S(a) Ps2FloatToI32(nearbyintf((float)(a)))
+#define FPU_TRUNC_W_S(a) Ps2FloatToI32((float)(a))
+#define FPU_CEIL_W_S(a) Ps2FloatToI32(ceilf((float)(a)))
+#define FPU_FLOOR_W_S(a) Ps2FloatToI32(floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+#define FPU_CVT_W_S(a) Ps2FloatToI32(nearbyintf((float)(a)))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))

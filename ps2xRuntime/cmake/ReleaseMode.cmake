@@ -6,7 +6,22 @@ check_ipo_supported(RESULT IPO_SUPPORTED OUTPUT IPO_ERROR)
 
 function(EnableFastReleaseMode TargetName)
     message("> Enabling optimization for: ${TargetName}")
-    if(MSVC)
+    if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        # clang-cl. No fast math: the VU/FPU code depends on exact results, NaN tests and the rounding mode.
+        target_compile_options(${TargetName} PRIVATE
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:Release>:/Gy>
+            $<$<CONFIG:Release>:/Gw>
+            $<$<CONFIG:Release>:/GS->
+            $<$<CONFIG:Release>:/fp:precise>
+            $<$<CONFIG:Release>:/clang:-ffp-contract=off>
+            $<$<CONFIG:Release>:/arch:AVX2>
+        )
+        get_target_property(_ps2x_type ${TargetName} TYPE)
+        if(_ps2x_type STREQUAL "EXECUTABLE")
+            target_link_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+        endif()
+    elseif(MSVC)
         target_compile_options(${TargetName} PRIVATE
             $<$<CONFIG:Release>:
                 /O2 # speed

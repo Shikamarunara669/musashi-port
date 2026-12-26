@@ -607,6 +607,8 @@ endif()
 # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
 if(MSVC)
     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
+    # Recompiled code nests deeply; Windows threads get 1 MB of stack by default (8 MB on macOS and Linux).
+    target_link_options(ps2EntryRunner PRIVATE "/STACK:33554432")
 endif()
 
 # Vita: Work around for GCC 10's LTO plugin

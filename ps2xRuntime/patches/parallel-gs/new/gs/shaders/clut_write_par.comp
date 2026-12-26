@@ -1,0 +1,181 @@
+#version 450
+
+// SPDX-FileCopyrightText: 2024 Arntzen Software AS
+// SPDX-FileContributor: Hans-Kristian Arntzen
+// SPDX-FileContributor: Runar Heyer
+// SPDX-License-Identifier: LGPL-3.0+
+
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint VRAM_MASK = 4 * 1024 * 1024 - 1;
+
+#include "swizzle_utils.h"
+#include "data_structures.h"
+
+layout(std430, set = 0, binding = 0) readonly buffer VRAM32
+{
+	uint data[];
+} vram32;
+
+layout(std430, set = 0, binding = 0) readonly buffer VRAM16
+{
+	uint16_t data[];
+} vram16;
+
+layout(std140, set = 0, binding = 1) uniform CLUTDesc
+{
+	CLUTDescriptor data[1024];
+} cluts;
+
+layout(std430, set = 0, binding = BINDING_CLUT) buffer CLUT16
+{
+	uint16_t data[];
+} clut16;
+
+layout(push_constant) uniform Registers
+{
+	uint clut_count;
+	uint read_index;
+	uint wg_offset;
+} registers;
+
+
+const uint PGS_CLUT_SIZE_16 = PGS_CLUT_SIZE / 2;
+
+// Parallel variant: one workgroup per CLUT instance in the batch.
+// Each invocation owns CLUT halfword positions p = t and p = t + 256 and finds the
+// latest upload in [0, i] that writes p; this matches the serial chained semantics.
+
+bool find_lane(CLUTDescriptor clut, uint p, out uint lane, out bool hi)
+{
+	bool index4 = clut.tex_format == PSMT4 || clut.tex_format == PSMT4HH || clut.tex_format == PSMT4HL;
+	uint limit;
+	if (index4)
+		limit = 16u;
+	else if (clut.csm == 0)
+	{
+		uint csa_count = clut.format == PSMCT32 ? 16u : 32u;
+		uint active_csa = csa_count - clut.csa;
+		limit = active_csa * 16u;
+	}
+	else
+		limit = 0xffffffffu;
+
+	uint base = clut.csa * 16u;
+	if (p >= base)
+	{
+		uint l = p - base;
+		if (l < 256u && l < limit)
+		{
+			lane = l;
+			hi = false;
+			return true;
+		}
+	}
+
+	if (clut.format == PSMCT32 && p >= base + 256u)
+	{
+		uint l = p - base - 256u;
+		if (l < 256u && l < limit)
+		{
+			lane = l;
+			hi = true;
+			return true;
+		}
+	}
+
+	lane = 0u;
+	hi = false;
+	return false;
+}
+
+uint read_lane_value(CLUTDescriptor clut, uint lane, bool hi)
+{
+	bool index4 = clut.tex_format == PSMT4 || clut.tex_format == PSMT4HH || clut.tex_format == PSMT4HL;
+	uint read_coord = lane;
+	if (!index4 && clut.csm == 0)
+		read_coord += clut.csa * 16u;
+
+	uvec2 coord;
+	if (clut.csm != 0)
+	{
+		coord.x = uint(float(read_coord) * clut.csm2_x_scale + 1.0 / 256.0) + clut.csm2_x_bias + bitfieldExtract(clut.co_uv, 0, 16) * 16;
+		coord.y = bitfieldExtract(clut.co_uv, 16, 16);
+	}
+	else
+	{
+		coord.x = bitfieldExtract(read_coord, 0, 3);
+		coord.y = bitfieldExtract(read_coord, 3, 1);
+		coord.x = bitfieldInsert(coord.x, bitfieldExtract(read_coord, 4, 1), 3, 1);
+		coord.y = bitfieldInsert(coord.y, bitfieldExtract(read_coord, 5, 3), 1, 3);
+	}
+
+	if (clut.format == PSMCT32)
+	{
+		uint vram_addr = swizzle_PS2(coord.x, coord.y, clut.base_pointer, clut.cbw, PSMCT32, VRAM_MASK);
+		uint vram_data = vram32.data[vram_addr];
+		if (clut.csm1_mask != 0u)
+		{
+			coord.x = bitfieldExtract(read_coord, 0, 3);
+			coord.y = bitfieldExtract(read_coord, 3, 1);
+			coord.x = bitfieldInsert(coord.x, bitfieldExtract(read_coord, 4, 1), 3, 1);
+			coord.y = bitfieldInsert(coord.y, bitfieldExtract(read_coord, 5, 3), 1, 3);
+			vram_addr = swizzle_PS2(coord.x, coord.y, clut.csm1_reference_base, 0, PSMCT32, VRAM_MASK);
+			uint csm1_data = vram32.data[vram_addr];
+			vram_data = (vram_data & ~clut.csm1_mask) | (csm1_data & clut.csm1_mask);
+		}
+		return hi ? bitfieldExtract(vram_data, 16, 16) : bitfieldExtract(vram_data, 0, 16);
+	}
+	else
+	{
+		uint vram_addr = swizzle_PS2(coord.x, coord.y, clut.base_pointer, clut.cbw, clut.format, VRAM_MASK);
+		return uint(vram16.data[vram_addr]);
+	}
+}
+
+// instance field: bits 0-9 instance, bits 10-11 chain kind, bits 12-23 chain value.
+// kind 0: continue with previous upload in batch; 1: continue at batch index (value);
+// kind 2: read external instance (value); 3: start from zero.
+uint resolve_position(uint local_index, uint p)
+{
+	int j = int(local_index);
+	for (int guard = 0; guard < 1024; guard++)
+	{
+		CLUTDescriptor clut = cluts.data[uint(j) + registers.wg_offset];
+		uint lane;
+		bool hi;
+		if (find_lane(clut, p, lane, hi))
+			return read_lane_value(clut, lane, hi);
+
+		uint kind = bitfieldExtract(clut.instance, 10, 2);
+		uint value = bitfieldExtract(clut.instance, 12, 12);
+		if (kind == 0u)
+		{
+			if (j == 0)
+				return 0u;
+			j--;
+		}
+		else if (kind == 1u)
+			j = int(value);
+		else if (kind == 2u)
+			return uint(clut16.data[value * PGS_CLUT_SIZE_16 + p]);
+		else
+			return 0u;
+	}
+	return 0u;
+}
+
+void main()
+{
+	uint local_index = gl_WorkGroupID.x;
+	if (local_index >= registers.clut_count)
+		return;
+
+	CLUTDescriptor self = cluts.data[local_index + registers.wg_offset];
+	uint t = gl_LocalInvocationIndex;
+	uint v0 = resolve_position(local_index, t);
+	uint v1 = resolve_position(local_index, t + 256u);
+	uint inst = bitfieldExtract(self.instance, 0, 10);
+	clut16.data[t + inst * PGS_CLUT_SIZE_16] = uint16_t(v0);
+	clut16.data[t + 256u + inst * PGS_CLUT_SIZE_16] = uint16_t(v1);
+}

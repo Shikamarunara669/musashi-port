@@ -509,10 +509,37 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+# GS rasterization on the GPU: Vulkan compute (gs_vk_raster.cpp; MoltenVK on macOS), off unless PS2X_GS_GPU=1.
+# The Vulkan library is loaded at run time, so there is nothing to link; the headers are vendored.
+target_sources(ps2_runtime PRIVATE src/lib/gs/gs_vk_raster.cpp src/lib/gs/gs_pgs_bridge.cpp)
+
+# paraLLEl-GS (third_party/parallel-gs, LGPLv3+, Vulkan compute GS emulation; MoltenVK on macOS). Used when
+# PS2X_GS_PGS=1 at run time. Built only if its checkout (with the Granite submodule) is present.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/parallel-gs/Granite/CMakeLists.txt)
+    set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/parallel-gs ${CMAKE_BINARY_DIR}/parallel-gs EXCLUDE_FROM_ALL)
+    target_link_libraries(ps2_runtime PRIVATE parallel-gs)
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_WITH_PARALLEL_GS=1)
+    message(STATUS "paraLLEl-GS: enabled (PS2X_GS_PGS=1 to use)")
+else()
+    message(STATUS "paraLLEl-GS: not found in third_party/parallel-gs")
+endif()
+# Only for gs_vk_raster.cpp: paraLLEl-GS's Granite brings newer Vulkan headers of its own.
+set_source_files_properties(src/lib/gs/gs_vk_raster.cpp PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan/include)
+target_link_libraries(ps2_runtime PUBLIC ${CMAKE_DL_LIBS})
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime
 )
+
+# Recompiled code modules (DLLs) of a game, one source each (Musashi: console/tools/dll_build.py). A library of their own:
+# adding files to src/runner would reshuffle its unity batches and rebuild the whole game.
+file(GLOB PS2X_DLL_SRC_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/dlls/*.cpp")
+if(PS2X_DLL_SRC_FILES)
+    add_library(ps2x_game_dlls STATIC ${PS2X_DLL_SRC_FILES})
+    target_link_libraries(ps2x_game_dlls PRIVATE ps2_runtime)
+    target_link_libraries(ps2EntryRunner PRIVATE ps2x_game_dlls)
+endif()
 
 if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE
@@ -559,6 +586,9 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     EnableFastReleaseMode(ps2_runtime)
     EnableFastReleaseMode(ps2EntryRunner)
+    if(TARGET ps2x_game_dlls)
+        EnableFastReleaseMode(ps2x_game_dlls)
+    endif()
 
     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
         if(MSVC)

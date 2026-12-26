@@ -1,0 +1,1968 @@
+// ps2x_overlay_menu.inl - display settings overlay drawn by the port over the game (included by ps2_runtime.cpp).
+//
+// Opens from the title screen and the pause menu (a game override says when: g_ps2xOverlayAllowedFn), with
+// SELECT on a pad or Tab on the keyboard; F2 opens it anywhere. While it is open the game gets a released pad
+// (ps2_pad.cpp checks g_ps2xOverlayOpen). Settings are kept in ps2x_settings.ini next to the runner executable.
+//
+// Settings: display mode (windowed / fullscreen / borderless), resolution (common modes up to 3840x2160 that
+// fit the monitor), internal resolution (native or 2x, paraLLEl-GS high-resolution scanout from 4x SSAA),
+// anti-aliasing (SSAA 2x..16x), aspect ratio, image filter, V-Sync and an FPS counter.
+
+#include "ps2x_overlay_fonts.inl"
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+#if defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+
+// Shared with ps2_pad.cpp (released pad while the menu is open), game_overrides.cpp (when the prompt is shown)
+// and gs_pgs_bridge.cpp (super sampling and high-resolution scanout).
+extern "C" void rlDrawRenderBatchActive(void); // rlgl (part of raylib)
+extern std::atomic<const char *> g_ps2xEeHostWait; // ps2_memory.cpp
+extern std::atomic<const char *> g_ps2xPgsWhere;
+
+std::atomic<bool> g_ps2xOverlayOpen{false};
+std::atomic<bool> g_ps2xOverlayPromptVisible{false};
+std::atomic<bool (*)(const uint8_t *)> g_ps2xOverlayAllowedFn{nullptr};
+std::atomic<int> g_ps2xPgsSuperSampling{1};
+std::atomic<bool> g_ps2xPgsHiResScanout{false};
+std::atomic<bool> g_ps2xPgsNewTextures{false};
+std::atomic<bool> g_ps2xGameBlur{false}; // the game's own background blur (it leaves copies of the characters beside them)
+std::string g_ps2xPgsTexturePack; // textures/new.pak beside the settings file; empty: there is none. Set before the GS starts.
+std::atomic<int> g_ps2xPgsMaxSuperSampling{16};
+std::atomic<bool> g_ps2xPgsDynamicSuperSampling{false};
+// Cheats a game override offers in the menu (game_overrides.cpp sets them): name, one-line hint, and a function
+// called every frame on the host thread with guest RAM while the cheat is on.
+struct Ps2xCheat
+{
+    const char *name;
+    const char *hint;
+    void (*apply)(uint8_t *rdram);
+};
+std::atomic<const Ps2xCheat *> g_ps2xCheats{nullptr};
+// Places the Cheats page can warp to, and the game's function that does it (false: not possible right now, asked again
+// next frame).
+struct Ps2xWarp
+{
+    const char *name;
+    int area, scene;
+};
+std::atomic<const Ps2xWarp *> g_ps2xWarps{nullptr};
+std::atomic<int> g_ps2xWarpCount{0};
+std::atomic<bool (*)(uint8_t *, int, int)> g_ps2xWarpFn{nullptr};
+// Level row: level reached now (0: no game loaded) and raising it. 30 is the top.
+std::atomic<int (*)(const uint8_t *)> g_ps2xLevelGet{nullptr};
+std::atomic<bool (*)(uint8_t *, int)> g_ps2xLevelSet{nullptr};
+// Widescreen: the game's function gets the setting each frame, sets its camera and says whether the picture is 16:9 now
+// (movies and title screens stay 4:3). HUD size in percent, for the game's own scaling of its 2D parts.
+std::atomic<bool (*)(uint8_t *, bool, int)> g_ps2xWideFn{nullptr};
+std::atomic<int> g_ps2xCheatCount{0}; // set by the bridge at init: SSAA can change live
+
+namespace ps2xov
+{
+    struct Settings
+    {
+        int winMode = 0;      // 0 windowed, 1 fullscreen, 2 borderless
+        int resW = 960, resH = 720;
+        int internalRes = 1;  // 1 or 2 (from the samples of 2x anti-aliasing and up); ssaa automatic chooses by itself
+        int ssaa = 0;         // 0 automatic, 1, 2, 4, 8, 16
+        int aspect = 0;       // 0 4:3, 1 16:9 stretched, 2 fill window, 3 16:9 wide (the camera sees more)
+        int hud = 100;        // HUD size in percent
+        bool blur = false;    // the game's own background blur
+        bool newTex = true;   // the textures of the pack, if there is one
+        int filter = 2;       // 0 sharp (nearest), 1 smooth (bilinear), 2 FSR 1.0 (EASU upscale + RCAS sharpen)
+        bool vsync = true;
+        bool fps = false;
+        bool frameGen = false; // a generated picture between two of the game's (screens above 60 Hz)
+        uint32_t cheats = 0;  // bit i: cheat i of the game's list is on
+    };
+
+    struct Mode
+    {
+        int w, h;
+    };
+    static const Mode kModes[] = {
+        {640, 480}, {800, 600}, {960, 720}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800}, {1280, 960},
+        {1280, 1024}, {1360, 768}, {1366, 768}, {1440, 900}, {1440, 1080}, {1600, 900}, {1600, 1200}, {1680, 1050},
+        {1920, 1080}, {1920, 1200}, {1920, 1440}, {2048, 1536}, {2560, 1080}, {2560, 1440}, {2560, 1600},
+        {2880, 2160}, {3200, 1800}, {3440, 1440}, {3840, 1600}, {3840, 2160}};
+
+    static Settings g_set;          // applied
+    static bool g_wideNow = false;  // 16:9 wide: the game draws a wide picture now
+    static std::string g_path;      // settings file
+    static std::once_flag g_loadOnce;
+
+    static std::string trim(const std::string &s)
+    {
+        size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    }
+
+    static int realInternal(int requested, int ssaa);
+    static void load(const std::string &dir)
+    {
+        std::call_once(g_loadOnce, [&]()
+                       {
+            g_path = (dir.empty() ? std::string(".") : dir) + "/ps2x_settings.ini";
+            if (FILE *f = std::fopen(g_path.c_str(), "r"))
+            {
+                char line[256];
+                while (std::fgets(line, sizeof(line), f))
+                {
+                    std::string l(line);
+                    const size_t eq = l.find('=');
+                    if (l.empty() || l[0] == '#' || l[0] == ';' || eq == std::string::npos)
+                        continue;
+                    const std::string k = trim(l.substr(0, eq)), v = trim(l.substr(eq + 1));
+                    const int n = std::atoi(v.c_str());
+                    if (k == "display_mode") g_set.winMode = (v == "fullscreen") ? 1 : (v == "borderless") ? 2 : 0;
+                    else if (k == "resolution") { int w = 0, h = 0; if (std::sscanf(v.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240) { g_set.resW = w; g_set.resH = h; } }
+                    else if (k == "internal_resolution") g_set.internalRes = std::max(1, std::min(2, n));
+                    else if (k == "ssaa") g_set.ssaa = (v == "auto") ? 0 : (n == 2 || n == 4 || n == 8 || n == 16) ? n : 1;
+                    else if (k == "aspect") g_set.aspect = (v == "16:9") ? 1 : (v == "fill") ? 2 : (v == "wide") ? 3 : 0;
+                    else if (k == "hud_size") g_set.hud = std::max(50, std::min(150, n));
+                    else if (k == "background_blur") g_set.blur = (v == "original");
+                    else if (k == "textures") g_set.newTex = (v != "original");
+                    else if (k == "filter") g_set.filter = (v == "sharp") ? 0 : (v == "smooth") ? 1 : 2;
+                    else if (k == "vsync") g_set.vsync = (n != 0);
+                    else if (k == "fps_counter") g_set.fps = (n != 0);
+                    else if (k == "frame_generation") g_set.frameGen = (n != 0);
+                    else if (k == "cheats") g_set.cheats = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 16));
+                }
+                std::fclose(f);
+                std::fprintf(stderr, "[settings] loaded %s\n", g_path.c_str());
+            }
+            if (g_set.internalRes >= 2 && g_set.ssaa == 1)
+                g_set.ssaa = 2;
+            {
+                const std::string pack = (dir.empty() ? std::string(".") : dir) + "/textures/new.pak";
+                if (FILE *t = std::fopen(pack.c_str(), "rb"))
+                {
+                    std::fclose(t);
+                    g_ps2xPgsTexturePack = pack;
+                }
+                g_ps2xPgsNewTextures.store(g_set.newTex);
+                g_ps2xGameBlur.store(g_set.blur);
+            }
+            g_ps2xPgsSuperSampling.store(g_set.ssaa);
+            g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2); });
+    }
+
+    // For the paraLLEl-GS bridge: the SSAA rate wanted at start (decides whether SSAA can change live).
+    static int startupSuperSampling(const std::string &dir)
+    {
+        load(dir);
+        return g_set.ssaa;
+    }
+
+    static void save()
+    {
+        if (g_path.empty())
+            return;
+        if (FILE *f = std::fopen(g_path.c_str(), "w"))
+        {
+            std::fprintf(f, "# Display settings (written by the in-game settings menu)\n");
+            std::fprintf(f, "display_mode = %s\n", g_set.winMode == 1 ? "fullscreen" : g_set.winMode == 2 ? "borderless" : "windowed");
+            std::fprintf(f, "resolution = %dx%d\n", g_set.resW, g_set.resH);
+            std::fprintf(f, "internal_resolution = %d\n", g_set.internalRes);
+            if (g_set.ssaa == 0)
+                std::fprintf(f, "ssaa = auto\n");
+            else
+                std::fprintf(f, "ssaa = %d\n", g_set.ssaa);
+            std::fprintf(f, "aspect = %s\n", g_set.aspect == 1 ? "16:9" : g_set.aspect == 2 ? "fill" : g_set.aspect == 3 ? "wide" : "4:3");
+            std::fprintf(f, "hud_size = %d\n", g_set.hud);
+            std::fprintf(f, "background_blur = %s\n", g_set.blur ? "original" : "off");
+            std::fprintf(f, "textures = %s\n", g_set.newTex ? "new" : "original");
+            std::fprintf(f, "filter = %s\n", g_set.filter == 0 ? "sharp" : g_set.filter == 1 ? "smooth" : "fsr");
+            std::fprintf(f, "vsync = %d\n", g_set.vsync ? 1 : 0);
+            std::fprintf(f, "fps_counter = %d\n", g_set.fps ? 1 : 0);
+            std::fprintf(f, "frame_generation = %d\n", g_set.frameGen ? 1 : 0);
+            std::fprintf(f, "cheats = %x\n", g_set.cheats);
+            std::fclose(f);
+        }
+    }
+
+    // Windowed: modes that fit the current monitor (screen coordinates) plus the monitor's own size.
+    // Fullscreen: the resolution the game picture is rendered at, then scaled to fill the screen: every mode up to 4K.
+    static std::vector<Mode> availableModes(int winMode)
+    {
+        const int mon = GetCurrentMonitor();
+        const int mw = GetMonitorWidth(mon), mh = GetMonitorHeight(mon);
+        std::vector<Mode> out;
+        for (const Mode &m : kModes)
+            if (winMode == 1 || mw <= 0 || (m.w <= mw && m.h <= mh))
+                out.push_back(m);
+        bool haveNative = false;
+        for (const Mode &m : out)
+            haveNative |= (m.w == mw && m.h == mh);
+        if (!haveNative && mw > 0 && mh > 0)
+        {
+            out.push_back({mw, mh});
+            std::sort(out.begin(), out.end(), [](const Mode &a, const Mode &b)
+                      { return a.w != b.w ? a.w < b.w : a.h < b.h; });
+        }
+        return out;
+    }
+
+#if defined(__APPLE__)
+    // macOS: fullscreen and borderless use the system's own fullscreen (its own Space, menu bar hidden). Exclusive
+    // video-mode switching gives a framebuffer that does not match the window there (wrong scaling).
+    static bool macIsFullscreen()
+    {
+        id win = static_cast<id>(GetWindowHandle());
+        if (!win)
+            return false;
+        const unsigned long mask = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(win, sel_registerName("styleMask"));
+        return (mask & (1ul << 14)) != 0; // NSWindowStyleMaskFullScreen
+    }
+    static void macSetFullscreen(bool on)
+    {
+        id win = static_cast<id>(GetWindowHandle());
+        if (!win || macIsFullscreen() == on)
+            return;
+        const unsigned long behavior = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend)(win, sel_registerName("collectionBehavior"));
+        reinterpret_cast<void (*)(id, SEL, unsigned long)>(objc_msgSend)(win, sel_registerName("setCollectionBehavior:"), behavior | (1ul << 7)); // FullScreenPrimary
+        reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(win, sel_registerName("toggleFullScreen:"), nullptr);
+    }
+#endif
+
+    static bool g_pendingWindowSize = false; // windowed size to set once the window has left fullscreen
+
+    static void placeWindow(const Settings &s)
+    {
+        const int mon = GetCurrentMonitor();
+        const int mw = GetMonitorWidth(mon), mh = GetMonitorHeight(mon);
+        int w = s.resW, h = s.resH;
+        if (mw > 0 && mh > 0)
+        {
+            w = std::min(w, mw);
+            h = std::min(h, mh);
+        }
+        SetWindowSize(w, h);
+        if (mw > 0 && mh > 0)
+        {
+            const Vector2 mp = GetMonitorPosition(mon);
+            SetWindowPosition(static_cast<int>(mp.x) + (mw - w) / 2, static_cast<int>(mp.y) + (mh - h) / 2);
+        }
+    }
+
+    static void applyWindow(const Settings &s)
+    {
+        // Never exclusive fullscreen (video mode switches): fullscreen and borderless both cover the monitor at the
+        // desktop resolution; in fullscreen the game picture is rendered at the chosen resolution and scaled.
+        if (IsWindowFullscreen())
+            ToggleFullscreen();
+#if defined(__APPLE__)
+        if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
+            ToggleBorderlessWindowed();
+        if (s.winMode == 0)
+        {
+            if (macIsFullscreen())
+            {
+                macSetFullscreen(false);
+                g_pendingWindowSize = true; // the size is set when the exit animation is over
+            }
+            else
+                placeWindow(s);
+        }
+        else
+            macSetFullscreen(true);
+#else
+        const bool borderless = IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE);
+        if (s.winMode == 0)
+        {
+            if (borderless)
+                ToggleBorderlessWindowed();
+            placeWindow(s);
+        }
+        else if (!borderless)
+            ToggleBorderlessWindowed();
+#endif
+        std::fprintf(stderr, "[settings] display mode %d %dx%d -> screen %dx%d render %dx%d\n", s.winMode, s.resW, s.resH,
+                     GetScreenWidth(), GetScreenHeight(), GetRenderWidth(), GetRenderHeight());
+    }
+
+    static void applyVsync(bool on)
+    {
+        if (on)
+            SetWindowState(FLAG_VSYNC_HINT);
+        else
+            ClearWindowState(FLAG_VSYNC_HINT);
+    }
+
+    // ---------------------------------------------------------------- drawing helpers
+    struct Fonts
+    {
+        Font title{}, body{};
+        bool ok = false;
+        int size = 0;
+    };
+    static Fonts g_fonts;
+
+    static void ensureFonts(int px)
+    {
+        // Rasterised for the current window height; reloaded when the window changes a lot.
+        if (g_fonts.ok && std::abs(g_fonts.size - px) < px / 4)
+            return;
+        if (g_fonts.ok)
+        {
+            UnloadFont(g_fonts.title);
+            UnloadFont(g_fonts.body);
+        }
+        // Rasterised at the framebuffer's pixel density (HiDPI screens draw 2 pixels per point).
+        const float dpi = std::max(1.0f, static_cast<float>(GetRenderHeight()) / std::max(1, GetScreenHeight()));
+        const int rpx = std::min(256, static_cast<int>(px * dpi));
+        g_fonts.title = LoadFontFromMemory(".ttf", kPs2xFont_title, static_cast<int>(sizeof(kPs2xFont_title)), rpx * 2, nullptr, 0);
+        g_fonts.body = LoadFontFromMemory(".ttf", kPs2xFont_body, static_cast<int>(sizeof(kPs2xFont_body)), rpx, nullptr, 0);
+        SetTextureFilter(g_fonts.title.texture, TEXTURE_FILTER_BILINEAR);
+        SetTextureFilter(g_fonts.body.texture, TEXTURE_FILTER_BILINEAR);
+        g_fonts.size = px;
+        g_fonts.ok = true;
+    }
+
+    static const Color kGold{214, 170, 84, 255};
+    static const Color kGoldDim{214, 170, 84, 90};
+    static const Color kCream{244, 234, 214, 255};
+    static const Color kGrey{150, 150, 160, 255};
+    static const Color kOrange{247, 146, 38, 255};
+    static const Color kEmber{150, 30, 10, 255};
+
+    static void textShadow(Font f, const char *t, Vector2 p, float sz, Color c)
+    {
+        DrawTextEx(f, t, Vector2{p.x + sz * 0.06f, p.y + sz * 0.07f}, sz, 1.0f, Color{0, 0, 0, 170});
+        DrawTextEx(f, t, p, sz, 1.0f, c);
+    }
+
+    static void titleText(const char *t, Vector2 center, float sz)
+    {
+        // Orange brush title with an ember glow, like the game's own headings.
+        const Vector2 m = MeasureTextEx(g_fonts.title, t, sz, 2.0f);
+        const Vector2 p{center.x - m.x * 0.5f, center.y - m.y * 0.5f};
+        for (int i = 0; i < 12; ++i)
+        {
+            const float a = static_cast<float>(i) * 0.5236f;
+            const float r = sz * 0.07f;
+            DrawTextEx(g_fonts.title, t, Vector2{p.x + std::cos(a) * r, p.y + std::sin(a) * r}, sz, 2.0f, Color{kEmber.r, kEmber.g, kEmber.b, 70});
+        }
+        DrawTextEx(g_fonts.title, t, p, sz, 2.0f, kOrange);
+        DrawTextEx(g_fonts.title, t, Vector2{p.x, p.y - sz * 0.03f}, sz, 2.0f, Color{255, 214, 120, 90});
+    }
+
+    static void arrow(Vector2 c, float s, bool right, Color col)
+    {
+        if (right)
+            DrawTriangle(Vector2{c.x - s * 0.5f, c.y - s * 0.6f}, Vector2{c.x - s * 0.5f, c.y + s * 0.6f}, Vector2{c.x + s * 0.6f, c.y}, col);
+        else
+            DrawTriangle(Vector2{c.x + s * 0.5f, c.y - s * 0.6f}, Vector2{c.x - s * 0.6f, c.y}, Vector2{c.x + s * 0.5f, c.y + s * 0.6f}, col);
+    }
+
+    static void marker(Vector2 c, float s)
+    {
+        // A small gold blade pointing at the selected line.
+        DrawTriangle(Vector2{c.x - s * 1.1f, c.y - s * 0.35f}, Vector2{c.x - s * 1.1f, c.y + s * 0.35f}, Vector2{c.x + s * 0.5f, c.y}, kGold);
+        DrawCircleV(Vector2{c.x - s * 1.25f, c.y}, s * 0.28f, kGold);
+    }
+
+    enum class Btn
+    {
+        Cross,
+        Circle,
+        Triangle,
+        Select,
+        DPad
+    };
+    static void buttonIcon(Vector2 c, float r, Btn b)
+    {
+        DrawCircleV(c, r, Color{20, 24, 40, 230});
+        DrawCircleLinesV(c, r, kGoldDim);
+        const float k = r * 0.5f;
+        switch (b)
+        {
+        case Btn::Cross:
+            DrawLineEx(Vector2{c.x - k, c.y - k}, Vector2{c.x + k, c.y + k}, r * 0.22f, Color{130, 170, 255, 255});
+            DrawLineEx(Vector2{c.x - k, c.y + k}, Vector2{c.x + k, c.y - k}, r * 0.22f, Color{130, 170, 255, 255});
+            break;
+        case Btn::Circle:
+            DrawRing(c, k * 0.75f, k * 1.15f, 0.0f, 360.0f, 24, Color{255, 110, 120, 255});
+            break;
+        case Btn::Triangle:
+            DrawTriangleLines(Vector2{c.x, c.y - k * 1.05f}, Vector2{c.x - k * 1.0f, c.y + k * 0.7f}, Vector2{c.x + k * 1.0f, c.y + k * 0.7f}, Color{90, 220, 180, 255});
+            break;
+        case Btn::Select:
+            DrawRectangleRounded(Rectangle{c.x - k * 1.1f, c.y - k * 0.45f, k * 2.2f, k * 0.9f}, 0.5f, 6, kCream);
+            break;
+        case Btn::DPad:
+            arrow(Vector2{c.x - k * 0.55f, c.y}, k * 0.75f, false, kCream);
+            arrow(Vector2{c.x + k * 0.55f, c.y}, k * 0.75f, true, kCream);
+            break;
+        }
+    }
+
+    // ---------------------------------------------------------------- FSR 1.0 upscaling (AMD FidelityFX Super
+    // Resolution 1, MIT licence, Copyright (c) 2021 Advanced Micro Devices, Inc.): EASU edge-adaptive upscale to the
+    // output size, then RCAS sharpening. GLSL 330 (raylib's desktop OpenGL 3.3).
+    static const char *kEasuFs = R"(#version 330
+in vec2 fragTexCoord;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec2 inSize;   // source texture size in pixels
+float L(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+vec3 T(vec2 p) { return texture(texture0, p / inSize).rgb; }
+void setF(inout vec2 dir, inout float len, float w, float lA, float lB, float lC, float lD, float lE)
+{
+    float dc = lD - lC, cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb));
+    lenX = lenX > 0.0 ? 1.0 / lenX : 0.0;
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
+    lenX *= lenX;
+    len += lenX * w;
+    float ec = lE - lC, ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca));
+    lenY = lenY > 0.0 ? 1.0 / lenY : 0.0;
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
+    lenY *= lenY;
+    len += lenY * w;
+}
+void tap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c)
+{
+    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * (-dir.y) + off.y * dir.x) * len2;
+    float d2 = min(v.x * v.x + v.y * v.y, clp);
+    float wB = 0.4 * d2 - 1.0, wA = lob * d2 - 1.0;
+    wB *= wB; wA *= wA;
+    wB = 1.5625 * wB - 0.5625;
+    float w = wB * wA;
+    aC += c * w; aW += w;
+}
+void main()
+{
+    vec2 pp = fragTexCoord * inSize - 0.5;
+    vec2 fp = floor(pp);
+    pp -= fp;
+    vec2 p0 = fp + 0.5;
+    vec3 f = T(p0), g = T(p0 + vec2(1, 0)), j = T(p0 + vec2(0, 1)), k = T(p0 + vec2(1, 1));
+    vec3 lo = min(min(f, g), min(j, k)), hi = max(max(f, g), max(j, k));
+    if (max(hi.r - lo.r, max(hi.g - lo.g, hi.b - lo.b)) < 0.035)
+    {
+        // Nothing to find an edge in (most of the picture): plain interpolation, a third of the texture reads.
+        finalColor = vec4(mix(mix(f, g, pp.x), mix(j, k, pp.x), pp.y), 1.0);
+        return;
+    }
+    vec3 b = T(p0 + vec2(0, -1)), c = T(p0 + vec2(1, -1));
+    vec3 e = T(p0 + vec2(-1, 0)), h = T(p0 + vec2(2, 0));
+    vec3 i = T(p0 + vec2(-1, 1)), l = T(p0 + vec2(2, 1));
+    vec3 n = T(p0 + vec2(0, 2)), o = T(p0 + vec2(1, 2));
+    float bL = L(b), cL = L(c), eL = L(e), fL = L(f), gL = L(g), hL = L(h), iL = L(i), jL = L(j), kL = L(k), lL = L(l), nL = L(n), oL = L(o);
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    setF(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);
+    setF(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);
+    setF(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);
+    setF(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);
+    vec2 dir2 = dir * dir;
+    float dirR = dir2.x + dir2.y;
+    bool zro = dirR < (1.0 / 32768.0);
+    dirR = zro ? 1.0 : inversesqrt(dirR);
+    dir.x = zro ? 1.0 : dir.x;
+    dir *= vec2(dirR);
+    len = len * 0.5;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+    vec3 mn = min(min(f, g), min(j, k)), mx = max(max(f, g), max(j, k));
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    tap(aC, aW, vec2(0, -1) - pp, dir, len2, lob, clp, b);
+    tap(aC, aW, vec2(1, -1) - pp, dir, len2, lob, clp, c);
+    tap(aC, aW, vec2(-1, 1) - pp, dir, len2, lob, clp, i);
+    tap(aC, aW, vec2(0, 1) - pp, dir, len2, lob, clp, j);
+    tap(aC, aW, vec2(0, 0) - pp, dir, len2, lob, clp, f);
+    tap(aC, aW, vec2(-1, 0) - pp, dir, len2, lob, clp, e);
+    tap(aC, aW, vec2(1, 1) - pp, dir, len2, lob, clp, k);
+    tap(aC, aW, vec2(2, 1) - pp, dir, len2, lob, clp, l);
+    tap(aC, aW, vec2(2, 0) - pp, dir, len2, lob, clp, h);
+    tap(aC, aW, vec2(1, 0) - pp, dir, len2, lob, clp, g);
+    tap(aC, aW, vec2(1, 2) - pp, dir, len2, lob, clp, o);
+    tap(aC, aW, vec2(0, 2) - pp, dir, len2, lob, clp, n);
+    finalColor = vec4(min(mx, max(mn, aC / aW)), 1.0);
+}
+)";
+
+    static const char *kRcasFs = R"(#version 330
+in vec2 fragTexCoord;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform float sharpness; // exp2(-stops)
+void main()
+{
+    ivec2 sz = textureSize(texture0, 0);
+    ivec2 ip = clamp(ivec2(fragTexCoord * vec2(sz)), ivec2(0), sz - 1);
+    vec3 b = texelFetch(texture0, clamp(ip + ivec2(0, -1), ivec2(0), sz - 1), 0).rgb;
+    vec3 d = texelFetch(texture0, clamp(ip + ivec2(-1, 0), ivec2(0), sz - 1), 0).rgb;
+    vec3 e = texelFetch(texture0, ip, 0).rgb;
+    vec3 f = texelFetch(texture0, clamp(ip + ivec2(1, 0), ivec2(0), sz - 1), 0).rgb;
+    vec3 h = texelFetch(texture0, clamp(ip + ivec2(0, 1), ivec2(0), sz - 1), 0).rgb;
+    vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+    vec3 hitMax = (vec3(1.0) - max(mx4, e)) / min(4.0 * min(mn4, e) - vec3(4.0), vec3(-1e-5));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharpness;
+    float rcpL = 1.0 / (4.0 * lobe + 1.0);
+    finalColor = vec4(clamp((lobe * (b + d + h + f) + e) * rcpL, 0.0, 1.0), 1.0);
+}
+)";
+
+    // Any size to any size, also smaller: a cubic filter as wide as an output pixel in each direction.
+    static const char *kResampleFs = R"(#version 330
+in vec2 fragTexCoord;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec2 inSize;
+uniform vec2 outSize;
+float cubic(float x) // Catmull-Rom, a little softer
+{
+    x = abs(x);
+    const float B = 0.1, C = 0.45;
+    if (x < 1.0)
+        return ((12.0 - 9.0 * B - 6.0 * C) * x * x * x + (-18.0 + 12.0 * B + 6.0 * C) * x * x + (6.0 - 2.0 * B)) / 6.0;
+    if (x < 2.0)
+        return ((-B - 6.0 * C) * x * x * x + (6.0 * B + 30.0 * C) * x * x + (-12.0 * B - 48.0 * C) * x + (8.0 * B + 24.0 * C)) / 6.0;
+    return 0.0;
+}
+void main()
+{
+    vec2 k = max(inSize / outSize, vec2(1.0)); // input pixels per output pixel
+    vec2 p = fragTexCoord * inSize - 0.5;
+    ivec2 a = ivec2(ceil(p - 2.0 * k)), b = min(ivec2(floor(p + 2.0 * k)), a + 15);
+    ivec2 last = ivec2(inSize) - 1;
+    vec3 sum = vec3(0.0), lo = vec3(1.0), hi = vec3(0.0);
+    float w = 0.0;
+    for (int y = a.y; y <= b.y; y++)
+    {
+        float wy = cubic((float(y) - p.y) / k.y);
+        for (int x = a.x; x <= b.x; x++)
+        {
+            float v = wy * cubic((float(x) - p.x) / k.x);
+            vec3 c = texelFetch(texture0, clamp(ivec2(x, y), ivec2(0), last), 0).rgb;
+            sum += c * v;
+            w += v;
+            if (v > 0.12) { lo = min(lo, c); hi = max(hi, c); }
+        }
+    }
+    finalColor = vec4(clamp(sum / w, lo, max(lo, hi)), 1.0);
+}
+)";
+
+    // Hard pixels of one size at any scale: only the output pixel on a border between two of them is mixed.
+    static const char *kSharpFs = R"(#version 330
+in vec2 fragTexCoord;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec2 inSize;
+uniform vec2 outSize;
+void main()
+{
+    vec2 p = fragTexCoord * inSize, k = max(outSize / inSize, vec2(1.0));
+    vec2 f = fract(p), m = clamp(f * k, 0.0, 0.5) + clamp((f - 1.0) * k + 0.5, 0.0, 0.5);
+    finalColor = vec4(texture(texture0, (floor(p) + m) / inSize).rgb, 1.0);
+}
+)";
+
+    struct Fsr
+    {
+        Shader easu{}, rcas{}, resample{}, hard{};
+        int easuInSize = -1, rcasSharp = -1, reIn = -1, reOut = -1, haIn = -1, haOut = -1;
+        RenderTexture2D rt{}, sharp{}; // after EASU, after RCAS
+        int rtW = 0, rtH = 0;
+        bool tried = false, ok = false;
+    };
+    static Fsr g_fsr;
+
+    static bool fsrReady()
+    {
+        if (!g_fsr.tried)
+        {
+            g_fsr.tried = true;
+            g_fsr.easu = LoadShaderFromMemory(nullptr, kEasuFs);
+            g_fsr.rcas = LoadShaderFromMemory(nullptr, kRcasFs);
+            g_fsr.resample = LoadShaderFromMemory(nullptr, kResampleFs);
+            g_fsr.hard = LoadShaderFromMemory(nullptr, kSharpFs);
+            g_fsr.ok = IsShaderValid(g_fsr.easu) && IsShaderValid(g_fsr.rcas) && IsShaderValid(g_fsr.resample) && IsShaderValid(g_fsr.hard);
+            if (g_fsr.ok)
+            {
+                g_fsr.easuInSize = GetShaderLocation(g_fsr.easu, "inSize");
+                g_fsr.rcasSharp = GetShaderLocation(g_fsr.rcas, "sharpness");
+                g_fsr.reIn = GetShaderLocation(g_fsr.resample, "inSize");
+                g_fsr.reOut = GetShaderLocation(g_fsr.resample, "outSize");
+                g_fsr.haIn = GetShaderLocation(g_fsr.hard, "inSize");
+                g_fsr.haOut = GetShaderLocation(g_fsr.hard, "outSize");
+            }
+            std::fprintf(stderr, "[settings] scaling shaders %s\n", g_fsr.ok ? "ready" : "failed (falling back to bilinear)");
+        }
+        return g_fsr.ok;
+    }
+
+    // ---------------------------------------------------------------- the menu
+    enum Item
+    {
+        I_MODE,
+        I_RES,
+        I_INTERNAL,
+        I_SSAA,
+        I_FILTER,
+        I_ASPECT,
+        I_HUD, I_TEX, I_BLUR,
+        I_VSYNC,
+        I_FGEN,
+        I_FPS,
+        I_APPLY,  // button row: Apply | Back
+        I_BACK,
+        I_COUNT
+    };
+
+    struct State
+    {
+        bool open = false;
+        bool releaseGuard = false; // closed, waiting for every button to be let go before the game sees the pad
+        int sel = 0;
+        Settings pending;          // everything being chosen, applied with Apply
+        std::vector<Mode> modes;
+        double repeatAt = 0.0;
+        int repeatDir = 0;         // -2 up, 2 down, -1 left, 1 right
+        float anim = 0.0f;
+        int page = 0;              // 0 display settings, 1 cheats
+        int csel = 0;              // cheats page: selected row (the cheats, Warp, then Back)
+        int level = 0;             // level now (0: the row is hidden)
+        int levelAdd = 1;          // cheats page: levels to add
+        int levelGo = 0;           // level asked for, set by the next frame
+        int warp = 0;              // cheats page: place shown on the Warp row
+        int warpGo = -1;           // warp asked for, done when the game is running again
+        double flashUntil = 0.0;
+        std::string flash;
+    };
+    static State g_st;
+
+    static int modeIndex(const std::vector<Mode> &m, int w, int h)
+    {
+        int best = 0;
+        long bestD = -1;
+        for (size_t i = 0; i < m.size(); ++i)
+        {
+            const long d = std::labs(long(m[i].w) - w) + std::labs(long(m[i].h) - h);
+            if (bestD < 0 || d < bestD)
+            {
+                bestD = d;
+                best = static_cast<int>(i);
+            }
+        }
+        return best;
+    }
+
+    static int g_uiButton = -1; // tests: see uiScript()
+    static bool anyPadDown(int button)
+    {
+        if (g_uiButton == button)
+            return true;
+        for (int p = 0; p < 4; ++p)
+            if (IsGamepadAvailable(p) && IsGamepadButtonDown(p, button))
+                return true;
+        return false;
+    }
+    // Tests: a file "uireq" in the PS2X_LIVE_SNAP folder (up down left right cross circle square triangle select start
+    // l1 r1) presses these buttons in this menu, one every 0.3 s.
+    static void uiScript()
+    {
+        static const char *const dir = std::getenv("PS2X_LIVE_SNAP");
+        static std::vector<int> queue;
+        static double next = 0.0;
+        g_uiButton = -1;
+        if (!dir || GetTime() < next)
+            return;
+        next = GetTime() + 0.3;
+        if (queue.empty())
+        {
+            const std::string req = std::string(dir) + "/uireq";
+            FILE *f = std::fopen(req.c_str(), "r");
+            if (!f)
+                return;
+            static const struct { const char *name; int button; } kNames[] = {
+                {"up", GAMEPAD_BUTTON_LEFT_FACE_UP}, {"down", GAMEPAD_BUTTON_LEFT_FACE_DOWN}, {"left", GAMEPAD_BUTTON_LEFT_FACE_LEFT},
+                {"right", GAMEPAD_BUTTON_LEFT_FACE_RIGHT}, {"cross", GAMEPAD_BUTTON_RIGHT_FACE_DOWN}, {"circle", GAMEPAD_BUTTON_RIGHT_FACE_RIGHT},
+                {"square", GAMEPAD_BUTTON_RIGHT_FACE_LEFT}, {"triangle", GAMEPAD_BUTTON_RIGHT_FACE_UP}, {"select", GAMEPAD_BUTTON_MIDDLE_LEFT},
+                {"start", GAMEPAD_BUTTON_MIDDLE_RIGHT}, {"l1", GAMEPAD_BUTTON_LEFT_TRIGGER_1}, {"r1", GAMEPAD_BUTTON_RIGHT_TRIGGER_1}};
+            char word[16];
+            while (std::fscanf(f, "%15s", word) == 1)
+                for (const auto &n : kNames)
+                    if (!std::strcmp(word, n.name))
+                        queue.push_back(n.button);
+            std::fclose(f);
+            std::remove(req.c_str());
+        }
+        if (!queue.empty())
+        {
+            g_uiButton = queue.front();
+            queue.erase(queue.begin());
+        }
+    }
+    static bool anyPadPressed(int button)
+    {
+        if (g_uiButton == button)
+            return true;
+        for (int p = 0; p < 4; ++p)
+            if (IsGamepadAvailable(p) && IsGamepadButtonPressed(p, button))
+                return true;
+        return false;
+    }
+    static float padAxis(int axis)
+    {
+        float best = 0.0f;
+        for (int p = 0; p < 4; ++p)
+            if (IsGamepadAvailable(p))
+            {
+                const float v = GetGamepadAxisMovement(p, axis);
+                if (std::fabs(v) > std::fabs(best))
+                    best = v;
+            }
+        return best;
+    }
+
+    static bool anythingHeld()
+    {
+        static const int kPadButtons[] = {GAMEPAD_BUTTON_RIGHT_FACE_DOWN, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, GAMEPAD_BUTTON_RIGHT_FACE_LEFT,
+                                          GAMEPAD_BUTTON_RIGHT_FACE_UP, GAMEPAD_BUTTON_MIDDLE_LEFT, GAMEPAD_BUTTON_MIDDLE_RIGHT,
+                                          GAMEPAD_BUTTON_LEFT_FACE_UP, GAMEPAD_BUTTON_LEFT_FACE_DOWN, GAMEPAD_BUTTON_LEFT_FACE_LEFT,
+                                          GAMEPAD_BUTTON_LEFT_FACE_RIGHT};
+        for (int b : kPadButtons)
+            if (anyPadDown(b))
+                return true;
+        static const int kKeys[] = {KEY_ENTER, KEY_SPACE, KEY_X, KEY_C, KEY_V, KEY_ESCAPE, KEY_BACKSPACE, KEY_TAB, KEY_F2,
+                                    KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT};
+        for (int k : kKeys)
+            if (IsKeyDown(k))
+                return true;
+        return false;
+    }
+
+    // What the GPU renders itself for a requested internal resolution (the rest is FSR-upscaled).
+    static int realInternal(int requested, int ssaa)
+    {
+        return (requested >= 2 && ssaa >= 2) ? 2 : 1;
+    }
+
+    static const char *ssaaName(int n)
+    {
+        switch (n)
+        {
+        case 0: return "Auto";
+        case 2: return "2x SSAA";
+        case 4: return "4x SSAA";
+        case 8: return "8x SSAA";
+        case 16: return "16x SSAA";
+        default: return "Off";
+        }
+    }
+
+    static void setFlash(const std::string &t)
+    {
+        g_st.flash = t;
+        g_st.flashUntil = GetTime() + 3.0;
+    }
+
+    static bool sameSettings(const Settings &a, const Settings &b)
+    {
+        return a.winMode == b.winMode && a.resW == b.resW && a.resH == b.resH && a.internalRes == b.internalRes &&
+               a.ssaa == b.ssaa && a.aspect == b.aspect && a.hud == b.hud && a.newTex == b.newTex && a.blur == b.blur && a.filter == b.filter && a.vsync == b.vsync && a.frameGen == b.frameGen && a.fps == b.fps;
+    }
+
+    static void openMenu()
+    {
+        g_st.open = true;
+        g_st.releaseGuard = false;
+        g_st.sel = 0;
+        g_st.csel = 0;
+        g_st.page = 0;
+        g_st.pending = g_set;
+        g_st.modes = availableModes(g_st.pending.winMode);
+        g_st.anim = 0.0f;
+        g_st.flashUntil = 0.0;
+        g_ps2xOverlayOpen.store(true);
+        SetExitKey(KEY_NULL); // Escape goes back instead of closing the game
+    }
+
+    static void closeMenu()
+    {
+        g_st.open = false;
+        g_st.releaseGuard = true; // g_ps2xOverlayOpen stays set until nothing is held
+        SetExitKey(KEY_ESCAPE);
+    }
+
+    // Applies every pending setting and saves the file.
+    static void applyAll()
+    {
+        const Settings old = g_set;
+        Settings &p = g_st.pending;
+        g_set = p;
+        if (old.winMode != p.winMode || old.resW != p.resW || old.resH != p.resH)
+            applyWindow(g_set);
+        if (old.vsync != p.vsync)
+            applyVsync(g_set.vsync);
+        g_ps2xPgsSuperSampling.store(g_set.ssaa);
+        g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
+        g_ps2xPgsNewTextures.store(g_set.newTex);
+        g_ps2xGameBlur.store(g_set.blur);
+        save();
+        g_st.modes = availableModes(g_st.pending.winMode);
+        const bool ssaaLive = g_ps2xPgsDynamicSuperSampling.load();
+        if (!ssaaLive && (old.ssaa != p.ssaa || old.internalRes != p.internalRes) && p.ssaa != 1)
+            setFlash("Saved. Anti-aliasing and 2x start after restarting the game");
+        else
+            setFlash("Settings applied");
+        std::fprintf(stderr, "[settings] applied: mode %d %dx%d internal %d ssaa %d filter %d aspect %d vsync %d fps %d\n", g_set.winMode,
+                     g_set.resW, g_set.resH, g_set.internalRes, g_set.ssaa, g_set.filter, g_set.aspect, g_set.vsync ? 1 : 0, g_set.fps ? 1 : 0);
+    }
+
+    static void changeValue(int item, int dir)
+    {
+        Settings &p = g_st.pending;
+        const int maxSS = std::max(1, g_ps2xPgsMaxSuperSampling.load());
+        switch (item)
+        {
+        case I_MODE:
+            p.winMode = (p.winMode + dir + 3) % 3;
+            g_st.modes = availableModes(p.winMode);
+            break;
+        case I_RES:
+            if (!g_st.modes.empty())
+            {
+                int i = modeIndex(g_st.modes, p.resW, p.resH);
+                i = std::max(0, std::min(static_cast<int>(g_st.modes.size()) - 1, i + dir));
+                p.resW = g_st.modes[i].w;
+                p.resH = g_st.modes[i].h;
+            }
+            break;
+        case I_INTERNAL:
+            if (p.ssaa == 0) // automatic: chosen while playing
+                break;
+            p.internalRes = std::max(1, std::min(2, p.internalRes + dir));
+            // The picture of twice the size is made from the samples of anti-aliasing.
+            if (p.internalRes >= 2 && p.ssaa < 2 && maxSS >= 2)
+                p.ssaa = 2;
+            break;
+        case I_SSAA:
+        {
+            static const int kRates[] = {0, 1, 2, 4, 8, 16};
+            int i = 0;
+            while (i < 5 && kRates[i] != p.ssaa)
+                ++i;
+            i = std::max(0, std::min(5, i + dir));
+            while (i > 0 && kRates[i] > maxSS)
+                --i;
+            p.ssaa = kRates[i];
+            if (p.ssaa == 1)
+                p.internalRes = 1;
+            break;
+        }
+        case I_FILTER:
+            p.filter = (p.filter + dir + 3) % 3;
+            break;
+        case I_ASPECT:
+        {
+            // 4:3, 16:9 wide (when the game has it), 16:9 stretched, fill
+            static const int kOrder[4] = {0, 3, 1, 2};
+            int i = 0;
+            while (i < 3 && kOrder[i] != p.aspect)
+                ++i;
+            do
+                i = (i + dir + 4) % 4;
+            while (kOrder[i] == 3 && !g_ps2xWideFn.load());
+            p.aspect = kOrder[i];
+            break;
+        }
+        case I_HUD:
+            p.hud = std::max(50, std::min(150, p.hud + dir * 10));
+            break;
+        case I_TEX:
+            if (!g_ps2xPgsTexturePack.empty())
+                p.newTex = !p.newTex;
+            break;
+        case I_BLUR:
+            p.blur = !p.blur;
+            break;
+        case I_VSYNC:
+            p.vsync = !p.vsync;
+            break;
+        case I_FGEN:
+            p.frameGen = !p.frameGen;
+            break;
+        case I_FPS:
+            p.fps = !p.fps;
+            break;
+        default:
+            break;
+        }
+    }
+
+    static void activate(int item)
+    {
+        if (item == I_APPLY)
+            applyAll();
+        else if (item == I_BACK)
+            closeMenu();
+        else
+            changeValue(item, 1);
+    }
+
+    static void cheatsInput(int dir, bool fire);
+    static void drawTabs(float cx, float y, float u);
+    static void input()
+    {
+        const double now = GetTime();
+        // L1 / R1 (Q / E): switch between the Display and Cheats pages.
+        if (IsKeyPressed(KEY_Q) || IsKeyPressed(KEY_E) || anyPadPressed(GAMEPAD_BUTTON_LEFT_TRIGGER_1) ||
+            anyPadPressed(GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
+        {
+            g_st.page = 1 - g_st.page;
+            g_st.anim = std::min(g_st.anim, 0.85f);
+            return;
+        }
+        const float ly = padAxis(GAMEPAD_AXIS_LEFT_Y), lx = padAxis(GAMEPAD_AXIS_LEFT_X);
+        int dir = 0;
+        if (IsKeyDown(KEY_UP) || anyPadDown(GAMEPAD_BUTTON_LEFT_FACE_UP) || ly < -0.6f)
+            dir = -2;
+        else if (IsKeyDown(KEY_DOWN) || anyPadDown(GAMEPAD_BUTTON_LEFT_FACE_DOWN) || ly > 0.6f)
+            dir = 2;
+        else if (IsKeyDown(KEY_LEFT) || anyPadDown(GAMEPAD_BUTTON_LEFT_FACE_LEFT) || lx < -0.6f)
+            dir = -1;
+        else if (IsKeyDown(KEY_RIGHT) || anyPadDown(GAMEPAD_BUTTON_LEFT_FACE_RIGHT) || lx > 0.6f)
+            dir = 1;
+        bool fire = false;
+        if (dir == 0)
+            g_st.repeatDir = 0;
+        else if (dir != g_st.repeatDir)
+        {
+            g_st.repeatDir = dir;
+            g_st.repeatAt = now + 0.35;
+            fire = true;
+        }
+        else if (now >= g_st.repeatAt)
+        {
+            g_st.repeatAt = now + 0.08;
+            fire = true;
+        }
+        if (g_st.page == 1)
+        {
+            cheatsInput(dir, fire);
+            return;
+        }
+        if (fire)
+        {
+            const bool onButtons = (g_st.sel == I_APPLY || g_st.sel == I_BACK);
+            if (dir == -2)
+                g_st.sel = onButtons ? I_FPS : (g_st.sel + I_APPLY - 1) % I_APPLY;
+            else if (dir == 2)
+                g_st.sel = onButtons ? I_MODE : (g_st.sel == I_FPS ? I_APPLY : g_st.sel + 1);
+            else if (onButtons)
+                g_st.sel = (g_st.sel == I_APPLY) ? I_BACK : I_APPLY; // left/right moves between the two buttons
+            else
+                changeValue(g_st.sel, dir);
+            if (g_st.sel == I_RES && g_st.pending.winMode == 2 && (dir == -2 || dir == 2))
+                g_st.sel += (dir > 0) ? 1 : -1;
+        }
+        // Cross / Enter: OK. Triangle / Start / V: Apply from anywhere. Circle / Escape / Backspace / SELECT: back.
+        if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_X) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+            activate(g_st.sel);
+        else if (IsKeyPressed(KEY_V) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_UP) || anyPadPressed(GAMEPAD_BUTTON_MIDDLE_RIGHT))
+            applyAll();
+        else if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_C) || IsKeyPressed(KEY_TAB) ||
+                 IsKeyPressed(KEY_F2) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || anyPadPressed(GAMEPAD_BUTTON_MIDDLE_LEFT))
+            closeMenu();
+    }
+
+    static void button(Rectangle r, const char *t, bool selected, bool highlight, float fs)
+    {
+        DrawRectangleRounded(r, 0.4f, 10, selected ? Color{214, 170, 84, 235} : Color{20, 28, 58, 235});
+        DrawRectangleRoundedLinesEx(r, 0.4f, 10, 1.5f, highlight || selected ? kGold : kGoldDim);
+        const Vector2 m = MeasureTextEx(g_fonts.body, t, fs, 1.0f);
+        const Vector2 p{r.x + (r.width - m.x) * 0.5f, r.y + (r.height - m.y) * 0.5f};
+        if (selected)
+            DrawTextEx(g_fonts.body, t, p, fs, 1.0f, Color{12, 18, 40, 255});
+        else
+            textShadow(g_fonts.body, t, p, fs, highlight ? kGold : kCream);
+    }
+
+    static void drawMenu()
+    {
+        const float W = static_cast<float>(GetScreenWidth()), H = static_cast<float>(GetScreenHeight());
+        const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f)); // base unit (one text line)
+        ensureFonts(static_cast<int>(u * 1.1f));
+        g_st.anim = std::min(1.0f, g_st.anim + GetFrameTime() * 6.0f);
+        const float a = g_st.anim;
+
+        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Color{0, 0, 0, static_cast<unsigned char>(140 * a)});
+        const int rows = I_APPLY; // setting lines
+        const float pw = std::min(W * 0.86f, u * 30.0f), rowH = u * 1.42f;
+        const float ph = u * 6.4f + rowH * rows + u * 2.4f + u * 2.6f;
+        const Rectangle panel{(W - pw) * 0.5f, (H - ph) * 0.5f + (1.0f - a) * u * 2.0f, pw, ph};
+        // Night-blue lacquer panel with a gold rim.
+        DrawRectangleRounded(panel, 0.06f, 12, Color{8, 14, 36, static_cast<unsigned char>(235 * a)});
+        const Rectangle inner{panel.x + u * 0.25f, panel.y + u * 0.25f, panel.width - u * 0.5f, panel.height - u * 0.5f};
+        DrawRectangleRoundedLinesEx(panel, 0.06f, 12, std::max(2.0f, u * 0.12f), Color{kGold.r, kGold.g, kGold.b, static_cast<unsigned char>(230 * a)});
+        DrawRectangleRoundedLinesEx(inner, 0.06f, 12, 1.0f, Color{kGold.r, kGold.g, kGold.b, static_cast<unsigned char>(70 * a)});
+
+        titleText("DISPLAY SETTINGS", Vector2{W * 0.5f, panel.y + u * 2.0f}, u * 2.2f);
+        drawTabs(W * 0.5f, panel.y + u * 3.9f, u);
+        const float lineY = panel.y + u * 4.9f;
+        DrawLineEx(Vector2{panel.x + u * 1.5f, lineY}, Vector2{panel.x + pw - u * 1.5f, lineY}, 1.5f, kGoldDim);
+
+        const Settings &s = g_set;
+        const Settings &p = g_st.pending;
+        const int realP = realInternal(p.internalRes, p.ssaa);
+        char buf[96];
+        const float fs = u * 1.0f;
+        const float x0 = panel.x + u * 2.4f, x1 = panel.x + pw - u * 2.0f;
+        for (int i = 0; i < rows; ++i)
+        {
+            const float y = lineY + u * 0.9f + rowH * i;
+            const bool selected = (i == g_st.sel);
+            const char *label = "";
+            const char *value = nullptr;
+            bool enabled = true, changed = false;
+            switch (i)
+            {
+            case I_MODE:
+                label = "Display mode";
+                value = p.winMode == 1 ? "Fullscreen" : p.winMode == 2 ? "Borderless" : "Windowed";
+                changed = p.winMode != s.winMode;
+                break;
+            case I_RES:
+                label = "Resolution";
+                if (p.winMode == 2) { value = "Desktop"; enabled = false; }
+                else { std::snprintf(buf, sizeof(buf), "%d x %d", p.resW, p.resH); value = buf; }
+                changed = p.resW != s.resW || p.resH != s.resH;
+                break;
+            case I_INTERNAL:
+            {
+                label = "Internal resolution";
+                static char ib[64];
+                if (p.ssaa == 0)
+                {
+                    std::snprintf(ib, sizeof(ib), "Auto  (up to 1024 x 896)");
+                    enabled = false;
+                }
+                else
+                    std::snprintf(ib, sizeof(ib), "%dx  (%d x %d)", realP, 512 * realP, 448 * realP);
+                value = ib;
+                changed = p.internalRes != s.internalRes;
+                break;
+            }
+            case I_SSAA: label = "Anti-aliasing"; value = ssaaName(p.ssaa); changed = p.ssaa != s.ssaa; break;
+            case I_FILTER: label = "Upscaling"; value = p.filter == 0 ? "Sharp pixels" : p.filter == 1 ? "Smooth" : "FSR 1.0"; changed = p.filter != s.filter; break;
+            case I_ASPECT: label = "Aspect ratio"; value = p.aspect == 1 ? "16:9 Stretched" : p.aspect == 2 ? "Fill window" : p.aspect == 3 ? "16:9 Wide" : "4:3 Original"; changed = p.aspect != s.aspect; break;
+            case I_HUD:
+                label = "HUD size";
+                if (!g_ps2xWideFn.load()) { value = "Original"; enabled = false; }
+                else { std::snprintf(buf, sizeof(buf), "%d%%", p.hud); value = buf; }
+                changed = p.hud != s.hud;
+                break;
+            case I_TEX:
+                label = "Textures";
+                if (g_ps2xPgsTexturePack.empty()) { value = "Original"; enabled = false; }
+                else value = p.newTex ? "New (4x)" : "Original";
+                changed = p.newTex != s.newTex;
+                break;
+            case I_BLUR: label = "Background blur"; value = p.blur ? "Original" : "Off"; changed = p.blur != s.blur; break;
+            case I_VSYNC: label = "V-Sync"; value = p.vsync ? "On" : "Off"; changed = p.vsync != s.vsync; break;
+            case I_FGEN: label = "Frame generation"; value = p.frameGen ? "On  (120 fps)" : "Off"; changed = p.frameGen != s.frameGen; break;
+            case I_FPS: label = "FPS counter"; value = p.fps ? "On" : "Off"; changed = p.fps != s.fps; break;
+            }
+            if (selected)
+            {
+                DrawRectangleGradientH(static_cast<int>(panel.x + u * 1.2f), static_cast<int>(y - rowH * 0.42f),
+                                       static_cast<int>(pw - u * 2.4f), static_cast<int>(rowH * 0.84f),
+                                       Color{214, 170, 84, 70}, Color{214, 170, 84, 8});
+                marker(Vector2{x0 - u * 0.7f, y}, u * 0.55f);
+            }
+            const Color lc = !enabled ? kGrey : selected ? Color{255, 240, 200, 255} : kCream;
+            const Vector2 lm = MeasureTextEx(g_fonts.body, label, fs, 1.0f);
+            textShadow(g_fonts.body, label, Vector2{x0, y - lm.y * 0.5f}, fs, lc);
+            if (changed)
+                DrawCircleV(Vector2{x0 + lm.x + u * 0.5f, y}, u * 0.17f, kOrange); // not applied yet
+            if (value)
+            {
+                const Vector2 vm = MeasureTextEx(g_fonts.body, value, fs, 1.0f);
+                const float vx = x1 - vm.x - (enabled ? u * 1.2f : 0.0f);
+                textShadow(g_fonts.body, value, Vector2{vx, y - vm.y * 0.5f}, fs, enabled ? (selected || changed ? kGold : kCream) : kGrey);
+                if (enabled && selected)
+                {
+                    arrow(Vector2{vx - u * 0.8f, y}, u * 0.45f, false, kGold);
+                    arrow(Vector2{x1 - u * 0.35f, y}, u * 0.45f, true, kGold);
+                }
+            }
+        }
+
+        // Apply / Back buttons.
+        const bool dirty = !sameSettings(p, s);
+        const float by = lineY + u * 0.9f + rowH * rows + u * 0.5f;
+        const float bw = u * 7.0f, bh = u * 1.7f, gap = u * 1.2f;
+        const float bx = W * 0.5f - bw - gap * 0.5f;
+        button(Rectangle{bx, by - bh * 0.5f + u * 0.4f, bw, bh}, dirty ? "Apply *" : "Apply", g_st.sel == I_APPLY, dirty, fs);
+        button(Rectangle{bx + bw + gap, by - bh * 0.5f + u * 0.4f, bw, bh}, "Back", g_st.sel == I_BACK, false, fs);
+
+        // Footer: hint for the selected line and the buttons.
+        const float fy = panel.y + ph - u * 1.5f;
+        DrawLineEx(Vector2{panel.x + u * 1.5f, fy - u * 0.9f}, Vector2{panel.x + pw - u * 1.5f, fy - u * 0.9f}, 1.5f, kGoldDim);
+        const char *hint = "";
+        switch (g_st.sel)
+        {
+        case I_MODE: hint = "Window, fullscreen or borderless"; break;
+        case I_RES: hint = p.winMode == 1 ? "Screen mode used in fullscreen" : "Window size"; break;
+        case I_INTERNAL: hint = p.ssaa == 0 ? "Double where 60 fps allow it" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
+        case I_SSAA: hint = p.ssaa == 0 ? "The best that keeps 60 fps in each place" : p.ssaa > 1 ? "Smoother edges; each step costs GPU time" : "No anti-aliasing (fastest)"; break;
+        case I_FILTER: hint = p.filter == 2 ? "AMD FSR 1.0: edge-aware upscale + sharpening" : p.filter == 1 ? "Bilinear blending" : "Crisp pixels, no blending"; break;
+        case I_ASPECT: hint = p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
+        case I_HUD: hint = "Health dials and radar"; break;
+        case I_BLUR: hint = "Off: no ghost images"; break;
+        case I_VSYNC: hint = "On avoids tearing"; break;
+        case I_FGEN: hint = ps2xfg::screenFast() ? "Smoother; controls half a frame later" : "No effect on this 60 Hz screen"; break;
+        case I_FPS: hint = "Shows game and display frame rates"; break;
+        case I_APPLY: hint = dirty ? "Apply and save the changes" : "Nothing to apply"; break;
+        case I_BACK: hint = dirty ? "Leave without applying the changes" : "Back to the game"; break;
+        default: break;
+        }
+        if (GetTime() < g_st.flashUntil)
+            hint = g_st.flash.c_str();
+        const float hs = u * 0.8f;
+        textShadow(g_fonts.body, hint, Vector2{x0, fy - hs * 0.5f}, hs, Color{220, 205, 170, 230});
+        float hx = x1;
+        const struct { Btn b; const char *t; } kHelp[] = {{Btn::Circle, "Back"}, {Btn::Triangle, "Apply"}, {Btn::Cross, "OK"}};
+        for (const auto &h : kHelp)
+        {
+            const Vector2 m = MeasureTextEx(g_fonts.body, h.t, hs, 1.0f);
+            hx -= m.x;
+            textShadow(g_fonts.body, h.t, Vector2{hx, fy - m.y * 0.5f}, hs, kCream);
+            hx -= u * 0.95f;
+            buttonIcon(Vector2{hx, fy}, u * 0.55f, h.b);
+            hx -= u * 1.3f;
+        }
+    }
+
+    struct CheatWrite { uint32_t addr; uint32_t value; int size; };
+    static std::string g_cheatPath;
+    static std::vector<CheatWrite> g_cheats;
+
+    static int cheatCount()
+    {
+        return g_ps2xCheats.load() ? std::min(32, g_ps2xCheatCount.load()) : 0;
+    }
+
+    static void toggleCheat(int i)
+    {
+        const Ps2xCheat *list = g_ps2xCheats.load();
+        g_set.cheats ^= (1u << i);
+        g_st.pending.cheats = g_set.cheats;
+        save();
+        setFlash(std::string(list[i].name) + ((g_set.cheats >> i) & 1u ? ": on" : ": off"));
+        std::fprintf(stderr, "[cheats] %s %s\n", list[i].name, (g_set.cheats >> i) & 1u ? "on" : "off");
+    }
+
+    static int warpCount()
+    {
+        return (g_ps2xWarps.load() && g_ps2xWarpFn.load()) ? g_ps2xWarpCount.load() : 0;
+    }
+
+    static int levelRows() { return g_st.level > 0 ? 1 : 0; }
+
+    static void cheatsInput(int dir, bool fire)
+    {
+        const int n = cheatCount(), nw = warpCount();
+        const int nl = levelRows(), levelRow = nl > 0 ? n : -1;
+        const int warpRow = nw > 0 ? n + nl : -1, backRow = n + nl + (nw > 0 ? 1 : 0);
+        const int rows = backRow + 1; // cheats, Level, Warp, Back
+        const int room = 30 - g_st.level;
+        if (fire)
+        {
+            if (dir == -2)
+                g_st.csel = (g_st.csel + rows - 1) % rows;
+            else if (dir == 2)
+                g_st.csel = (g_st.csel + 1) % rows;
+            else if ((dir == -1 || dir == 1) && g_st.csel < n)
+                toggleCheat(g_st.csel);
+            else if ((dir == -1 || dir == 1) && g_st.csel == warpRow)
+                g_st.warp = (g_st.warp + nw + dir) % nw;
+            else if ((dir == -1 || dir == 1) && g_st.csel == levelRow && room > 0)
+                g_st.levelAdd = (std::min(g_st.levelAdd, room) - 1 + room + dir) % room + 1;
+        }
+        if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_X) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+        {
+            if (g_st.csel < n)
+                toggleCheat(g_st.csel);
+            else if (g_st.csel == levelRow)
+            {
+                if (room > 0)
+                    g_st.levelGo = g_st.level + std::min(g_st.levelAdd, room);
+                else
+                    setFlash("Already at the top level");
+            }
+            else if (g_st.csel == warpRow)
+            {
+                g_st.warpGo = g_st.warp;
+                setFlash("Close the pause menu to go");
+                std::fprintf(stderr, "[warp] asked for %s\n", g_ps2xWarps.load()[g_st.warp].name);
+            }
+            else
+                closeMenu();
+        }
+        else if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_C) || IsKeyPressed(KEY_TAB) ||
+                 IsKeyPressed(KEY_F2) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || anyPadPressed(GAMEPAD_BUTTON_MIDDLE_LEFT))
+            closeMenu();
+    }
+
+    // Tab strip under the title: which page is shown, and that L1/R1 switches.
+    static void drawTabs(float cx, float y, float u)
+    {
+        const char *names[2] = {"Display", "Cheats"};
+        const float fs = u * 0.85f, gap = u * 1.4f;
+        const float w0 = MeasureTextEx(g_fonts.body, names[0], fs, 1.0f).x, w1 = MeasureTextEx(g_fonts.body, names[1], fs, 1.0f).x;
+        float x = cx - (w0 + w1 + gap) * 0.5f;
+        for (int i = 0; i < 2; ++i)
+        {
+            const Vector2 m = MeasureTextEx(g_fonts.body, names[i], fs, 1.0f);
+            const bool on = g_st.page == i;
+            textShadow(g_fonts.body, names[i], Vector2{x, y - m.y * 0.5f}, fs, on ? kGold : kGrey);
+            if (on)
+                DrawLineEx(Vector2{x, y + m.y * 0.55f}, Vector2{x + m.x, y + m.y * 0.55f}, 2.0f, kGold);
+            x += m.x + gap;
+        }
+        const char *k = "L1 / R1";
+        const float ks = u * 0.6f;
+        const Vector2 km = MeasureTextEx(g_fonts.body, k, ks, 1.0f);
+        textShadow(g_fonts.body, k, Vector2{x - gap * 0.5f + u * 0.6f, y - km.y * 0.5f}, ks, kGoldDim);
+    }
+
+    static void drawCheats()
+    {
+        const float W = static_cast<float>(GetScreenWidth()), H = static_cast<float>(GetScreenHeight());
+        const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f));
+        ensureFonts(static_cast<int>(u * 1.1f));
+        g_st.anim = std::min(1.0f, g_st.anim + GetFrameTime() * 6.0f);
+        const float a = g_st.anim;
+        const Ps2xCheat *list = g_ps2xCheats.load();
+        const int n = cheatCount();
+        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Color{0, 0, 0, static_cast<unsigned char>(140 * a)});
+        const float pw = std::min(W * 0.86f, u * 30.0f), rowH = u * 1.42f;
+        const int nl = levelRows(), nw = warpCount(), warpRow = nw > 0 ? n + nl : -1, backRow = n + nl + (nw > 0 ? 1 : 0);
+        const int shown = std::max(1, n) + nl + (nw > 0 ? 1 : 0) + (g_cheats.empty() ? 0 : 1);
+        const float ph = u * 6.4f + rowH * shown + u * 2.4f + u * 2.6f;
+        const Rectangle panel{(W - pw) * 0.5f, (H - ph) * 0.5f + (1.0f - a) * u * 2.0f, pw, ph};
+        DrawRectangleRounded(panel, 0.06f, 12, Color{8, 14, 36, static_cast<unsigned char>(235 * a)});
+        DrawRectangleRoundedLinesEx(panel, 0.06f, 12, std::max(2.0f, u * 0.12f), Color{kGold.r, kGold.g, kGold.b, static_cast<unsigned char>(230 * a)});
+        titleText("CHEATS", Vector2{W * 0.5f, panel.y + u * 2.0f}, u * 2.2f);
+        drawTabs(W * 0.5f, panel.y + u * 3.9f, u);
+        const float lineY = panel.y + u * 4.9f;
+        DrawLineEx(Vector2{panel.x + u * 1.5f, lineY}, Vector2{panel.x + pw - u * 1.5f, lineY}, 1.5f, kGoldDim);
+        const float fs = u * 1.0f;
+        const float x0 = panel.x + u * 2.4f, x1 = panel.x + pw - u * 2.0f;
+        float y = lineY + u * 0.9f;
+        if (n == 0)
+        {
+            textShadow(g_fonts.body, "No cheats for this game yet", Vector2{x0, y - fs * 0.5f}, fs, kGrey);
+            y += rowH;
+        }
+        for (int i = 0; i < n; ++i, y += rowH)
+        {
+            const bool selected = (i == g_st.csel), on = ((g_set.cheats >> i) & 1u) != 0u;
+            if (selected)
+            {
+                DrawRectangleGradientH(static_cast<int>(panel.x + u * 1.2f), static_cast<int>(y - rowH * 0.42f),
+                                       static_cast<int>(pw - u * 2.4f), static_cast<int>(rowH * 0.84f),
+                                       Color{214, 170, 84, 70}, Color{214, 170, 84, 8});
+                marker(Vector2{x0 - u * 0.7f, y}, u * 0.55f);
+            }
+            const Vector2 lm = MeasureTextEx(g_fonts.body, list[i].name, fs, 1.0f);
+            textShadow(g_fonts.body, list[i].name, Vector2{x0, y - lm.y * 0.5f}, fs, selected ? Color{255, 240, 200, 255} : kCream);
+            const char *v = on ? "On" : "Off";
+            const Vector2 vm = MeasureTextEx(g_fonts.body, v, fs, 1.0f);
+            textShadow(g_fonts.body, v, Vector2{x1 - vm.x, y - vm.y * 0.5f}, fs, on ? kGold : kGrey);
+        }
+        // Rows with a value chosen by left / right.
+        const auto valueRow = [&](int row, const char *label, const char *v, bool arrows)
+        {
+            const bool selected = g_st.csel == row;
+            if (selected)
+            {
+                DrawRectangleGradientH(static_cast<int>(panel.x + u * 1.2f), static_cast<int>(y - rowH * 0.42f),
+                                       static_cast<int>(pw - u * 2.4f), static_cast<int>(rowH * 0.84f),
+                                       Color{214, 170, 84, 70}, Color{214, 170, 84, 8});
+                marker(Vector2{x0 - u * 0.7f, y}, u * 0.55f);
+            }
+            const Vector2 lm = MeasureTextEx(g_fonts.body, label, fs, 1.0f);
+            textShadow(g_fonts.body, label, Vector2{x0, y - lm.y * 0.5f}, fs, selected ? Color{255, 240, 200, 255} : kCream);
+            const Vector2 vm = MeasureTextEx(g_fonts.body, v, fs, 1.0f);
+            const float vx = x1 - vm.x - (selected ? u * 0.9f : 0.0f);
+            textShadow(g_fonts.body, v, Vector2{vx, y - vm.y * 0.5f}, fs, kGold);
+            if (selected && arrows)
+            {
+                arrow(Vector2{vx - u * 0.7f, y}, u * 0.35f, false, kGold);
+                arrow(Vector2{x1 - u * 0.25f, y}, u * 0.35f, true, kGold);
+            }
+            y += rowH;
+        };
+        if (nl > 0)
+        {
+            const int room = 30 - g_st.level, add = std::min(g_st.levelAdd, room);
+            char v[48];
+            if (room > 0)
+                std::snprintf(v, sizeof(v), "+%d  (Lv %d to %d)", add, g_st.level, g_st.level + add);
+            else
+                std::snprintf(v, sizeof(v), "Lv 30 (top)");
+            valueRow(n, "Level up", v, room > 0);
+        }
+        if (nw > 0)
+            valueRow(warpRow, "Warp to", g_ps2xWarps.load()[std::min(g_st.warp, nw - 1)].name, true);
+        if (!g_cheats.empty())
+        {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "Custom codes (ps2x_cheats.pnach): %zu", g_cheats.size());
+            textShadow(g_fonts.body, buf, Vector2{x0, y - fs * 0.4f}, fs * 0.8f, kGrey);
+            y += rowH;
+        }
+        const float bw = u * 7.0f, bh = u * 1.7f;
+        button(Rectangle{W * 0.5f - bw * 0.5f, y + u * 0.2f - bh * 0.5f + u * 0.4f, bw, bh}, "Back", g_st.csel == backRow, false, fs);
+        const float fy = panel.y + ph - u * 1.5f;
+        DrawLineEx(Vector2{panel.x + u * 1.5f, fy - u * 0.9f}, Vector2{panel.x + pw - u * 1.5f, fy - u * 0.9f}, 1.5f, kGoldDim);
+        const char *hint = g_st.csel < n                      ? list[g_st.csel].hint
+                           : (nl > 0 && g_st.csel == n)       ? "Left / Right: how many levels, Cross: give them"
+                           : g_st.csel < backRow              ? "Left / Right: choose, Cross: go there"
+                                                              : "Back to the game";
+        if (GetTime() < g_st.flashUntil)
+            hint = g_st.flash.c_str();
+        textShadow(g_fonts.body, hint, Vector2{x0, fy - u * 0.4f}, u * 0.8f, Color{220, 205, 170, 230});
+    }
+
+    static void drawPrompt()
+    {
+        const float W = static_cast<float>(GetScreenWidth()), H = static_cast<float>(GetScreenHeight());
+        const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f));
+        ensureFonts(static_cast<int>(u * 1.1f));
+        const char *t = g_wideNow ? "Settings" : "Settings & cheats"; // short: the game's help bar ends just left of it
+        const char *k = "SELECT";
+        const float fs = u * 0.8f, ks = u * 0.6f;
+        const Vector2 m = MeasureTextEx(g_fonts.body, t, fs, 1.0f);
+        const Vector2 km = MeasureTextEx(g_fonts.body, k, ks, 1.0f);
+        const float bh = u * 1.6f, pill = km.x + u * 0.8f;
+        const float bw = pill + m.x + u * 1.9f;
+        const Rectangle r{W - bw - u * 0.8f, H - bh - u * 0.8f, bw, bh};
+        DrawRectangleRounded(r, 0.45f, 10, Color{8, 14, 36, 200});
+        DrawRectangleRoundedLinesEx(r, 0.45f, 10, 1.5f, kGoldDim);
+        const Rectangle pr{r.x + u * 0.5f, r.y + (bh - km.y * 1.25f) * 0.5f, pill, km.y * 1.25f};
+        DrawRectangleRounded(pr, 0.5f, 8, kGold);
+        DrawTextEx(g_fonts.body, k, Vector2{pr.x + (pill - km.x) * 0.5f, pr.y + (pr.height - km.y) * 0.5f}, ks, 1.0f, Color{12, 18, 40, 255});
+        textShadow(g_fonts.body, t, Vector2{pr.x + pill + u * 0.6f, r.y + (bh - m.y) * 0.5f}, fs, kCream);
+    }
+
+    static void drawFps(uint64_t vsyncTick)
+    {
+        static double t0 = GetTime();
+        static uint64_t v0 = vsyncTick;
+        static float gameFps = 0.0f;
+        const double now = GetTime();
+        if (now - t0 >= 0.5)
+        {
+            gameFps = static_cast<float>((vsyncTick - v0) / (now - t0));
+            t0 = now;
+            v0 = vsyncTick;
+        }
+        const float H = static_cast<float>(GetScreenHeight());
+        const float u = std::max(8.0f, H / 30.0f);
+        ensureFonts(static_cast<int>(u * 1.1f));
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Game %.0f   Display %d", gameFps, GetFPS());
+        const float fs = u * 0.75f;
+        const Vector2 m = MeasureTextEx(g_fonts.body, buf, fs, 1.0f);
+        DrawRectangleRounded(Rectangle{u * 0.5f, u * 0.5f, m.x + u, m.y + u * 0.4f}, 0.4f, 8, Color{0, 0, 0, 150});
+        DrawTextEx(g_fonts.body, buf, Vector2{u, u * 0.7f}, fs, 1.0f, gameFps >= 58.0f ? Color{150, 235, 140, 255} : Color{255, 190, 90, 255});
+    }
+
+    // ---------------------------------------------------------------- per-frame entry points (host thread)
+    // ---- Cheats: a PCSX2-style .pnach (PS2X_CHEATS, default ps2x_cheats.pnach next to the runner). Every
+    // "patch=1,EE,ADDR,extended|word|short|byte,VALUE" line is written to guest RAM each frame, like PCSX2 does.
+    // A section whose header starts with "[-" is off. The file is re-read when it changes.
+    static void cheatsReload()
+    {
+        static long long lastStamp = -1;
+        static double lastCheck = -10.0;
+        const double now = GetTime();
+        if (now - lastCheck < 1.0 || g_cheatPath.empty())
+            return;
+        lastCheck = now;
+        const long long stamp = FileExists(g_cheatPath.c_str()) ? GetFileModTime(g_cheatPath.c_str()) : 0;
+        if (stamp == lastStamp)
+            return;
+        lastStamp = stamp;
+        g_cheats.clear();
+        std::ifstream in(g_cheatPath);
+        std::string line;
+        bool on = true;
+        while (std::getline(in, line))
+        {
+            line = trim(line);
+            if (line.empty() || line[0] == '/' || line[0] == ';' || line[0] == '#')
+                continue;
+            if (line[0] == '[')
+            {
+                on = line.size() < 2 || line[1] != '-';
+                continue;
+            }
+            if (!on || line.rfind("patch", 0) != 0)
+                continue;
+            const size_t eq = line.find('=');
+            std::vector<std::string> f;
+            std::stringstream ss(line.substr(eq + 1));
+            std::string tok;
+            while (std::getline(ss, tok, ','))
+                f.push_back(trim(tok));
+            if (f.size() < 5 || f[1] != "EE")
+                continue;
+            uint32_t addr = static_cast<uint32_t>(std::strtoul(f[2].c_str(), nullptr, 16));
+            const uint32_t value = static_cast<uint32_t>(std::strtoul(f[4].c_str(), nullptr, 16));
+            int size = 4;
+            if (f[3] == "extended")
+            {
+                const uint32_t kind = addr >> 28;
+                if (kind > 2u)
+                    continue; // only plain writes
+                size = kind == 0u ? 1 : (kind == 1u ? 2 : 4);
+                addr &= 0x01FFFFFFu;
+            }
+            else if (f[3] == "short")
+                size = 2;
+            else if (f[3] == "byte")
+                size = 1;
+            g_cheats.push_back({addr & 0x01FFFFFFu, value, size});
+        }
+        std::fprintf(stderr, "[cheats] %zu writes from %s\n", g_cheats.size(), g_cheatPath.c_str());
+    }
+    static void cheatsApply(uint8_t *rdram)
+    {
+        cheatsReload();
+        if (!rdram)
+            return;
+        if (const Ps2xCheat *list = g_ps2xCheats.load())
+        {
+            const int n = std::min(32, g_ps2xCheatCount.load());
+            for (int i = 0; i < n; ++i)
+                if ((g_set.cheats >> i) & 1u)
+                    list[i].apply(rdram);
+        }
+        for (const auto &c : g_cheats)
+        {
+            if (c.addr + static_cast<uint32_t>(c.size) > 0x02000000u)
+                continue;
+            if (c.size == 1)
+                rdram[c.addr] = static_cast<uint8_t>(c.value);
+            else if (c.size == 2)
+            {
+                const uint16_t v = static_cast<uint16_t>(c.value);
+                std::memcpy(rdram + c.addr, &v, 2);
+            }
+            else
+                std::memcpy(rdram + c.addr, &c.value, 4);
+        }
+    }
+    // PS2X_LIVE_SNAP dir: a file named "ramreq" there makes the next frame dump all 32 MB of guest RAM to
+    // ram_<contents of ramreq>.bin (memory search for cheats); ramreq is then removed.
+    static void liveRam(const uint8_t *rdram)
+    {
+        static const char *dir = std::getenv("PS2X_LIVE_SNAP");
+        if (!dir || !rdram)
+            return;
+        static double lastCheck = 0.0;
+        if (GetTime() - lastCheck < 0.2)
+            return;
+        lastCheck = GetTime();
+        const std::string req = std::string(dir) + "/ramreq";
+        if (!FileExists(req.c_str()))
+            return;
+        std::string label;
+        {
+            std::ifstream in(req);
+            std::getline(in, label);
+            label = trim(label);
+        }
+        std::remove(req.c_str());
+        const std::string out = std::string(dir) + "/ram_" + (label.empty() ? "x" : label) + ".bin";
+        if (FILE *f = std::fopen(out.c_str(), "wb"))
+        {
+            std::fwrite(rdram, 1, 0x02000000u, f);
+            std::fclose(f);
+        }
+        std::fprintf(stderr, "[liveram] %s\n", out.c_str());
+    }
+
+    static void start(const std::string &dir)
+    {
+        if (const char *c = std::getenv("PS2X_CHEATS"))
+            g_cheatPath = c;
+        else
+            g_cheatPath = dir + "/ps2x_cheats.pnach";
+        load(dir);
+        applyWindow(g_set);
+        applyVsync(g_set.vsync);
+    }
+
+    // Picture rectangle of aspect ratio `ar` fitted (centred) into W x H.
+    static Rectangle fitRect(float W, float H, float ar)
+    {
+        float dw = W, dh = H;
+        if (ar > 0.0f)
+        {
+            if (W / H > ar)
+                dw = H * ar;
+            else
+                dh = W / ar;
+        }
+        return Rectangle{(W - dw) * 0.5f, (H - dh) * 0.5f, dw, dh};
+    }
+
+    // Output pixels the scaler works at. An M1 needs 2 ms a frame for a 2560x1440 Retina window, and 1.5 million show
+    // all there is in the picture (1024x896 at most) there; the display does the rest.
+#if defined(__APPLE__)
+    static constexpr float kMaxScalerPixels = 1500000.0f;
+#else
+    static constexpr float kMaxScalerPixels = 3840.0f * 2160.0f;
+#endif
+
+    static void pass(Texture2D &from, bool flipped, RenderTexture2D &to, const Shader *shader)
+    {
+        const float fw = static_cast<float>(from.width), fh = static_cast<float>(from.height);
+        BeginTextureMode(to);
+        ClearBackground(BLACK);
+        if (shader)
+            BeginShaderMode(*shader);
+        DrawTexturePro(from, Rectangle{0.0f, 0.0f, fw, flipped ? -fh : fh},
+                       Rectangle{0.0f, 0.0f, static_cast<float>(to.texture.width), static_cast<float>(to.texture.height)}, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        if (shader)
+            EndShaderMode();
+        EndTextureMode();
+    }
+
+    // The game picture at ow x oh real pixels, in a target of its own (null: draw the picture itself, smoothed).
+    static Texture2D *scalePicture(Texture2D &tex, int ow, int oh)
+    {
+        SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+        if (ow <= 0 || oh <= 0 || !fsrReady())
+            return nullptr;
+        const int iw = tex.width, ih = tex.height;
+        const bool shrinks = ow < iw || oh < ih; // in one direction is enough: 1024x896 in a 1280x720 window
+        if (g_set.filter == 1 && !shrinks)
+            return nullptr;
+        const float area = static_cast<float>(ow) * static_cast<float>(oh);
+        if (g_set.filter == 2 && area > kMaxScalerPixels)
+        {
+            const float k = std::sqrt(kMaxScalerPixels / area);
+            ow = static_cast<int>(static_cast<float>(ow) * k);
+            oh = static_cast<int>(static_cast<float>(oh) * k);
+        }
+        if (g_fsr.rtW != ow || g_fsr.rtH != oh)
+        {
+            if (g_fsr.rtW)
+            {
+                UnloadRenderTexture(g_fsr.rt);
+                UnloadRenderTexture(g_fsr.sharp);
+            }
+            g_fsr.rt = LoadRenderTexture(ow, oh);
+            g_fsr.sharp = LoadRenderTexture(ow, oh);
+            SetTextureFilter(g_fsr.sharp.texture, TEXTURE_FILTER_BILINEAR);
+            SetTextureFilter(g_fsr.rt.texture, TEXTURE_FILTER_BILINEAR);
+            g_fsr.rtW = ow;
+            g_fsr.rtH = oh;
+        }
+        const float inSize[2] = {static_cast<float>(iw), static_cast<float>(ih)};
+        const float outSize[2] = {static_cast<float>(ow), static_cast<float>(oh)};
+        if (ow < iw || oh < ih)
+        {
+            SetShaderValue(g_fsr.resample, g_fsr.reIn, inSize, SHADER_UNIFORM_VEC2);
+            SetShaderValue(g_fsr.resample, g_fsr.reOut, outSize, SHADER_UNIFORM_VEC2);
+            pass(tex, false, g_fsr.rt, &g_fsr.resample);
+        }
+        else if (g_set.filter == 0)
+        {
+            SetShaderValue(g_fsr.hard, g_fsr.haIn, inSize, SHADER_UNIFORM_VEC2);
+            SetShaderValue(g_fsr.hard, g_fsr.haOut, outSize, SHADER_UNIFORM_VEC2);
+            pass(tex, false, g_fsr.rt, &g_fsr.hard);
+        }
+        else
+        {
+            SetShaderValue(g_fsr.easu, g_fsr.easuInSize, inSize, SHADER_UNIFORM_VEC2);
+            pass(tex, false, g_fsr.rt, &g_fsr.easu);
+        }
+        if (g_set.filter != 2)
+            return &g_fsr.rt.texture;
+        const float sharp = 0.87f; // RCAS sharpness exp2(-0.2 stops)
+        SetShaderValue(g_fsr.rcas, g_fsr.rcasSharp, &sharp, SHADER_UNIFORM_FLOAT);
+        pass(g_fsr.rt.texture, true, g_fsr.sharp, &g_fsr.rcas);
+        return &g_fsr.sharp.texture;
+    }
+
+    // Whole pixels, so that a picture of exactly that size is shown one to one.
+    static Rectangle wholePixels(Rectangle r)
+    {
+        const float x = std::floor(r.x + 0.5f), y = std::floor(r.y + 0.5f);
+        return Rectangle{x, y, std::max(1.0f, std::floor(r.x + r.width + 0.5f) - x), std::max(1.0f, std::floor(r.y + r.height + 0.5f) - y)};
+    }
+
+    static RenderTexture2D g_fullRt{};
+    static int g_fullW = 0, g_fullH = 0;
+
+    // The game image, every frame: sized from the live window (fullscreen / borderless / resized windows).
+    static void drawGame(Texture2D &tex, uint32_t srcW, uint32_t srcH)
+    {
+        if (g_pendingWindowSize)
+        {
+#if defined(__APPLE__)
+            if (!macIsFullscreen())
+#endif
+            {
+                g_pendingWindowSize = false;
+                placeWindow(g_set);
+            }
+        }
+        (void)srcW;
+        (void)srcH;
+        // Sizes in real pixels (a Retina window has two per point); drawing is in points.
+        const float W = static_cast<float>(GetScreenWidth()), H = static_cast<float>(GetScreenHeight());
+        if (W < 1.0f || H < 1.0f || tex.width < 1 || tex.height < 1)
+            return;
+        const float dpi = std::max(1.0f, static_cast<float>(GetRenderHeight()) / H);
+        const float ar = g_set.aspect == 2 ? 0.0f : (g_set.aspect == 1 || (g_set.aspect == 3 && g_wideNow)) ? 16.0f / 9.0f : 4.0f / 3.0f;
+        const auto show = [dpi](Texture2D &t, bool flipped, Rectangle px)
+        {
+            const float w = static_cast<float>(t.width), h = static_cast<float>(t.height);
+            DrawTexturePro(t, Rectangle{0.0f, 0.0f, w, flipped ? -h : h}, Rectangle{px.x / dpi, px.y / dpi, px.width / dpi, px.height / dpi}, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        };
+        const Rectangle screen = fitRect(W * dpi, H * dpi, 0.0f);
+        // Fullscreen at a lower resolution than the screen's: the picture is made at that size, then scaled up. At the
+        // screen's own size and above there is nothing to gain from a second scaling.
+        const float rw = static_cast<float>(std::max(320, g_set.resW)), rh = static_cast<float>(std::max(240, g_set.resH));
+        if (g_set.winMode == 1 && (rw < screen.width || rh < screen.height))
+        {
+            // Its shape is the chosen resolution's; the picture keeps its own shape on the screen in the end.
+            const Rectangle out = wholePixels(fitRect(screen.width, screen.height, ar));
+            const float k = std::min(1.0f, std::min(rw / screen.width, rh / screen.height));
+            const int w = std::max(1, static_cast<int>(out.width * k + 0.5f)), h = std::max(1, static_cast<int>(out.height * k + 0.5f));
+            if (g_fullW != w || g_fullH != h)
+            {
+                if (g_fullW)
+                    UnloadRenderTexture(g_fullRt);
+                g_fullRt = LoadRenderTexture(w, h);
+                SetTextureFilter(g_fullRt.texture, TEXTURE_FILTER_BILINEAR);
+                g_fullW = w;
+                g_fullH = h;
+            }
+            Texture2D *made = scalePicture(tex, w, h);
+            pass(made ? *made : tex, made != nullptr, g_fullRt, nullptr);
+            show(g_fullRt.texture, true, out);
+            return;
+        }
+        const Rectangle out = wholePixels(fitRect(screen.width, screen.height, ar));
+        Texture2D *made = scalePicture(tex, static_cast<int>(out.width), static_cast<int>(out.height));
+        show(made ? *made : tex, made != nullptr, out);
+    }
+
+    // PS2X_OVERLAY_TEST=<dir>: scripted check for test runs. Once the prompt has been offered for 2 s, opens the
+    // menu, walks the settings and writes the window (game + overlay) to <dir>/overlay_NN.png after each step.
+    // PS2X_OVERLAY_TEST_FULLSCREEN=1 also applies fullscreen for a moment and back.
+    static void testDriver(bool allowed)
+    {
+        static const char *dir = std::getenv("PS2X_OVERLAY_TEST");
+        if (!dir || !*dir)
+            return;
+        static const bool full = std::getenv("PS2X_OVERLAY_TEST_FULLSCREEN") != nullptr;
+        static double since = -1.0;
+        static int step = 0;
+        static double next = 0.0;
+        const double now = GetTime();
+        if (since < 0.0)
+        {
+            if (!allowed)
+                return;
+            since = now;
+            next = now + 2.0;
+        }
+        if (step > 20 || now < next)
+            return;
+        auto shot = [&](int n)
+        {
+            rlDrawRenderBatchActive(); // draw what is batched so far, then read the back buffer
+            Image img = LoadImageFromScreen();
+            char path[600];
+            std::snprintf(path, sizeof(path), "%s/overlay_%02d.png", dir, n);
+            ExportImage(img, path);
+            UnloadImage(img);
+            std::fprintf(stderr, "[overlay-test] step %d sel=%d screen %dx%d full=%d shot %s\n", step, g_st.sel, GetScreenWidth(),
+                         GetScreenHeight(), IsWindowFullscreen() ? 1 : 0, path);
+        };
+        switch (step)
+        {
+        case 0: shot(0); break;                                                   // prompt
+        case 1: openMenu(); break;
+        case 2: shot(1); break;                                                   // menu open
+        case 3: g_st.sel = I_INTERNAL; changeValue(I_INTERNAL, 1); changeValue(I_INTERNAL, 1); break;
+        case 4: shot(2); break;                                                   // 3x pending, marked
+        case 5: g_st.sel = I_APPLY; break;
+        case 6: shot(3); break;                                                   // Apply button selected
+        case 7: activate(I_APPLY); closeMenu(); break;                            // 3x FSR applied
+        case 8: shot(4); break;                                                   // game upscaled with FSR
+        case 9: openMenu(); g_st.pending.filter = 0; g_st.pending.internalRes = 1; applyAll(); closeMenu(); break;
+        case 10: shot(5); break;                                                  // sharp pixels for comparison
+        case 11:
+            if (full) { openMenu(); g_st.pending.winMode = 1; applyAll(); closeMenu(); }
+            break;
+        case 12: if (full) shot(6); break;                                        // fullscreen
+        case 13:
+            openMenu();
+            g_st.pending = Settings{};
+            applyAll();
+            closeMenu();
+            break;
+        case 14: shot(7); break;                                                  // defaults again
+        default: break;
+        }
+        ++step;
+        next = now + 1.5;
+    }
+
+    // Stall watchdog: the game's vblanks stopped for 3 s while the window still runs. Says what the EE thread is
+    // blocked on in host code (if anything) and what the GS thread is doing.
+    static void watchdog(uint64_t vsyncTick)
+    {
+        static uint64_t last = 0;
+        static double since = 0.0;
+        static bool reported = false;
+        const double now = GetTime();
+        if (vsyncTick != last || since == 0.0)
+        {
+            last = vsyncTick;
+            since = now;
+            reported = false;
+            return;
+        }
+        if (!reported && now - since > 3.0)
+        {
+            reported = true;
+            const char *ee = g_ps2xEeHostWait.load();
+            std::fprintf(stderr, "[watchdog] game stalled at vsync %llu for 3 s; EE host wait: %s; GS thread: %s\n",
+                         static_cast<unsigned long long>(vsyncTick), ee ? ee : "none (guest code)", g_ps2xPgsWhere.load());
+        }
+    }
+
+    // PS2X_LIVE_SNAP=<dir>: a screenshot of the window every PS2X_LIVE_SNAP_EVERY seconds (default 1) as
+    // live_NNN.png (300 kept, numbered round), the newest number in <dir>/latest, and the game mode word in
+    // <dir>/state. Lets a tester (or Claude) watch a bot run.
+    static void liveSnap(const uint8_t *rdram)
+    {
+        static const char *dir = std::getenv("PS2X_LIVE_SNAP");
+        if (!dir)
+            return;
+        static const double every = []() { const char *v = std::getenv("PS2X_LIVE_SNAP_EVERY"); return v && std::atof(v) > 0 ? std::atof(v) : 1.0; }();
+        static double next = 0.0;
+        static unsigned n = 0;
+        const double now = GetTime();
+        if (now < next)
+            return;
+        next = now + every;
+        rlDrawRenderBatchActive();
+        Image img = LoadImageFromScreen();
+        char path[600];
+        std::snprintf(path, sizeof(path), "%s/live_%03u.png", dir, n % 300u);
+        // Scaling and PNG compression (~150 ms) happen off the display thread: they made the picture stutter.
+        static std::atomic<bool> busy{false};
+        if (!busy.exchange(true))
+            std::thread([img, file = std::string(path)]() mutable
+                        {
+                if (img.width > 960)
+                    ImageResize(&img, img.width / 2, img.height / 2);
+                ExportImage(img, file.c_str());
+                UnloadImage(img);
+                busy.store(false); }).detach();
+        else
+            UnloadImage(img);
+        std::snprintf(path, sizeof(path), "%s/latest", dir);
+        if (FILE *f = std::fopen(path, "w"))
+        {
+            std::fprintf(f, "%u %.1f\n", n, now);
+            std::fclose(f);
+        }
+        std::snprintf(path, sizeof(path), "%s/state", dir);
+        if (FILE *f = std::fopen(path, "w"))
+        {
+            uint32_t mode = 0;
+            if (rdram)
+                std::memcpy(&mode, rdram + 0x2DDE48u, 4);
+            std::fprintf(f, "t=%.1f mode=0x%x\n", now, mode);
+            std::fclose(f);
+        }
+        std::fprintf(stderr, "[livesnap] #%u t=%.1f\n", n, now);
+        ++n;
+    }
+
+    // Tests, files in the PS2X_LIVE_SNAP folder: "setreq" (lines as in the settings file) applies settings, "shotreq"
+    // (a path) saves the window in full size.
+    static void testRequests()
+    {
+        static const char *const dir = std::getenv("PS2X_LIVE_SNAP");
+        static int skip = 0;
+        if (!dir || (++skip & 7))
+            return;
+        const std::string sets = std::string(dir) + "/setreq", shot = std::string(dir) + "/shotreq";
+        if (FILE *f = std::fopen(sets.c_str(), "r"))
+        {
+            g_st.pending = g_set;
+            Settings &p = g_st.pending;
+            char k[64], v[64];
+            while (std::fscanf(f, " %63[a-z_] = %63s", k, v) == 2)
+            {
+                const std::string key(k), val(v);
+                const int n = std::atoi(v);
+                if (key == "display_mode") p.winMode = val == "fullscreen" ? 1 : val == "borderless" ? 2 : 0;
+                else if (key == "resolution") std::sscanf(v, "%dx%d", &p.resW, &p.resH);
+                else if (key == "internal_resolution") p.internalRes = std::max(1, std::min(2, n));
+                else if (key == "ssaa") p.ssaa = val == "auto" ? 0 : n;
+                else if (key == "aspect") p.aspect = val == "16:9" ? 1 : val == "fill" ? 2 : val == "wide" ? 3 : 0;
+                else if (key == "filter") p.filter = val == "sharp" ? 0 : val == "smooth" ? 1 : 2;
+                else if (key == "vsync") p.vsync = n != 0;
+                else if (key == "hud_size") p.hud = n;
+                else if (key == "frame_generation") p.frameGen = n != 0;
+                else if (key == "textures") p.newTex = val != "original";
+            }
+            std::fclose(f);
+            std::remove(sets.c_str());
+            applyAll();
+        }
+        if (FILE *f = std::fopen(shot.c_str(), "r"))
+        {
+            char path[600] = {};
+            if (std::fgets(path, sizeof(path), f))
+                path[std::strcspn(path, "\r\n")] = 0;
+            std::fclose(f);
+            std::remove(shot.c_str());
+            rlDrawRenderBatchActive();
+            Image img = LoadImageFromScreen();
+            std::fprintf(stderr, "[shot] %s %dx%d screen %dx%d\n", path, img.width, img.height, GetScreenWidth(), GetScreenHeight());
+            ExportImage(img, path);
+            UnloadImage(img);
+        }
+    }
+
+    static void frame(const uint8_t *rdram, uint64_t vsyncTick)
+    {
+        testRequests();
+        watchdog(vsyncTick);
+        bool (*allowedFn)(const uint8_t *) = g_ps2xOverlayAllowedFn.load();
+        const bool allowed = allowedFn && rdram && allowedFn(rdram);
+        g_ps2xOverlayPromptVisible.store(allowed && !g_st.open);
+
+        uiScript();
+        if (g_st.releaseGuard && !anythingHeld())
+        {
+            g_st.releaseGuard = false;
+            g_ps2xOverlayOpen.store(false);
+        }
+        if (g_st.open)
+            input();
+        else if (!g_st.releaseGuard &&
+                 (IsKeyPressed(KEY_F2) || (allowed && (IsKeyPressed(KEY_TAB) || anyPadPressed(GAMEPAD_BUTTON_MIDDLE_LEFT)))))
+            openMenu();
+
+        if (g_set.fps)
+            drawFps(vsyncTick);
+        if (g_st.open)
+        {
+            if (g_st.page == 1)
+                drawCheats();
+            else
+                drawMenu();
+        }
+        else if (allowed && !g_st.releaseGuard)
+            drawPrompt();
+        testDriver(allowed); // after drawing, so its screenshots include the overlay
+        liveSnap(rdram);
+        liveRam(rdram);
+        cheatsApply(const_cast<uint8_t *>(rdram));
+        if (const auto wide = g_ps2xWideFn.load(); wide && rdram)
+            g_wideNow = wide(const_cast<uint8_t *>(rdram), g_set.aspect == 3, g_set.hud);
+        if (const auto levelGet = g_ps2xLevelGet.load(); levelGet && rdram)
+        {
+            if (g_st.levelGo > 0)
+            {
+                const auto levelSet = g_ps2xLevelSet.load();
+                const bool ok = levelSet && levelSet(const_cast<uint8_t *>(rdram), g_st.levelGo);
+                setFlash(ok ? "Done: reopen the pause menu to choose the stats" : "Not possible right now");
+                std::fprintf(stderr, "[cheats] level %d -> %d: %s\n", g_st.level, g_st.levelGo, ok ? "ok" : "refused");
+                g_st.levelGo = 0;
+                g_st.levelAdd = 1;
+            }
+            g_st.level = levelGet(rdram);
+        }
+        // Tests: a file "levelreq" (levels to add) in the PS2X_LIVE_SNAP folder does what the Level row does.
+        static const char *const levelDir = std::getenv("PS2X_LIVE_SNAP");
+        if (levelDir && g_st.level > 0)
+        {
+            static double nextCheck = 0.0;
+            if (GetTime() > nextCheck)
+            {
+                nextCheck = GetTime() + 0.5;
+                const std::string req = std::string(levelDir) + "/levelreq";
+                if (FILE *f = std::fopen(req.c_str(), "r"))
+                {
+                    int add = 0;
+                    if (std::fscanf(f, "%d", &add) == 1 && add > 0)
+                        g_st.levelGo = std::min(30, g_st.level + add);
+                    std::fclose(f);
+                    std::remove(req.c_str());
+                }
+            }
+        }
+        if (g_st.warpGo >= 0 && !g_st.open && rdram && g_st.warpGo < warpCount())
+        {
+            const Ps2xWarp &w = g_ps2xWarps.load()[g_st.warpGo];
+            if (g_ps2xWarpFn.load()(const_cast<uint8_t *>(rdram), w.area, w.scene))
+            {
+                std::fprintf(stderr, "[warp] %s (area %d scene %d)\n", w.name, w.area, w.scene);
+                g_st.warpGo = -1;
+            }
+        }
+        // Tests: a file "warpreq" ("area scene") in the PS2X_LIVE_SNAP folder warps too.
+        static const char *snapDir = std::getenv("PS2X_LIVE_SNAP");
+        static double nextWarpCheck = 0.0;
+        if (snapDir && rdram && g_ps2xWarpFn.load() && GetTime() > nextWarpCheck)
+        {
+            nextWarpCheck = GetTime() + 0.5;
+            const std::string req = std::string(snapDir) + "/warpreq";
+            int area = -1, scene = -1;
+            if (FILE *f = std::fopen(req.c_str(), "r"))
+            {
+                if (std::fscanf(f, "%d %d", &area, &scene) != 2)
+                    area = -1;
+                std::fclose(f);
+                if (area < 0 || g_ps2xWarpFn.load()(const_cast<uint8_t *>(rdram), area, scene))
+                {
+                    std::fprintf(stderr, "[warp] file: area %d scene %d\n", area, scene);
+                    std::remove(req.c_str());
+                }
+            }
+        }
+    }
+}

@@ -47,6 +47,8 @@ public:
     explicit VU1Interpreter(Unit unit = Unit::VU1);
 
     void reset();
+    // reset() without clearing the pipeline model: execute() clears it itself when it interprets.
+    void resetState();
 
     void execute(uint8_t *vuCode, uint32_t codeSize,
                  uint8_t *vuData, uint32_t dataSize,

@@ -1,0 +1,437 @@
+diff --git a/vulkan/command_buffer.cpp b/vulkan/command_buffer.cpp
+index a3505e4..d209f4b 100644
+--- a/vulkan/command_buffer.cpp
++++ b/vulkan/command_buffer.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ /* Copyright (c) 2017-2026 Hans-Kristian Arntzen
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining
+@@ -33,6 +34,7 @@
+ 
+ using namespace Util;
+ 
++unsigned long long g_granite_counts[4];
+ namespace Vulkan
+ {
+ template <typename T, typename... Ts>
+@@ -137,7 +139,8 @@ void CommandBuffer::fill_buffer(const Buffer &dst, uint32_t value)
+ 
+ void CommandBuffer::fill_buffer(const Buffer &dst, uint32_t value, VkDeviceSize offset, VkDeviceSize size)
+ {
+-	table.vkCmdFillBuffer(cmd, dst.get_buffer(), offset, size, value);
++	g_granite_counts[3]++;
++	(pgs_work_since_barrier = true, table.vkCmdFillBuffer)(cmd, dst.get_buffer(), offset, size, value);
+ 	checkpoint<CheckpointString>("fill-buffer");
+ }
+ 
+@@ -147,7 +150,8 @@ void CommandBuffer::copy_buffer(const Buffer &dst, VkDeviceSize dst_offset, cons
+ 	const VkBufferCopy region = {
+ 		src_offset, dst_offset, size,
+ 	};
+-	table.vkCmdCopyBuffer(cmd, src.get_buffer(), dst.get_buffer(), 1, &region);
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyBuffer)(cmd, src.get_buffer(), dst.get_buffer(), 1, &region);
+ 	checkpoint_with_signal<CheckpointString>("copy-buffer");
+ }
+ 
+@@ -159,7 +163,8 @@ void CommandBuffer::copy_buffer(const Buffer &dst, const Buffer &src)
+ 
+ void CommandBuffer::copy_buffer(const Buffer &dst, const Buffer &src, const VkBufferCopy *copies, size_t count)
+ {
+-	table.vkCmdCopyBuffer(cmd, src.get_buffer(), dst.get_buffer(), count, copies);
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyBuffer)(cmd, src.get_buffer(), dst.get_buffer(), count, copies);
+ 	checkpoint_with_signal<CheckpointString>("copy-buffer");
+ }
+ 
+@@ -175,7 +180,8 @@ void CommandBuffer::copy_image(const Vulkan::Image &dst, const Vulkan::Image &sr
+ 	region.srcSubresource = src_subresource;
+ 	region.dstSubresource = dst_subresource;
+ 
+-	table.vkCmdCopyImage(cmd, src.get_image(), src.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyImage)(cmd, src.get_image(), src.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+ 	               dst.get_image(), dst.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+ 	               1, &region);
+ 	checkpoint_with_signal<CheckpointString>("copy-image");
+@@ -209,7 +215,8 @@ void CommandBuffer::copy_image(const Image &dst, const Image &src)
+ 		VK_ASSERT(region.srcSubresource.aspectMask == region.dstSubresource.aspectMask);
+ 	}
+ 
+-	table.vkCmdCopyImage(cmd, src.get_image(), src.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyImage)(cmd, src.get_image(), src.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+ 	                     dst.get_image(), dst.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+ 	                     levels, regions);
+ 	checkpoint_with_signal<CheckpointString>("copy-image");
+@@ -218,7 +225,8 @@ void CommandBuffer::copy_image(const Image &dst, const Image &src)
+ void CommandBuffer::copy_buffer_to_image(const Image &image, const Buffer &buffer, unsigned num_blits,
+                                          const VkBufferImageCopy *blits)
+ {
+-	table.vkCmdCopyBufferToImage(cmd, buffer.get_buffer(),
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyBufferToImage)(cmd, buffer.get_buffer(),
+ 	                             image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), num_blits, blits);
+ 	checkpoint_with_signal<CheckpointString>("copy-buffer-to-image");
+ }
+@@ -226,7 +234,8 @@ void CommandBuffer::copy_buffer_to_image(const Image &image, const Buffer &buffe
+ void CommandBuffer::copy_image_to_buffer(const Buffer &buffer, const Image &image, unsigned num_blits,
+                                          const VkBufferImageCopy *blits)
+ {
+-	table.vkCmdCopyImageToBuffer(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyImageToBuffer)(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+ 	                             buffer.get_buffer(), num_blits, blits);
+ 	checkpoint_with_signal<CheckpointString>("copy-image-to-buffer");
+ }
+@@ -240,7 +249,8 @@ void CommandBuffer::copy_buffer_to_image(const Image &image, const Buffer &src,
+ 		row_length, slice_height,
+ 		subresource, offset, extent,
+ 	};
+-	table.vkCmdCopyBufferToImage(cmd, src.get_buffer(), image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyBufferToImage)(cmd, src.get_buffer(), image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+ 	                             1, &region);
+ 	checkpoint_with_signal<CheckpointString>("copy-buffer-to-image");
+ }
+@@ -254,7 +264,8 @@ void CommandBuffer::copy_image_to_buffer(const Buffer &buffer, const Image &imag
+ 		row_length, slice_height,
+ 		subresource, offset, extent,
+ 	};
+-	table.vkCmdCopyImageToBuffer(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdCopyImageToBuffer)(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+ 	                             buffer.get_buffer(), 1, &region);
+ 	checkpoint_with_signal<CheckpointString>("copy-image-to-buffer");
+ }
+@@ -278,12 +289,12 @@ void CommandBuffer::clear_image(const Image &image, const VkClearValue &value, V
+ 	range.layerCount = image.get_create_info().layers;
+ 	if (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+ 	{
+-		table.vkCmdClearDepthStencilImage(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
++		(pgs_work_since_barrier = true, table.vkCmdClearDepthStencilImage)(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+ 		                                  &value.depthStencil, 1, &range);
+ 	}
+ 	else
+ 	{
+-		table.vkCmdClearColorImage(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
++		(pgs_work_since_barrier = true, table.vkCmdClearColorImage)(cmd, image.get_image(), image.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+ 		                           &value.color, 1, &range);
+ 	}
+ }
+@@ -301,7 +312,7 @@ void CommandBuffer::clear_quad(unsigned attachment, const VkClearRect &rect, con
+ 	auto tmp_rect = rect;
+ 	rect2d_transform_xy(tmp_rect.rect, current_framebuffer_surface_transform,
+ 						framebuffer->get_width(), framebuffer->get_height());
+-	table.vkCmdClearAttachments(cmd, 1, &att, 1, &tmp_rect);
++	(pgs_work_since_barrier = true, table.vkCmdClearAttachments)(cmd, 1, &att, 1, &tmp_rect);
+ }
+ 
+ void CommandBuffer::clear_quad(const VkClearRect &rect, const VkClearAttachment *attachments, unsigned num_attachments)
+@@ -311,7 +322,7 @@ void CommandBuffer::clear_quad(const VkClearRect &rect, const VkClearAttachment
+ 	auto tmp_rect = rect;
+ 	rect2d_transform_xy(tmp_rect.rect, current_framebuffer_surface_transform,
+ 	                    framebuffer->get_width(), framebuffer->get_height());
+-	table.vkCmdClearAttachments(cmd, num_attachments, attachments, 1, &tmp_rect);
++	(pgs_work_since_barrier = true, table.vkCmdClearAttachments)(cmd, num_attachments, attachments, 1, &tmp_rect);
+ }
+ 
+ void CommandBuffer::begin_barrier_batch()
+@@ -355,13 +366,24 @@ void CommandBuffer::pixel_barrier()
+ 	VkMemoryBarrier barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+ 	barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+ 	barrier.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+-	table.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++	(pgs_work_since_barrier = false, table.vkCmdPipelineBarrier)(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+ 	                           VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, nullptr, 0, nullptr);
+ }
+ 
+ void CommandBuffer::barrier(VkPipelineStageFlags2 src_stages, VkAccessFlags2 src_access,
+                             VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access)
+ {
++	{
++		static const bool compute_only = getenv("PGS_COMPUTE_ONLY_BARRIERS") != nullptr;
++		if (compute_only)
++		{
++			const VkPipelineStageFlags2 xfer = VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
++			if (src_stages & xfer) src_stages = (src_stages & ~xfer) | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++			if (dst_stages & xfer) dst_stages = (dst_stages & ~xfer) | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++			src_access = (src_access & ~(VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT)) | ((src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0);
++			dst_access = (dst_access & ~(VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT)) | ((dst_access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT)) ? (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT) : 0);
++		}
++	}
+ 	VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+ 	VkMemoryBarrier2 b = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+ 	dep.memoryBarrierCount = 1;
+@@ -390,6 +412,21 @@ static inline bool is_legacy_layout(VkImageLayout layout)
+ 
+ void CommandBuffer::barrier(const VkDependencyInfo &dep)
+ {
++	g_granite_counts[0]++;
++	{ static const bool skip_barriers = getenv("PGS_SKIP_BARRIERS") != nullptr; if (skip_barriers && dep.imageMemoryBarrierCount == 0) return; }
++#ifdef __APPLE__
++	// MoltenVK turns every memory-only pipeline barrier into a full encoder memory barrier. A second memory-only
++	// barrier with no command recorded since the previous barrier orders nothing new, so drop it.
++	{
++		static const bool keep_all = getenv("PGS_ELIDE_BARRIERS") == nullptr;
++		if (!keep_all && !barrier_batch.active && !pgs_work_since_barrier &&
++		    dep.imageMemoryBarrierCount == 0 && dep.bufferMemoryBarrierCount == 0)
++		{
++			g_granite_counts[2]++;
++			return;
++		}
++	}
++#endif
+ 	VK_ASSERT(!actual_render_pass);
+ 	VK_ASSERT(!framebuffer);
+ 
+@@ -470,7 +507,7 @@ void CommandBuffer::barrier(const VkDependencyInfo &dep)
+ #endif
+ 
+ 	if (sync2)
+-		table.vkCmdPipelineBarrier2(cmd, &dep);
++		(pgs_work_since_barrier = false, table.vkCmdPipelineBarrier2)(cmd, &dep);
+ 	else
+ 		pipeline_barrier2_fallback(dep);
+ 
+@@ -550,7 +587,7 @@ void CommandBuffer::pipeline_barrier2_fallback(const VkDependencyInfo &dep)
+ 	if (!dst_stages)
+ 		dst_stages = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+ 
+-	table.vkCmdPipelineBarrier(cmd, src_stages, dst_stages, dep.dependencyFlags,
++	(pgs_work_since_barrier = false, table.vkCmdPipelineBarrier)(cmd, src_stages, dst_stages, dep.dependencyFlags,
+ 		uint32_t(barriers.size()), barriers.data(),
+ 		uint32_t(buffer_barriers.size()), buffer_barriers.data(),
+ 		uint32_t(image_barriers.size()), image_barriers.data());
+@@ -860,7 +897,8 @@ void CommandBuffer::blit_image(const Image &dst, const Image &src,
+ 		{ dst_offset, add_offset(dst_offset, dst_extent) },
+ 	};
+ 
+-	table.vkCmdBlitImage(cmd,
++	g_granite_counts[2]++;
++	(pgs_work_since_barrier = true, table.vkCmdBlitImage)(cmd,
+ 	                     src.get_image(), src.get_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+ 	                     dst.get_image(), dst.get_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+ 	                     1, &blit, filter);
+@@ -992,7 +1030,7 @@ void CommandBuffer::next_subpass(VkSubpassContents contents)
+ 	VK_ASSERT(actual_render_pass);
+ 	pipeline_state.subpass_index++;
+ 	VK_ASSERT(pipeline_state.subpass_index < actual_render_pass->get_num_subpasses());
+-	table.vkCmdNextSubpass(cmd, contents);
++	(pgs_work_since_barrier = true, table.vkCmdNextSubpass)(cmd, contents);
+ 	current_contents = contents;
+ 	begin_graphics();
+ }
+@@ -1104,7 +1142,7 @@ void CommandBuffer::begin_render_pass(const RenderPassInfo &info, VkSubpassConte
+ 	rect2d_transform_xy(begin_info.renderArea, current_framebuffer_surface_transform,
+ 	                    framebuffer->get_width(), framebuffer->get_height());
+ 
+-	table.vkCmdBeginRenderPass(cmd, &begin_info, contents);
++	(pgs_work_since_barrier = true, table.vkCmdBeginRenderPass)(cmd, &begin_info, contents);
+ 
+ 	current_contents = contents;
+ 	begin_graphics();
+@@ -1116,7 +1154,7 @@ void CommandBuffer::end_render_pass()
+ 	VK_ASSERT(actual_render_pass);
+ 	VK_ASSERT(pipeline_state.compatible_render_pass);
+ 
+-	table.vkCmdEndRenderPass(cmd);
++	(pgs_work_since_barrier = true, table.vkCmdEndRenderPass)(cmd);
+ 
+ 	framebuffer = nullptr;
+ 	actual_render_pass = nullptr;
+@@ -2079,7 +2117,7 @@ void CommandBuffer::wait_events(uint32_t count, const PipelineEvent *events, con
+ 	}
+ 	else
+ 	{
+-		table.vkCmdWaitEvents2(cmd, count, vk_events.data(), deps);
++		(pgs_work_since_barrier = true, table.vkCmdWaitEvents2)(cmd, count, vk_events.data(), deps);
+ 	}
+ }
+ 
+@@ -2090,7 +2128,7 @@ PipelineEvent CommandBuffer::signal_event(const VkDependencyInfo &dep)
+ 	auto event = device->begin_signal_event();
+ 
+ 	if (!device->get_workarounds().emulate_event_as_pipeline_barrier)
+-		table.vkCmdSetEvent2(cmd, event->get_event(), &dep);
++		(pgs_work_since_barrier = true, table.vkCmdSetEvent2)(cmd, event->get_event(), &dep);
+ 	return event;
+ }
+ 
+@@ -2462,7 +2500,7 @@ void *CommandBuffer::update_buffer(const Buffer &buffer, VkDeviceSize offset, Vk
+ void CommandBuffer::update_buffer_inline(const Buffer &buffer, VkDeviceSize offset, VkDeviceSize size, const void *data)
+ {
+ 	VK_ASSERT(size <= 64 * 1024);
+-	table.vkCmdUpdateBuffer(cmd, buffer.get_buffer(), offset, size, data);
++	(pgs_work_since_barrier = true, table.vkCmdUpdateBuffer)(cmd, buffer.get_buffer(), offset, size, data);
+ }
+ 
+ void *CommandBuffer::update_image(const Image &image, const VkOffset3D &offset, const VkExtent3D &extent,
+@@ -3747,7 +3785,7 @@ void CommandBuffer::draw(uint32_t vertex_count, uint32_t instance_count, uint32_
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
+-		table.vkCmdDraw(cmd, vertex_count, instance_count, first_vertex, first_instance);
++		(pgs_work_since_barrier = true, table.vkCmdDraw)(cmd, vertex_count, instance_count, first_vertex, first_instance);
+ 		checkpoint_with_signal<CheckpointDraw>(vertex_count, instance_count, first_vertex, first_instance);
+ 	}
+ 	else
+@@ -3762,7 +3800,7 @@ void CommandBuffer::draw_indexed(uint32_t index_count, uint32_t instance_count,
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
+-		table.vkCmdDrawIndexed(cmd, index_count, instance_count, first_index, vertex_offset, first_instance);
++		(pgs_work_since_barrier = true, table.vkCmdDrawIndexed)(cmd, index_count, instance_count, first_index, vertex_offset, first_instance);
+ 		checkpoint_with_signal<CheckpointDrawIndexed>(index_count, instance_count, first_index, vertex_offset, first_instance);
+ 	}
+ 	else
+@@ -3782,7 +3820,7 @@ void CommandBuffer::draw_mesh_tasks(uint32_t tasks_x, uint32_t tasks_y, uint32_t
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Mesh) != nullptr);
+-		table.vkCmdDrawMeshTasksEXT(cmd, tasks_x, tasks_y, tasks_z);
++		(pgs_work_since_barrier = true, table.vkCmdDrawMeshTasksEXT)(cmd, tasks_x, tasks_y, tasks_z);
+ 		checkpoint_with_signal<CheckpointMeshDispatch>(tasks_x, tasks_y, tasks_z);
+ 	}
+ 	else
+@@ -3803,7 +3841,7 @@ void CommandBuffer::draw_mesh_tasks_indirect(const Buffer &buffer, VkDeviceSize
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Mesh) != nullptr);
+-		table.vkCmdDrawMeshTasksIndirectEXT(cmd, buffer.get_buffer(), offset, draw_count, stride);
++		(pgs_work_since_barrier = true, table.vkCmdDrawMeshTasksIndirectEXT)(cmd, buffer.get_buffer(), offset, draw_count, stride);
+ 		checkpoint_with_signal<CheckpointMultiIndirectBase>("MeshMDI", buffer.get_device_address() + offset, draw_count, stride);
+ 	}
+ 	else
+@@ -3825,7 +3863,7 @@ void CommandBuffer::draw_mesh_tasks_multi_indirect(const Buffer &buffer, VkDevic
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Mesh) != nullptr);
+-		table.vkCmdDrawMeshTasksIndirectCountEXT(cmd, buffer.get_buffer(), offset,
++		(pgs_work_since_barrier = true, table.vkCmdDrawMeshTasksIndirectCountEXT)(cmd, buffer.get_buffer(), offset,
+ 		                                         count.get_buffer(), count_offset,
+ 		                                         draw_count, stride);
+ 
+@@ -3844,7 +3882,7 @@ void CommandBuffer::draw_indirect(const Vulkan::Buffer &buffer,
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
+-		table.vkCmdDrawIndirect(cmd, buffer.get_buffer(), offset, draw_count, stride);
++		(pgs_work_since_barrier = true, table.vkCmdDrawIndirect)(cmd, buffer.get_buffer(), offset, draw_count, stride);
+ 		checkpoint_with_signal<CheckpointMultiIndirectBase>("DrawMDI", buffer.get_device_address() + offset, draw_count, stride);
+ 	}
+ 	else
+@@ -3864,7 +3902,7 @@ void CommandBuffer::draw_multi_indirect(const Buffer &buffer, VkDeviceSize offse
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
+-		table.vkCmdDrawIndirectCount(cmd, buffer.get_buffer(), offset,
++		(pgs_work_since_barrier = true, table.vkCmdDrawIndirectCount)(cmd, buffer.get_buffer(), offset,
+ 		                             count.get_buffer(), count_offset,
+ 		                             draw_count, stride);
+ 		checkpoint_with_signal<CheckpointMultiIndirectCountBase>("DrawMDI", buffer.get_device_address() + offset,
+@@ -3888,7 +3926,7 @@ void CommandBuffer::draw_indexed_multi_indirect(const Buffer &buffer, VkDeviceSi
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
+-		table.vkCmdDrawIndexedIndirectCount(cmd, buffer.get_buffer(), offset,
++		(pgs_work_since_barrier = true, table.vkCmdDrawIndexedIndirectCount)(cmd, buffer.get_buffer(), offset,
+ 		                                    count.get_buffer(), count_offset,
+ 		                                    draw_count, stride);
+ 		checkpoint_with_signal<CheckpointMultiIndirectCountBase>("DrawIndexedMDI", buffer.get_device_address() + offset,
+@@ -3906,7 +3944,7 @@ void CommandBuffer::draw_indexed_indirect(const Vulkan::Buffer &buffer,
+ 	if (flush_render_state(true) != VK_NULL_HANDLE)
+ 	{
+ 		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
+-		table.vkCmdDrawIndexedIndirect(cmd, buffer.get_buffer(), offset, draw_count, stride);
++		(pgs_work_since_barrier = true, table.vkCmdDrawIndexedIndirect)(cmd, buffer.get_buffer(), offset, draw_count, stride);
+ 		checkpoint_with_signal<CheckpointMultiIndirectBase>("DrawIndexedIndirect", buffer.get_device_address() + offset, draw_count, stride);
+ 	}
+ 	else
+@@ -3915,10 +3953,11 @@ void CommandBuffer::draw_indexed_indirect(const Vulkan::Buffer &buffer,
+ 
+ void CommandBuffer::dispatch_indirect(const Buffer &buffer, VkDeviceSize offset)
+ {
++	g_granite_counts[1]++;
+ 	VK_ASSERT(is_compute);
+ 	if (flush_compute_state(true) != VK_NULL_HANDLE)
+ 	{
+-		table.vkCmdDispatchIndirect(cmd, buffer.get_buffer(), offset);
++		(pgs_work_since_barrier = true, table.vkCmdDispatchIndirect)(cmd, buffer.get_buffer(), offset);
+ 		checkpoint_with_signal<CheckpointIndirectBase>("DispatchIndirect", buffer.get_device_address() + offset);
+ 	}
+ 	else
+@@ -4002,9 +4041,9 @@ void CommandBuffer::execute_indirect_commands(
+ 		exec_info.sequenceCountAddress = count->get_device_address() + count_offset;
+ 
+ 	VK_ASSERT(preprocess.cmd != cmd);
+-	table.vkCmdPreprocessGeneratedCommandsEXT(preprocess.cmd, &exec_info, cmd);
++	(pgs_work_since_barrier = true, table.vkCmdPreprocessGeneratedCommandsEXT)(preprocess.cmd, &exec_info, cmd);
+ 	preprocess.checkpoint_with_signal<CheckpointString>("preprocess-dgc");
+-	table.vkCmdExecuteGeneratedCommandsEXT(cmd, VK_TRUE, &exec_info);
++	(pgs_work_since_barrier = true, table.vkCmdExecuteGeneratedCommandsEXT)(cmd, VK_TRUE, &exec_info);
+ 	checkpoint_with_signal<CheckpointString>("execute-dgc");
+ 
+ 	// Everything is nuked after execute generated commands.
+@@ -4016,10 +4055,11 @@ void CommandBuffer::execute_indirect_commands(
+ 
+ void CommandBuffer::dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
+ {
++	g_granite_counts[1]++;
+ 	VK_ASSERT(is_compute);
+ 	if (flush_compute_state(true) != VK_NULL_HANDLE)
+ 	{
+-		table.vkCmdDispatch(cmd, groups_x, groups_y, groups_z);
++		(pgs_work_since_barrier = true, table.vkCmdDispatch)(cmd, groups_x, groups_y, groups_z);
+ 		checkpoint_with_signal<CheckpointDispatch>(groups_x, groups_y, groups_z);
+ 	}
+ 	else
+@@ -4160,7 +4200,7 @@ void CommandBuffer::build_blas_batch()
+ 		range.primitiveCount = input.num_primitives;
+ 	}
+ 
+-	table.vkCmdBuildAccelerationStructuresKHR(
++	(pgs_work_since_barrier = true, table.vkCmdBuildAccelerationStructuresKHR)(
+ 			cmd, rtas_batch.ranges.size(), rtas_batch.geom_info.data(), rtas_batch.range_info_ptrs.data());
+ 
+ 	checkpoint_with_signal<CheckpointString>("build-blas");
+@@ -4201,7 +4241,7 @@ void CommandBuffer::build_tlas_batch()
+ 		range.primitiveCount = rtas_batch.ranges[i].count;
+ 	}
+ 
+-	table.vkCmdBuildAccelerationStructuresKHR(
++	(pgs_work_since_barrier = true, table.vkCmdBuildAccelerationStructuresKHR)(
+ 			cmd, rtas_batch.ranges.size(), rtas_batch.geom_info.data(), rtas_batch.range_info_ptrs.data());
+ 
+ 	checkpoint_with_signal<CheckpointString>("build-tlas");
+@@ -4233,7 +4273,7 @@ void CommandBuffer::end_rtas_batch()
+ 
+ 	for (auto &query : rtas_batch.queries)
+ 	{
+-		table.vkCmdWriteAccelerationStructuresPropertiesKHR(
++		(pgs_work_since_barrier = true, table.vkCmdWriteAccelerationStructuresPropertiesKHR)(
+ 				cmd, 1, &query.rtas, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+ 				query.pool, query.index);
+ 
+@@ -4257,7 +4297,7 @@ void CommandBuffer::compact_rtas(const Vulkan::RTAS &dst, const Vulkan::RTAS &sr
+ 	info.src = src.get_rtas();
+ 	info.dst = dst.get_rtas();
+ 	info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+-	table.vkCmdCopyAccelerationStructureKHR(cmd, &info);
++	(pgs_work_since_barrier = true, table.vkCmdCopyAccelerationStructureKHR)(cmd, &info);
+ 	checkpoint_with_signal<CheckpointString>("compact-rtas");
+ }
+ 
+diff --git a/vulkan/command_buffer.hpp b/vulkan/command_buffer.hpp
+index e7cddbd..7fecd1a 100644
+--- a/vulkan/command_buffer.hpp
++++ b/vulkan/command_buffer.hpp
+@@ -933,6 +933,7 @@ private:
+ 	uint32_t active_vbos = 0;
+ 	VkPipelineStageFlags2 uses_swapchain_in_stages = 0;
+ 	bool is_compute = true;
++	bool pgs_work_since_barrier = true;
+ 	bool is_secondary = false;
+ 	bool is_ended = false;
+ 	bool framebuffer_is_multiview = false;

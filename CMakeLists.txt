@@ -79,6 +79,19 @@ if(PS2X_IS_ARM_TARGET)
     endif()
 endif()
 
+# x86-64 GCC/Clang/clang-cl: the runtime uses SSE4.1 intrinsics (_mm_extract_epi32/64 etc.); cl.exe enables them implicitly.
+if(NOT PS2X_IS_ARM_TARGET AND (NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang") AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i.86")
+    add_compile_options(-msse4.2)
+    message(STATUS "x86 target - enabling SSE4.2")
+endif()
+
+# The compiled VU microcode (src/lib/vu/vu1_compiled_common.h) uses GCC/Clang vector extensions.
+# On Windows build with clang-cl: cmake -G "Visual Studio 17 2022" -T ClangCL (or Ninja + clang-cl).
+option(PS2X_ALLOW_PLAIN_MSVC "Allow configuring with cl.exe (the runtime will not compile)" OFF)
+if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT PS2X_ALLOW_PLAIN_MSVC)
+    message(FATAL_ERROR "ps2xRuntime needs Clang on Windows (vector extensions). Use: cmake -T ClangCL ... or -DCMAKE_CXX_COMPILER=clang-cl")
+endif()
+
 if(PS2X_BUILD_RECOMP)
     add_subdirectory("ps2xRecomp")
 endif()

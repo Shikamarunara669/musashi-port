@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <vector>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +42,25 @@ size_t Spu2FrameRing::push(const int16_t *samples, size_t frames)
         i += run;
     }
     m_writeIndex.store((write + count) % m_capacity, std::memory_order_release);
+    return count;
+}
+
+size_t Spu2FrameRing::popRaw(int16_t *out, size_t maxFrames)
+{
+    const size_t read = m_readIndex.load(std::memory_order_relaxed);
+    const size_t write = m_writeIndex.load(std::memory_order_acquire);
+    const size_t queued = (write + m_capacity - read) % m_capacity;
+    const size_t count = std::min(maxFrames, queued);
+    for (size_t i = 0; i < count;)
+    {
+        const size_t index = (read + i) % m_capacity;
+        const size_t run = std::min(count - i, m_capacity - index);
+        std::memcpy(out + i * 2u, &m_samples[index * 2u], run * 2u * sizeof(int16_t));
+        i += run;
+    }
+    m_readIndex.store((read + count) % m_capacity, std::memory_order_release);
+    m_starving = false;
+    m_phase = 0.0;
     return count;
 }
 
@@ -125,16 +146,181 @@ namespace
     // raylib audio callbacks carry no user pointer.
     std::atomic<Spu2FrameRing *> g_activeRing{nullptr};
 
+    // Pitch-preserving time stretch (WSOLA). The SPU2 mixes in emulated time, so while the game runs below
+    // full speed it produces fewer than 48000 frames per second; played as is, the host buffer runs dry over
+    // and over (choppy audio). Stretched to the rate it actually arrives at, it plays continuously, slower
+    // but at the right pitch. At full speed the stretcher is bypassed and audio is untouched.
+    class Wsola
+    {
+    public:
+        static constexpr size_t kSeq = 2048;    // segment, ~43 ms
+        static constexpr size_t kOverlap = 512; // crossfade, ~11 ms
+        static constexpr size_t kSeek = 768;    // search window, ~16 ms
+
+        void reset()
+        {
+            m_in.clear();
+            m_mid.assign(kOverlap * 2u, 0.0f);
+            m_haveMid = false;
+            m_out.clear();
+            m_outRead = 0;
+            m_frac = 0.0;
+        }
+
+        size_t bufferedInput() const { return m_in.size() / 2u; }
+
+        // Fills `frames` stereo frames, pulling input from the ring; returns the frames that were real audio.
+        size_t produce(Spu2FrameRing &ring, int16_t *out, size_t frames, double tempo)
+        {
+            size_t done = 0;
+            while (done < frames)
+            {
+                if (m_outRead < m_out.size() / 2u)
+                {
+                    const size_t n = std::min(frames - done, m_out.size() / 2u - m_outRead);
+                    std::memcpy(out + done * 2u, m_out.data() + m_outRead * 2u, n * 2u * sizeof(int16_t));
+                    m_outRead += n;
+                    done += n;
+                    continue;
+                }
+                m_out.clear();
+                m_outRead = 0;
+                refill(ring);
+                if (!iterate(tempo))
+                    break;
+            }
+            if (done < frames)
+                std::memset(out + done * 2u, 0, (frames - done) * 2u * sizeof(int16_t));
+            return done;
+        }
+
+    private:
+        void refill(Spu2FrameRing &ring)
+        {
+            const size_t want = kSeq + kSeek + 2048u;
+            if (bufferedInput() >= want)
+                return;
+            int16_t tmp[4096 * 2];
+            const size_t got = ring.popRaw(tmp, std::min<size_t>(want - bufferedInput(), 4096u));
+            const size_t old = m_in.size();
+            m_in.resize(old + got * 2u);
+            for (size_t i = 0; i < got * 2u; ++i)
+                m_in[old + i] = static_cast<float>(tmp[i]);
+        }
+
+        bool iterate(double tempo)
+        {
+            if (bufferedInput() < kSeq + kSeek)
+                return false;
+            size_t best = 0;
+            if (m_haveMid)
+            {
+                // Offset where the new segment best continues what was played (normalized cross-correlation, mono).
+                float bestScore = -1e30f;
+                for (size_t k = 0; k < kSeek; k += 2)
+                {
+                    float corr = 0.0f, energy = 1e-3f;
+                    for (size_t i = 0; i < kOverlap; i += 4)
+                    {
+                        const float a = m_mid[i * 2u] + m_mid[i * 2u + 1u];
+                        const float b = m_in[(k + i) * 2u] + m_in[(k + i) * 2u + 1u];
+                        corr += a * b;
+                        energy += b * b;
+                    }
+                    const float score = corr / std::sqrt(energy);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        best = k;
+                    }
+                }
+            }
+            const size_t outFrames = kSeq - kOverlap;
+            m_out.resize(outFrames * 2u);
+            for (size_t i = 0; i < kOverlap; ++i)
+            {
+                const float w = static_cast<float>(i) / static_cast<float>(kOverlap);
+                for (size_t c = 0; c < 2u; ++c)
+                {
+                    const float nv = m_in[(best + i) * 2u + c];
+                    const float v = m_haveMid ? m_mid[i * 2u + c] * (1.0f - w) + nv * w : nv;
+                    m_out[i * 2u + c] = toS16(v);
+                }
+            }
+            for (size_t i = kOverlap; i < outFrames; ++i)
+                for (size_t c = 0; c < 2u; ++c)
+                    m_out[i * 2u + c] = toS16(m_in[(best + i) * 2u + c]);
+            std::memcpy(m_mid.data(), m_in.data() + (best + outFrames) * 2u, kOverlap * 2u * sizeof(float));
+            m_haveMid = true;
+            m_frac += static_cast<double>(outFrames) * tempo;
+            const size_t advance = std::min(static_cast<size_t>(m_frac), bufferedInput());
+            m_frac -= static_cast<double>(advance);
+            m_in.erase(m_in.begin(), m_in.begin() + static_cast<std::ptrdiff_t>(advance * 2u));
+            return true;
+        }
+
+        static int16_t toS16(float v)
+        {
+            return static_cast<int16_t>(std::lrint(std::clamp(v, -32768.0f, 32767.0f)));
+        }
+
+        std::vector<float> m_in;
+        std::vector<float> m_mid = std::vector<float>(kOverlap * 2u, 0.0f);
+        bool m_haveMid = false;
+        std::vector<int16_t> m_out;
+        size_t m_outRead = 0;
+        double m_frac = 0.0;
+    };
+
 #if !defined(PLATFORM_VITA)
+    std::atomic<uint64_t> g_pushedForStretch{0};
+
     void fillHostAudio(void *buffer, unsigned int frames)
     {
         Spu2FrameRing *ring = g_activeRing.load(std::memory_order_acquire);
+        int16_t *out = static_cast<int16_t *>(buffer);
         if (!ring)
         {
             std::memset(buffer, 0, static_cast<size_t>(frames) * 2u * sizeof(int16_t));
             return;
         }
-        ring->pop(static_cast<int16_t *>(buffer), frames);
+        // Rate the SPU2 produces at, relative to real time, averaged over ~1 s (PS2X_AUDIO_STRETCH=0 disables).
+        static const bool stretchOn = []() { const char *v = std::getenv("PS2X_AUDIO_STRETCH"); return !v || v[0] != '0'; }();
+        static Wsola wsola;
+        static bool stretching = false;
+        static double speed = 1.0, fastFor = 0.0;
+        static uint64_t lastPushed = g_pushedForStretch.load(std::memory_order_relaxed);
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(now - last).count();
+        if (dt >= 0.1)
+        {
+            const uint64_t pushed = g_pushedForStretch.load(std::memory_order_relaxed);
+            const double inst = static_cast<double>(pushed - lastPushed) / (dt * static_cast<double>(kSpu2SampleRate));
+            lastPushed = pushed;
+            last = now;
+            const double a = std::min(1.0, dt / 1.0);
+            speed += a * (std::min(inst, 1.5) - speed);
+            if (!stretching && stretchOn && speed < 0.93 && speed > 0.05)
+            {
+                stretching = true;
+                wsola.reset();
+            }
+            fastFor = (stretching && speed > 0.98) ? fastFor + dt : 0.0;
+            if (stretching && (fastFor >= 1.5 || speed <= 0.05))
+                stretching = false; // back to full speed (or no audio at all): plain playback
+        }
+        if (!stretching)
+        {
+            ring->pop(out, frames);
+            return;
+        }
+        // Tempo follows the production rate, nudged to keep ~100 ms queued.
+        const double queued = static_cast<double>(ring->available() + wsola.bufferedInput());
+        const double target = static_cast<double>(kTargetLatencyFrames);
+        const double correction = std::clamp(1.0 + 0.4 * (queued - target) / target, 0.8, 1.25);
+        const double tempo = std::clamp(speed * correction, 0.25, 1.05);
+        wsola.produce(*ring, out, frames, tempo);
     }
 #endif
 }
@@ -284,6 +470,9 @@ void Spu2AudioOutput::submit(const int16_t *samples, size_t frames)
     if (m_impl->started)
     {
         g_pushedFrames.fetch_add(frames, std::memory_order_relaxed);
+#if !defined(PLATFORM_VITA)
+        g_pushedForStretch.fetch_add(frames, std::memory_order_relaxed);
+#endif
         m_impl->ring.push(samples, frames);
     }
 }

@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "ps2_log.h"
+#include "ps2_diag_counters.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "game_overrides.h"
@@ -22,6 +23,10 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cfenv>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <limits>
 #include <chrono>
 #include <atomic>
@@ -30,6 +35,10 @@
 #include <thread>
 #include <unordered_map>
 #include <sstream>
+#include <string_view>
+#include <atomic>
+extern std::atomic<int> g_ps2xFdumpFrames;
+extern std::atomic<int> g_ps2xVuDiagFrames;
 
 namespace ps2_stubs
 {
@@ -40,6 +49,36 @@ namespace ps2_stubs
 #define ET_EXEC 2            // Executable file
 #define EM_MIPS 8            // MIPS architecture
 #define PT_LOAD 1            // Loadable segment
+
+#include "ps2x_framegen.inl"     // pictures between two frames of the game
+#include "ps2x_overlay_menu.inl" // display settings overlay (title screen / pause menu)
+// For the paraLLEl-GS bridge: SSAA rate wanted at start (settings file next to the ELF).
+// The settings file lives next to the runner executable: the paraLLEl-GS bridge needs it at start-up, before the
+// game's ELF (and so its folder) is known.
+// Host FPU of the calling thread in PS2 mode: round toward zero, denormals flushed to zero.
+static void ps2xSetPs2FloatMode()
+{
+#if defined(__aarch64__) && !defined(_MSC_VER)
+    uint64_t v;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+    v |= (3ull << 22) | (1ull << 24);
+    __asm__ volatile("msr fpcr, %0" : : "r"(v));
+#else
+    std::fesetround(FE_TOWARDZERO);
+#if defined(__SSE2__) || defined(_M_X64)
+    _mm_setcsr(_mm_getcsr() | 0x8000u | 0x0040u); // FTZ, DAZ
+#endif
+#endif
+}
+
+static std::string ps2xSettingsDir()
+{
+    std::string d = GetApplicationDirectory();
+    while (d.size() > 1 && (d.back() == '/' || d.back() == '\\'))
+        d.pop_back();
+    return d;
+}
+int ps2xSettingsStartupSuperSampling() { return ps2xov::startupSuperSampling(ps2xSettingsDir()); }
 
 static constexpr int FB_WIDTH = 640;
 static constexpr int FB_HEIGHT = 512;
@@ -95,6 +134,9 @@ namespace
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
     constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
+    // Guest heap end: Musashi's DLL slots start here (game_overrides.cpp kFixedDllSlots); callback stacks still start at
+    // kGuestHeapHardLimit.
+    constexpr uint32_t kGuestHeapTop = 0x01E30000u;
 
     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
     constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
@@ -377,6 +419,99 @@ namespace
     }
 }
 
+namespace GSPgs { bool WaitFrame(int ms); } // gs_pgs_bridge.cpp
+
+// The display follows the game: wait for the next finished frame, draw it, let V-Sync show it. A frame timer on top of
+// V-Sync missed several screen refreshes a second. Without new frames (loading, movies): 60 a second by timer.
+static bool s_newDisplayFrame = false;
+static bool s_displayLate = false;
+static uint32_t s_generated = 0u;
+static bool s_frameGen = false, s_frameCut = false; // frame generation runs; the picture shows another scene
+static void PaceDisplay()
+{
+    using clock = std::chrono::steady_clock;
+    static clock::time_point s_last = clock::now(), s_lastFrame{};
+    static uint32_t s_new = 0u, s_none = 0u;
+    static clock::time_point s_report = clock::now();
+    const bool flowing = clock::now() - s_lastFrame < std::chrono::milliseconds(150);
+    const clock::time_point waited = clock::now();
+    s_newDisplayFrame = GSPgs::WaitFrame(flowing ? 30 : 0);
+    s_displayLate = clock::now() - waited < std::chrono::microseconds(400); // the next picture was there already
+    if (s_newDisplayFrame)
+    {
+        s_lastFrame = clock::now();
+        ++s_new;
+    }
+    else
+    {
+        ++s_none;
+        std::this_thread::sleep_until(s_last + std::chrono::microseconds(16000));
+    }
+    s_last = clock::now();
+    static const bool s_log = std::getenv("PS2X_PERF_LOG") != nullptr;
+    if (s_log && s_last - s_report >= std::chrono::seconds(5))
+    {
+        const double t = std::chrono::duration<double>(s_last - s_report).count();
+        std::fprintf(stderr, "[present] %.1f new frames/s, %.1f without a new one, %.1f generated\n", s_new / t, s_none / t, s_generated / t);
+        s_generated = 0u;
+        s_new = s_none = 0u;
+        s_report = s_last;
+    }
+}
+
+// The texture has exactly the size of the picture: with anything around it, black gets into the edges when it is scaled.
+static void FitTexture(Texture2D &tex, uint32_t w, uint32_t h)
+{
+    if (static_cast<uint32_t>(tex.width) == w && static_cast<uint32_t>(tex.height) == h)
+        return;
+    UnloadTexture(tex);
+    Image img = GenImageColor(static_cast<int>(w), static_cast<int>(h), BLACK);
+    tex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    SetTextureWrap(tex, TEXTURE_WRAP_CLAMP);
+}
+
+// Tests: "framereq" (a count and a file) in the PS2X_LIVE_SNAP folder saves the next pictures as they are, without a gap:
+// for each one width, height (32 bit) and RGBA.
+static void SaveFrames(const std::vector<uint8_t> &rgba, uint32_t w, uint32_t h)
+{
+    static const char *const dir = std::getenv("PS2X_LIVE_SNAP");
+    static int left = 0;
+    static std::string path;
+    static std::vector<uint8_t> all;
+    if (!dir)
+        return;
+    if (left == 0)
+    {
+        const std::string req = std::string(dir) + "/framereq";
+        if (FILE *f = std::fopen(req.c_str(), "r"))
+        {
+            char name[600] = {};
+            if (std::fscanf(f, "%d %599[^\n]", &left, name) != 2)
+                left = 0;
+            std::fclose(f);
+            std::remove(req.c_str());
+            path = name;
+            left = std::min(left, 120);
+            all.clear();
+            all.reserve(static_cast<size_t>(left) * 1024u * 896u * 4u);
+        }
+        return;
+    }
+    const uint32_t head[2] = {w, h};
+    const auto *b = reinterpret_cast<const uint8_t *>(head);
+    all.insert(all.end(), b, b + 8);
+    all.insert(all.end(), rgba.begin(), rgba.begin() + static_cast<size_t>(w) * h * 4u);
+    if (--left == 0)
+        std::thread([data = std::move(all), file = path]()
+                    {
+            if (FILE *f = std::fopen(file.c_str(), "wb"))
+            {
+                std::fwrite(data.data(), 1, data.size(), f);
+                std::fclose(f);
+            } }).detach();
+}
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -388,7 +523,6 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     static uint32_t s_lastHeight = 0u;
     static bool s_hasUploadedFrame = false;
     static std::vector<uint8_t> s_scratch;
-    static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
 
     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
     // PS2X_PERF_LOG=1 prints guest vblanks/s against host frames/s every 5 s, so a
@@ -410,6 +544,17 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             static uint64_t s_lastAudioDrops = 0u;
             static uint64_t s_lastPushed = 0u;
             ++s_hostFrames;
+            // Game frames: how often the displayed buffer (DISPFB1) changes, i.e. what a player sees as fps.
+            static uint64_t s_lastDispfb = 0u;
+            static uint32_t s_flips = 0u;
+            {
+                const uint64_t d = rt->memory().gs().dispfb1;
+                if (d != s_lastDispfb)
+                {
+                    s_lastDispfb = d;
+                    ++s_flips;
+                }
+            }
             const auto now = std::chrono::steady_clock::now();
             const double elapsed = std::chrono::duration<double>(now - s_lastReport).count();
             if (elapsed >= 5.0)
@@ -418,7 +563,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                 const uint64_t audioDrops = spu2AudioLatencyDroppedFrames();
                 const uint64_t pushed = spu2AudioPushedFrames();
                 std::fprintf(stderr,
-                             "[perf] vsync=%llu guest_vps=%.1f host_fps=%.1f black_frames=%u last_black(tick=%llu dispfbp=0x%x srcfbp=0x%x) audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu\n",
+                             "[perf] game_fps=%.1f vsync=%llu guest_vps=%.1f host_fps=%.1f black_frames=%u last_black(tick=%llu dispfbp=0x%x srcfbp=0x%x) audio_rate=%.0f audio_underruns=+%llu audio_dropped_frames=+%llu\n",
+                             static_cast<double>(s_flips) / elapsed,
                              static_cast<unsigned long long>(currentTick),
                              static_cast<double>(currentTick - s_lastTick) / elapsed,
                              static_cast<double>(s_hostFrames) / elapsed,
@@ -429,9 +575,205 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                              static_cast<double>(pushed - s_lastPushed) / elapsed,
                              static_cast<unsigned long long>(underruns - s_lastUnderruns),
                              static_cast<unsigned long long>(audioDrops - s_lastAudioDrops));
+                {
+                    auto &dc = ps2_diag::counters();
+                    auto ld = [](const std::atomic<uint64_t> &a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+                    std::fprintf(stderr,
+                                 "[diag] rpc calls=%llu withEnd=%llu queued=%llu queuedRun=%llu inline=%llu | mpeg getpic=%llu frames=%llu waitExt=%llu waitVs=%llu demux=%llu addbs=%llu isend=%llu qdepth=%llu | cdst reads=%llu bytes=%llu\n",
+                                 ld(dc.rpcCalls), ld(dc.rpcWithEnd), ld(dc.rpcQueued), ld(dc.rpcQueuedRun), ld(dc.rpcInline),
+                                 ld(dc.mpegGetPicture), ld(dc.mpegFrames), ld(dc.mpegWaitExternal), ld(dc.mpegWaitVSync),
+                                 ld(dc.mpegDemux), ld(dc.mpegAddBs), ld(dc.mpegIsEnd), ld(dc.mpegQueueDepth),
+                                 ld(dc.cdStReads), ld(dc.cdStBytes));
+                }
+                {
+                    const EeKernelSnapshot snap = rt->eeScheduler().snapshot();
+                    {
+                        auto &dc = ps2_diag::counters();
+                        std::fprintf(stderr,
+                                     "[diag] lastQueuedRpc client=0x%x sid=0x%x rpc=0x%x endFn=0x%x endParam=0x%x parentPc=0x%x parentRa=0x%x parentSp=0x%x\n",
+                                     dc.lastQClient.load(), dc.lastQSid.load(), dc.lastQRpc.load(), dc.lastQFn.load(),
+                                     dc.lastQParam.load(), dc.lastQParentPc.load(), dc.lastQParentRa.load(), dc.lastQParentSp.load());
+                    }
+                    {
+                        PS2Memory &mem = rt->memory();
+                        for (uint32_t base : {0x10000000u, 0x10000800u})
+                        {
+                            std::fprintf(stderr, "[timer] base=0x%x count=0x%x mode=0x%x compare=0x%x\n", base,
+                                         mem.readIORegister(base), mem.readIORegister(base + 0x10u),
+                                         mem.readIORegister(base + 0x20u));
+                        }
+                    }
+                    {
+                        // Diagnostic: Musashi movie object (pointer at 0x2d9538) and the "GAME" scene object
+                        // (halfword mode at +116, state at +118, countdown at +120, per-tick delta ms at +60).
+                        const uint8_t *rd = rt->memory().getRDRAM();
+                        auto rdw = [rd](uint32_t a) -> uint32_t
+                        {
+                            uint32_t v = 0u;
+                            std::memcpy(&v, rd + (a & 0x1FFFFFFFu), sizeof(v));
+                            return v;
+                        };
+                        auto rdh = [rd](uint32_t a) -> uint32_t
+                        {
+                            uint16_t v = 0u;
+                            std::memcpy(&v, rd + (a & 0x1FFFFFFFu), sizeof(v));
+                            return v;
+                        };
+                        if (rd != nullptr)
+                        {
+                            const uint32_t mo = rdw(0x2d9538u);
+                            std::fprintf(stderr, "[movie] obj=0x%x", mo);
+                            if (mo >= 0x100000u && mo < 0x1F00000u)
+                            {
+                                for (uint32_t o = 0; o <= 0x50u; o += 4u)
+                                {
+                                    std::fprintf(stderr, " +%x=%x", o, rdw(mo + o));
+                                }
+                            }
+                            std::fprintf(stderr, "\n");
+                            std::fprintf(stderr, "[mscene] globals 0x2dde30..:");
+                            for (uint32_t o = 0x2dde30u; o <= 0x2dde68u; o += 4u)
+                            {
+                                std::fprintf(stderr, " %x=%x", o & 0xFFFFu, rdw(o));
+                            }
+                            std::fprintf(stderr, "\n");
+                            const uint32_t go = rdw(0x2d94d0u);
+                            std::fprintf(stderr, "[game] obj=0x%x +772h=%x +774h=%x +e4=%x\n", go, rdh(go + 0x772u),
+                                         rdh(go + 0x774u), rdw(go + 0xe4u));
+                            if (go >= 0x100000u && go < 0x1F00000u)
+                            {
+                                const uint32_t fl = (mo >= 0x100000u && mo < 0x1F00000u) ? rdw(mo + 0x10u) : 0u;
+                                std::fprintf(stderr, "[fade] game +778=%x +77c=%x +780=%x +784(alp)=%x env110.dispfb=%x%08x env138.dispfb=%x%08x env440.dispfb=%x%08x | fadelist=0x%x:",
+                                             rdw(go + 0x778u), rdw(go + 0x77cu), rdw(go + 0x780u), rdw(go + 0x784u),
+                                             rdw(go + 0x110u + 20u), rdw(go + 0x110u + 16u), rdw(go + 0x138u + 20u), rdw(go + 0x138u + 16u),
+                                             rdw(go + 0x440u + 20u), rdw(go + 0x440u + 16u), fl);
+                                if (fl >= 0x100000u && fl < 0x1F00000u)
+                                    for (uint32_t o = 0; o <= 0x30u; o += 4u)
+                                        std::fprintf(stderr, " +%x=%x", o, rdw(fl + o));
+                                std::fprintf(stderr, "\n");
+                                {
+                                    const uint32_t sf = rdw(0x2dde44u);
+                                    std::fprintf(stderr, "[scenefade] obj=0x%x delta(*4e1470)=%d fps(*2d9544)=%d:", sf,
+                                                 static_cast<int32_t>(rdw(0x4e1470u)), static_cast<int32_t>(rdw(0x2d9544u)));
+                                    if (sf >= 0x100000u && sf < 0x1F00000u)
+                                        for (uint32_t o = 0; o <= 0x70u; o += 4u)
+                                            std::fprintf(stderr, " +%x=%x", o, rdw(sf + o));
+                                    std::fprintf(stderr, "\n");
+                                }
+                            }
+                            {
+                                // Movie player objects (vtable 0x2edbe8 stored at +4) and the scene object that owns them (+24).
+                                int players = 0;
+                                for (uint32_t a = 0x400004u; a < 0x1F00000u && players < 4; a += 4u)
+                                {
+                                    if (rdw(a) != 0x2edbe8u)
+                                        continue;
+                                    const uint32_t obj = a - 4u;
+                                    const uint32_t scene = rdw(obj + 24u);
+                                    std::fprintf(stderr,
+                                                 "[player] obj=0x%x +50=%x +54=%x +58=%x +90=%x +103b=%x +105b=%x scene=0x%x",
+                                                 obj, rdw(obj + 0x50u), rdw(obj + 0x54u), rdw(obj + 0x58u), rdw(obj + 0x90u),
+                                                 rdw(obj + 0x100u) >> 24, (rdw(obj + 0x104u) >> 8) & 0xFFu, scene);
+                                    if (scene >= 0x100000u && scene < 0x1F00000u)
+                                    {
+                                        std::fprintf(stderr, " | scene dt+3c=%d mode+74h=%u state+76h=%u remain+78=%d +9c=0x%x +a0=%x",
+                                                     static_cast<int32_t>(rdw(scene + 0x3cu)), rdh(scene + 0x74u),
+                                                     rdh(scene + 0x76u), static_cast<int32_t>(rdw(scene + 0x78u)),
+                                                     rdw(scene + 0x9cu), rdw(scene + 0xa0u));
+                                    }
+                                    std::fprintf(stderr, "\n");
+                                    ++players;
+                                }
+                            }
+                            int cand = 0;
+                            for (uint32_t a = 0x400000u; a < 0x1F00000u && cand < 6; a += 16u)
+                            {
+                                const uint32_t vt = rdw(a);
+                                if (vt < 0x300000u || vt >= 0x400000u)
+                                    continue;
+                                const uint32_t mode = rdh(a + 116u);
+                                const uint32_t state = rdh(a + 118u);
+                                const int32_t remaining = static_cast<int32_t>(rdw(a + 120u));
+                                const int32_t dt = static_cast<int32_t>(rdw(a + 60u));
+                                if (mode <= 7u && state <= 9u && remaining > -20000 && remaining < 20000 && dt >= 0 && dt < 200 &&
+                                    (mode != 0u || state != 0u))
+                                {
+                                    std::fprintf(stderr, "[scene?] obj=0x%x vt=0x%x mode=%u state=%u remaining=%d dt=%d ee=%x\n", a, vt,
+                                                 mode, state, remaining, dt, rdh(a + 238u));
+                                    ++cand;
+                                }
+                            }
+                        }
+                    }
+                    std::fprintf(stderr, "[sched] eeCycle=%llu running=%d nextEvent=%llu\n",
+                                 static_cast<unsigned long long>(snap.eeCycle), snap.runningThreadId,
+                                 static_cast<unsigned long long>(snap.nextEventCycle));
+                    for (const EeThreadSnapshot &t : snap.threads)
+                    {
+                        {
+                            // Crude guest backtrace: stack words that look like return addresses (jal/jalr 8 bytes before).
+                            const uint8_t *rd = rt->memory().getRDRAM();
+                            std::string bt;
+                            // Thread 1 is usually inside an RPC end callback when the snapshot is taken, so its own
+                            // sp points at the callback stack: use the sp of the last sound RPC sender instead.
+                            uint32_t scanSp = t.sp;
+                            if (t.id == 1)
+                            {
+                                const uint32_t qsp = ps2_diag::counters().lastQParentSp.load();
+                                if (qsp != 0u)
+                                {
+                                    scanSp = qsp;
+                                }
+                            }
+                            const uint32_t spPhys = scanSp & 0x1FFFFFFFu;
+                            if (rd != nullptr && spPhys != 0u && spPhys < PS2_RAM_SIZE - 0x2000u)
+                            {
+                                int found = 0;
+                                for (uint32_t off = 0; off < 0x1000u && found < 24; off += 8u)
+                                {
+                                    uint32_t v = 0u;
+                                    std::memcpy(&v, rd + spPhys + off, sizeof(v));
+                                    if (v >= 0x100100u && v < 0x2f0000u && (v & 3u) == 0u)
+                                    {
+                                        uint32_t prev = 0u;
+                                        std::memcpy(&prev, rd + (v - 8u), sizeof(prev));
+                                        const bool isJal = (prev >> 26) == 3u;
+                                        const bool isJalr = (prev >> 26) == 0u && (prev & 0x3Fu) == 9u;
+                                        if (isJal || isJalr)
+                                        {
+                                            char b[24];
+                                            std::snprintf(b, sizeof(b), " %x", v);
+                                            bt += b;
+                                            ++found;
+                                        }
+                                    }
+                                }
+                            }
+                            std::fprintf(stderr, "[sched]  thread %d backtrace:%s\n", t.id, bt.c_str());
+                        }
+                        std::fprintf(stderr,
+                                     "[sched]  thread %d status=%d wait=%d waitId=%d pc=0x%x ra=0x%x sp=0x%x entry=0x%x prio=%d/%d susp=%d wake=%u invDepth=%u\n",
+                                     t.id, static_cast<int>(t.status), static_cast<int>(t.waitReason), t.waitId,
+                                     t.pc, t.ra, t.sp, t.entry, t.currentPriority, t.initialPriority, t.suspendCount,
+                                     t.wakeupCount, t.invocationDepth);
+                    }
+                    if (!snap.invocationDump.empty())
+                    {
+                        std::fprintf(stderr, "[sched] invocations:\n%s", snap.invocationDump.c_str());
+                    }
+                    for (const EeSemaphoreSnapshot &m : snap.semaphores)
+                    {
+                        std::fprintf(stderr, "[sched]  sema %d count=%d max=%d waiters=%u\n", m.id, m.count, m.maxCount, m.waiters);
+                    }
+                    for (const EeEventFlagSnapshot &f : snap.eventFlags)
+                    {
+                        std::fprintf(stderr, "[sched]  evflag %d bits=0x%x attr=0x%x waiters=%u\n", f.id, f.bits, f.attr, f.waiters);
+                    }
+                }
                 s_lastReport = now;
                 s_lastTick = currentTick;
                 s_hostFrames = 0u;
+                s_flips = 0u;
                 s_blackFrames = 0u;
                 s_lastUnderruns = underruns;
                 s_lastAudioDrops = audioDrops;
@@ -439,7 +781,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }
         }
     }
-    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+    const bool needsLatch = !s_hasLatchedInitialFrame || s_newDisplayFrame || currentTick != s_lastPresentationTick;
     if (needsLatch)
     {
         rt->gs().latchHostPresentationFrame();
@@ -467,6 +809,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &usedPreferredDisplaySource))
     {
         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
+        FitTexture(tex, FB_WIDTH, FB_HEIGHT);
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
         outWidth = FB_WIDTH;
@@ -502,6 +845,107 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             s_lastBlackDisplayFbp = displayFbp;
             s_lastBlackSourceFbp = sourceFbp;
         }
+        {
+            // PS2X_DISP_WINDOW=from,to,every (seconds, seconds, frames) + PS2X_DISP_DIR: displayed frames as PPM, independent of
+            // the host window position.
+            static double winFrom = -1.0, winTo = -1.0;
+            static uint32_t winEvery = 1u;
+            static const char *winDir = nullptr;
+            static bool winInit = false;
+            static auto winT0 = std::chrono::steady_clock::now();
+            if (!winInit)
+            {
+                winInit = true;
+                if (const char *w = std::getenv("PS2X_DISP_WINDOW"))
+                    std::sscanf(w, "%lf,%lf,%u", &winFrom, &winTo, &winEvery);
+                winDir = std::getenv("PS2X_DISP_DIR");
+                if (winEvery == 0u)
+                    winEvery = 1u;
+            }
+            {
+                // PS2X_RED_LOG=1: log displayed frames with large saturated-red areas (artifact hunt), sampled 1/16.
+                static const bool redLog = std::getenv("PS2X_RED_LOG") != nullptr;
+                if (redLog && width >= 8u && height >= 8u)
+                {
+                    uint32_t red = 0u, total = 0u;
+                    for (uint32_t y = 0; y < height; y += 4u)
+                        for (uint32_t x = 0; x < width; x += 4u)
+                        {
+                            const uint8_t *px = s_scratch.data() + (static_cast<size_t>(y) * width + x) * 4u;
+                            ++total;
+                            if (px[0] > 140 && px[1] < 90 && px[2] < 110 && px[0] > px[1] + 60)
+                                ++red;
+                        }
+                    static uint32_t redLogged = 0u;
+                    const double tNow = std::chrono::duration<double>(std::chrono::steady_clock::now() - winT0).count();
+                    if (g_ps2xFdumpFrames.load(std::memory_order_relaxed) > 0)
+                    {
+                        std::fprintf(stderr, "[fdump] ---- displayed frame t=%.3f tick=%llu red=%u/%u\n", tNow, static_cast<unsigned long long>(currentTick), red, total);
+                        g_ps2xFdumpFrames.fetch_sub(1, std::memory_order_relaxed);
+                    }
+                    if (g_ps2xVuDiagFrames.load(std::memory_order_relaxed) > 0)
+                        g_ps2xVuDiagFrames.fetch_sub(1, std::memory_order_relaxed);
+                    if (red * 8u > total && redLogged < 4000u)
+                    {
+                        ++redLogged;
+                        std::fprintf(stderr, "[redframe] t=%.2f tick=%llu red=%u/%u\n", tNow, static_cast<unsigned long long>(currentTick), red, total);
+                        // PS2X_RED_FDUMP=N: on the first red frame (after PS2X_RED_FDUMP_AFTER s), dump all primitives of the next N frames.
+                        static const int fdumpN = []() { const char *e = std::getenv("PS2X_RED_FDUMP"); return e ? std::atoi(e) : 0; }();
+                        static const double fdumpAfter = []() { const char *e = std::getenv("PS2X_RED_FDUMP_AFTER"); return e ? std::atof(e) : 0.0; }();
+                        static bool fdumpFired = false;
+                        if (fdumpN > 0 && !fdumpFired && tNow >= fdumpAfter)
+                        {
+                            fdumpFired = true;
+                            g_ps2xFdumpFrames.store(fdumpN, std::memory_order_relaxed);
+                            g_ps2xVuDiagFrames.store(fdumpN, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+            if (winDir && winFrom >= 0.0)
+            {
+                static uint32_t winSeen = 0u, winDumped = 0u;
+                static const uint32_t winScale = []() { const char *e = std::getenv("PS2X_DISP_SCALE"); const int v = e ? std::atoi(e) : 1; return v >= 1 && v <= 8 ? static_cast<uint32_t>(v) : 1u; }();
+                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - winT0).count();
+                if (t >= winFrom && t < winTo && (winSeen++ % winEvery) == 0u && winDumped < 2000u)
+                {
+                    char name[512];
+                    std::snprintf(name, sizeof(name), "%s/w_%07.2f.ppm", winDir, t);
+                    if (FILE *f = std::fopen(name, "wb"))
+                    {
+                        std::fprintf(f, "P6\n%u %u\n255\n", width / winScale, height / winScale);
+                        for (uint32_t y = 0; y + winScale <= height; y += winScale)
+                            for (uint32_t x = 0; x + winScale <= width; x += winScale)
+                                std::fwrite(s_scratch.data() + (static_cast<size_t>(y) * width + x) * 4u, 1, 3, f);
+                        std::fclose(f);
+                        ++winDumped;
+                    }
+                }
+            }
+        }
+        if (const char *dumpDir = std::getenv("PS2X_MOVIE_DUMP"))
+        {
+            static uint32_t s_dispSeen = 0u;
+            static uint32_t s_dispDumped = 0u;
+            static const uint32_t every = []() { const char *v = std::getenv("PS2X_MOVIE_DUMP_EVERY"); return v && std::atoi(v) > 0 ? static_cast<uint32_t>(std::atoi(v)) : 150u; }();
+            if ((s_dispSeen++ % every) == 0u && s_dispDumped < 200u)
+            {
+                char name[512];
+                std::snprintf(name, sizeof(name), "%s/disp_%03u.ppm", dumpDir, s_dispDumped);
+                if (FILE *f = std::fopen(name, "wb"))
+                {
+                    std::fprintf(f, "P6\n%u %u\n255\n", width, height);
+                    for (uint32_t y = 0; y < height; ++y)
+                        for (uint32_t x = 0; x < width; ++x)
+                            std::fwrite(s_scratch.data() + (static_cast<size_t>(y) * width + x) * 4u, 1, 3, f);
+                    std::fclose(f);
+                }
+                std::fprintf(stderr, "[dispdump] #%u tick=%llu %ux%u displayFbp=%u sourceFbp=%u allBlack=%d preferred=%d\n",
+                             s_dispDumped, static_cast<unsigned long long>(currentTick), width, height, displayFbp, sourceFbp,
+                             allBlack ? 1 : 0, usedPreferredDisplaySource ? 1 : 0);
+                ++s_dispDumped;
+            }
+        }
     }
 
     PS2_IF_AGRESSIVE_LOGS({
@@ -529,28 +973,14 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
-    std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
-    if (!s_scratch.empty() && width != 0u && height != 0u)
+    if (width != 0u && height != 0u && width <= 8192u && height <= 8192u && s_scratch.size() >= static_cast<size_t>(width) * height * 4u)
     {
-        const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
-        const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
-        const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
-        const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
-        const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
-        for (uint32_t y = 0; y < copyHeight; ++y)
-        {
-            const size_t srcOffset = static_cast<size_t>(y) * srcRowBytes;
-            const size_t dstOffset = static_cast<size_t>(y) * dstRowBytes;
-            if (srcOffset + copyRowBytes > s_scratch.size() ||
-                dstOffset + copyRowBytes > s_uploadBuffer.size())
-            {
-                break;
-            }
-            std::memcpy(s_uploadBuffer.data() + dstOffset, s_scratch.data() + srcOffset, copyRowBytes);
-        }
+        FitTexture(tex, width, height);
+        UpdateTexture(tex, s_scratch.data());
+        if (s_frameGen && s_newDisplayFrame)
+            s_frameCut = ps2xfg::isCut(s_scratch.data(), width, height);
+        SaveFrames(s_scratch, width, height);
     }
-
-    UpdateTexture(tex, s_uploadBuffer.data());
     outWidth = width;
     outHeight = height;
     s_hasUploadedFrame = true;
@@ -579,7 +1009,7 @@ PS2Runtime::PS2Runtime()
     m_guestHeapBlocks.clear();
     m_guestHeapBase = kGuestHeapDefaultBase;
     m_guestHeapEnd = kGuestHeapDefaultBase;
-    m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    m_guestHeapLimit = std::min(kGuestHeapTop, PS2_RAM_SIZE);
     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
     m_guestHeapConfigured = false;
     m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
@@ -680,7 +1110,25 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
 {
     auto scope = m_iopHost->enterCall(ctx, rdram);
     request.callToken = scope.token();
-    return m_iopSubsystem->handleRpc(request);
+    // The IOP emulator runs cycles while it serves an RPC, but EE time did not move: a game polling an IOP
+    // service in a tight loop (Musashi's movie player polls the sound RPC ~450k times a second) made IOP time run
+    // far ahead of EE time. Charge the IOP cycles used by the call to the EE clock (8 EE cycles per IOP cycle).
+    static const bool coupleTime = []()
+    {
+        const char *value = std::getenv("PS2X_RPC_TIME");
+        return !(value != nullptr && std::string_view(value) == "off");
+    }();
+    const uint64_t iopBefore = m_iopSubsystem->cycles();
+    ps2x::iop::RpcResult result = m_iopSubsystem->handleRpc(request);
+    if (coupleTime && m_eeScheduler)
+    {
+        const uint64_t iopAfter = m_iopSubsystem->cycles();
+        if (iopAfter > iopBefore)
+        {
+            m_eeScheduler->advanceEeCyclesOnly((iopAfter - iopBefore) * 8u);
+        }
+    }
+    return result;
 }
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
@@ -820,7 +1268,7 @@ bool PS2Runtime::initialize(const char *title)
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
-        SetTargetFPS(60);
+        SetTargetFPS(0); // see PaceDisplay
         if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);
@@ -1046,7 +1494,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         std::lock_guard<std::mutex> lock(m_guestHeapMutex);
         if (!m_guestHeapConfigured)
         {
-            const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+            const uint32_t hardLimit = std::min(kGuestHeapTop, PS2_RAM_SIZE);
             m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
             m_guestHeapBase = m_guestHeapSuggestedBase;
             m_guestHeapEnd = m_guestHeapSuggestedBase;
@@ -1149,6 +1597,12 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
         paths.mcRoot = paths.elfDirectory / "mc0";
     }
 
+    // Raw-LBA reads (sceCdRead outside the extracted ISO9660 files) need the whole disc image.
+    if (const char *cdImageEnv = std::getenv("PS2X_CD_IMAGE"); cdImageEnv != nullptr && cdImageEnv[0] != '\0')
+    {
+        paths.cdImage = std::filesystem::path(cdImageEnv);
+    }
+
     setIoPaths(paths);
 }
 
@@ -1172,9 +1626,25 @@ namespace
     }
 }
 
+// Second, small function table for code placed outside the generated dense table: the fixed-address DLL window
+// (game_overrides.cpp loads Musashi's MenuDLL at 0x1E80000).
+static constexpr uint32_t kExtraFnBase = 0x01D00000u, kExtraFnEnd = 0x01F00000u;
+static PS2Runtime::RecompiledFunction g_ps2xExtraFunctionTable[(kExtraFnEnd - kExtraFnBase) / 4u] = {};
+static PS2Runtime::RecompiledFunction *extraFunctionSlot(uint32_t address)
+{
+    if ((address & 3u) != 0u || address < kExtraFnBase || address >= kExtraFnEnd)
+        return nullptr;
+    return &g_ps2xExtraFunctionTable[(address - kExtraFnBase) >> 2];
+}
+
 bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 {
     uint32_t slot = 0u;
+    if (RecompiledFunction *extra = extraFunctionSlot(address))
+    {
+        *extra = func;
+        return true;
+    }
     if (!generatedFunctionTableSlot(address, slot))
     {
         std::cerr << "[function-table] cannot replace guest PC 0x" << std::hex << address
@@ -1195,6 +1665,8 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
 
 bool PS2Runtime::hasFunction(uint32_t address) const
 {
+    if (RecompiledFunction *extra = extraFunctionSlot(address))
+        return *extra != nullptr;
     uint32_t slot = 0u;
     return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;
 }
@@ -1223,7 +1695,12 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
     pushDispatchPc(address);
 
     uint32_t slot = 0u;
-    if (generatedFunctionTableSlot(address, slot))
+    if (RecompiledFunction *extra = extraFunctionSlot(address))
+    {
+        if (*extra != nullptr)
+            return *extra;
+    }
+    else if (generatedFunctionTableSlot(address, slot))
     {
         RecompiledFunction fn = g_ps2RecompiledFunctionTable[slot];
         if (fn != nullptr)
@@ -1362,6 +1839,25 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
         readGuestU32Offset(a0Word0, 0x08u, vtableSlot8) &&
         readGuestU32Offset(a0Word0, 0x0cu, vtableSlotC);
 
+    if (firstReport && rdram)
+    {
+        // PS2X_RAMDUMP=<file>: save all of EE RAM at the first jump into code that was not recompiled (code the
+        // game loaded at run time), so the overlay can be cut out and recompiled.
+        if (const char *dumpPath = std::getenv("PS2X_RAMDUMP"))
+        {
+            static bool dumped = false;
+            if (!dumped)
+            {
+                dumped = true;
+                if (FILE *f = std::fopen(dumpPath, "wb"))
+                {
+                    std::fwrite(rdram, 1, PS2_RAM_SIZE, f);
+                    std::fclose(f);
+                    std::fprintf(stderr, "[ramdump] wrote %s at target=0x%x source=0x%x\n", dumpPath, targetPc, sourcePc);
+                }
+            }
+        }
+    }
     if (firstReport)
     {
         std::ostringstream oss;
@@ -1431,6 +1927,83 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
     }
 }
 
+// PS2X_WATCH=addr[,addr...] (max 4): report which guest function changed a watched word. Called after every
+// dispatched call and after every function the EE scheduler runs, so the innermost function is named.
+void ps2xWatchCheck(uint8_t *rdram, uint32_t fnPc, uint32_t fromPc, unsigned long long tick)
+{
+    // PS2X_WATCH_CLOBBER=addr: report the call after which a saved return address at addr (a code address)
+    // turns into 0 while the word 12 bytes on becomes 1.0f (the pc=0 crash pattern: a vertex written over
+    // FUN_0011c3c0's frame). Two loads per call.
+    {
+        static const uint32_t clobberAddr = []() -> uint32_t {
+            const char *v = std::getenv("PS2X_WATCH_CLOBBER");
+            return v ? (static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) & PS2_RAM_MASK & ~0xFu) : 0u;
+        }();
+        if (clobberAddr)
+        {
+            static uint32_t prev0 = 0u;
+            static int reports = 0;
+            uint32_t w0, w3;
+            std::memcpy(&w0, rdram + clobberAddr, 4);
+            std::memcpy(&w3, rdram + clobberAddr + 12u, 4);
+            if (prev0 >= 0x100000u && prev0 < 0x400000u && w0 == 0u && w3 == 0x3f800000u && reports < 60)
+            {
+                ++reports;
+                uint32_t q[8];
+                std::memcpy(q, rdram + clobberAddr, sizeof(q));
+                std::fprintf(stderr, "[clobber] 0x%x: ra 0x%x -> 0 after fn 0x%x (called from 0x%x) tick=%llu | %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             clobberAddr, prev0, fnPc, fromPc, tick, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+            }
+            prev0 = w0;
+        }
+    }
+    struct WatchCfg { uint32_t n = 0; uint32_t addr[4]{}; uint32_t last[4]{}; uint32_t logs = 0; unsigned long long from = 0; bool hasVal = false; uint32_t val = 0; };
+    static WatchCfg watch = [rdram]() {
+        WatchCfg w;
+        if (const char *e = std::getenv("PS2X_WATCH"))
+        {
+            const char *p = e;
+            while (*p && w.n < 4u)
+            {
+                char *end = nullptr;
+                const unsigned long v = std::strtoul(p, &end, 0);
+                if (end == p) break;
+                w.addr[w.n] = static_cast<uint32_t>(v) & PS2_RAM_MASK & ~3u;
+                std::memcpy(&w.last[w.n], rdram + w.addr[w.n], 4);
+                ++w.n;
+                p = (*end == ',') ? end + 1 : end;
+            }
+        }
+        if (const char *f = std::getenv("PS2X_WATCH_FROM"))
+            w.from = std::strtoull(f, nullptr, 0);
+        // PS2X_WATCH_VAL=v: only report changes to exactly v (catches one specific clobber among normal stack use).
+        if (const char *v = std::getenv("PS2X_WATCH_VAL"))
+        {
+            w.hasVal = true;
+            w.val = static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
+        }
+        return w;
+    }();
+    for (uint32_t k = 0; k < watch.n; ++k)
+    {
+        uint32_t cur;
+        std::memcpy(&cur, rdram + watch.addr[k], 4);
+        if (cur != watch.last[k])
+        {
+            if (tick >= watch.from && watch.logs < 1500u && (!watch.hasVal || cur == watch.val))
+            {
+                ++watch.logs;
+                float fo, fv;
+                std::memcpy(&fo, &watch.last[k], 4);
+                std::memcpy(&fv, &cur, 4);
+                std::fprintf(stderr, "[watch] 0x%x: %08x (%g) -> %08x (%g) in fn 0x%x called from 0x%x tick=%llu\n", watch.addr[k],
+                             watch.last[k], fo, cur, fv, fnPc, fromPc, tick);
+            }
+            watch.last[k] = cur;
+        }
+    }
+}
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -1461,6 +2034,36 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    // A JAL the game patches at run time (an SN DLL loader fixing up an import: the ELF holds "jal 0" and the
+    // real target is written once the DLL is loaded, e.g. 0x2720d8 in the pause menu): the recompiled code still
+    // has the target from the ELF, so read the instruction as it is in RAM now and call that target instead.
+    if (kind == GuestBranchKind::DirectCall && !hasFunction(targetPc) && rdram && sourcePc + 4u <= PS2_RAM_SIZE)
+    {
+        uint32_t word = 0u;
+        std::memcpy(&word, rdram + sourcePc, sizeof(word));
+        if ((word >> 26) == 3u)
+        {
+            const uint32_t liveTarget = ((sourcePc + 4u) & 0xF0000000u) | ((word & 0x03FFFFFFu) << 2);
+            if (liveTarget != targetPc && hasFunction(liveTarget))
+            {
+                static std::mutex s_patchedJalMutex;
+                static std::unordered_map<uint32_t, uint32_t> s_patchedJalSeen;
+                {
+                    std::lock_guard<std::mutex> lock(s_patchedJalMutex);
+                    auto it = s_patchedJalSeen.find(sourcePc);
+                    if (it == s_patchedJalSeen.end() || it->second != liveTarget)
+                    {
+                        s_patchedJalSeen[sourcePc] = liveTarget;
+                        std::fprintf(stderr, "[guest-branch:patched-jal] source=0x%x elf target=0x%x live target=0x%x\n",
+                                     sourcePc, targetPc, liveTarget);
+                    }
+                }
+                targetPc = liveTarget;
+                ctx->pc = targetPc;
+            }
+        }
+    }
+
     if (!hasFunction(targetPc))
     {
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
@@ -1485,14 +2088,23 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
     const uint32_t entryPc = ctx->pc;
+    const uint32_t entrySp = GPR_U32(ctx, 29);
     targetFn(rdram, ctx, this);
+    // Debug watches (PS2X_WATCH / PS2X_WATCH_CLOBBER) cost a call and two static guards per branch: off unless set.
+    static const bool s_watchOn = std::getenv("PS2X_WATCH") || std::getenv("PS2X_WATCH_CLOBBER");
+    if (s_watchOn)
+        ps2xWatchCheck(rdram, targetPc, sourcePc, m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0ull);
 
     if (isStopRequested() || ctx->pc == 0u)
     {
         return false;
     }
 
-    if (ctx->pc == entryPc)
+    // A host function that leaves pc at its entry (an HLE stub) has returned. A guest function stopped at a
+    // safe point inside a nested call to the same entry (recursion through a vtable, e.g. 0x2b7448 ->
+    // 0x11d430 -> 0x2b7448) also leaves pc there, but with its own, deeper stack: that one has not returned,
+    // and continuing the caller would run its epilogue on the callee's stack (the pc=0 crash at 0x11c560).
+    if (ctx->pc == entryPc && GPR_U32(ctx, 29) == entrySp)
     {
         ctx->pc = fallthroughPc;
     }
@@ -1526,12 +2138,26 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
-    m_vu0.reset();
+    m_vu0.resetState(); // execute() resets the pipeline model when it interprets
     copyVu0ContextToState(ctx, m_vu0.state());
+    // The EE waits for VU0 (VCALLMS then a VU0 register access stalls until the microprogram ends), so
+    // there is no real cycle limit. PS2X_VU0_MAXCYCLES overrides; programs running past 4096 cycles are logged.
+    static const uint32_t vu0MaxCycles = []() { const char *e = std::getenv("PS2X_VU0_MAXCYCLES"); return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : (1u << 20); }();
+    const uint64_t vu0Before = m_vu0.state().cycles;
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
-                  startPC, 0u, ctx->vu0_itop, 4096);
+                  startPC, 0u, ctx->vu0_itop, vu0MaxCycles);
+    {
+        const uint64_t used = m_vu0.state().cycles - vu0Before;
+        static uint32_t longLogs = 0;
+        if (used > 4096u && longLogs < 40u)
+        {
+            ++longLogs;
+            std::fprintf(stderr, "[vu0micro] start=0x%x used %llu cycles (old limit 4096) end pc=0x%x\n", startPC,
+                         static_cast<unsigned long long>(used), m_vu0.state().pc);
+        }
+    }
     copyVu0StateToContext(m_vu0.state(), ctx);
 }
 
@@ -1717,7 +2343,7 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
 
 uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
 {
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    const uint32_t hardLimit = std::min(kGuestHeapTop, PS2_RAM_SIZE);
     if (guestLimit == 0u || guestLimit > hardLimit)
     {
         return hardLimit;
@@ -1748,6 +2374,13 @@ void PS2Runtime::resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit)
     }
 
     m_guestHeapBlocks.clear();
+    // First choice: 0x80000..0x100000, the PS2 kernel's memory, which no game touches and nothing lives in here. The range
+    // at the top of RAM may belong to the game: Musashi's own memory manager (CMemMan) goes up to 0x1FC0000 without
+    // asking, and packets written there every frame destroyed its objects in every scene above ~18 MB.
+    if (base >= 0x01000000u)
+    {
+        m_guestHeapBlocks.push_back({0x00080000u, 0x00080000u, true});
+    }
     if (limit > base)
     {
         m_guestHeapBlocks.push_back({base, limit - base, true});
@@ -1909,7 +2542,14 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
 {
     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
     ensureGuestHeapInitializedLocked();
-    return allocateGuestBlockLocked(size, alignment);
+    const uint32_t address = allocateGuestBlockLocked(size, alignment);
+    static uint32_t s_high = 0u;
+    if (address >= 0x01000000u && s_high < 40u)
+    {
+        ++s_high;
+        std::fprintf(stderr, "[guestheap] %u bytes did not fit below 0x100000: at 0x%x, in the game's memory\n", size, address);
+    }
+    return address;
 }
 
 uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
@@ -2138,8 +2778,26 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
     {
         return m_memory.read16(vaddr);
     }
-    catch (const std::exception &)
+    catch (const std::exception &e)
     {
+        static uint32_t s_n = 0u;
+        if (s_n < 40u || (s_n % 100000u) == 0u)
+            std::fprintf(stderr, "[load16-fault] #%u vaddr=0x%x pc=0x%x ra=0x%x what=%s\n", s_n, vaddr, ctx ? ctx->pc : 0u,
+                         ctx ? GPR_U32(ctx, 31) : 0u, e.what());
+        if (s_n == 0u && ctx)
+        {
+            std::fprintf(stderr, "[load16-fault] regs s0=0x%x s1=0x%x s2=0x%x s3=0x%x s4=0x%x sp=0x%x a0=0x%x a1=0x%x v0=0x%x v1=0x%x\n",
+                         GPR_U32(ctx, 16), GPR_U32(ctx, 17), GPR_U32(ctx, 18), GPR_U32(ctx, 19), GPR_U32(ctx, 20), GPR_U32(ctx, 29),
+                         GPR_U32(ctx, 4), GPR_U32(ctx, 5), GPR_U32(ctx, 2), GPR_U32(ctx, 3));
+            if (const char *dumpPath = std::getenv("PS2X_RAMDUMP_FAULT"))
+                if (FILE *f = std::fopen(dumpPath, "wb"))
+                {
+                    std::fwrite(rdram, 1, PS2_RAM_SIZE, f);
+                    std::fclose(f);
+                    std::fprintf(stderr, "[load16-fault] RAM dumped to %s\n", dumpPath);
+                }
+        }
+        ++s_n;
         SignalException(ctx, EXCEPTION_ADDRESS_ERROR_LOAD);
         return 0;
     }
@@ -2466,7 +3124,11 @@ void PS2Runtime::run()
     // A blank image to use as a framebuffer
     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
     Texture2D frameTex = LoadTextureFromImage(blank);
+    Texture2D prevTex = LoadTextureFromImage(blank); // frame generation: the picture before
+    bool s_frameGenRun = false;
     UnloadImage(blank);
+    // Display settings (ps2x_settings.ini next to the ELF): window mode, size, V-Sync.
+    ps2xov::start(ps2xSettingsDir());
 
     std::atomic<bool> gameThreadFinished{false};
 
@@ -2486,6 +3148,10 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        // The EE's FPU and VU0 macro mode only know round-toward-zero, and CVT.W.S always truncates (FPU_CVT_W_S uses
+        // the host rounding mode). In the host's default nearest mode integers came out one too high half of the time
+        // and positions drifted. Denormals do not exist on the PS2 either.
+        ps2xSetPs2FloatMode();
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -2539,26 +3205,36 @@ void PS2Runtime::run()
 
             }
         });
+        PaceDisplay();
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+        s_frameGen = ps2xov::g_set.frameGen && ps2xfg::screenFast();
+        const bool pushFrame = s_frameGen && s_newDisplayFrame;
+        if (pushFrame) // the last picture becomes the older one of the pair
+            std::swap(frameTex, prevTex);
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        if (pushFrame && !s_frameCut && s_frameGenRun && !s_displayLate) // never at the cost of a picture of the game
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (Texture2D *mid = ps2xfg::between(prevTex, frameTex))
+            {
+                BeginDrawing();
+                ClearBackground(BLACK);
+                ps2xov::drawGame(*mid, static_cast<uint32_t>(mid->width), static_cast<uint32_t>(mid->height));
+                ps2xov::frame(m_memory.getRDRAM(), m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0ull);
+                EndDrawing();
+                ++s_generated;
+                // The game's own picture half a frame later.
+                std::this_thread::sleep_until(t0 + std::chrono::microseconds(7800));
+            }
+        }
+        s_frameGenRun = s_frameGen && (pushFrame || s_frameGenRun);
 
         BeginDrawing();
         ClearBackground(BLACK);
-        const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
-        const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
-        const float screenWidth = static_cast<float>(GetScreenWidth());
-        const float screenHeight = static_cast<float>(GetScreenHeight());
-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-        const float dstWidth = srcWidth * scale;
-        const float dstHeight = srcHeight * scale;
-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
-        const Rectangle dstRect{
-            (screenWidth - dstWidth) * 0.5f,
-            (screenHeight - dstHeight) * 0.5f,
-            dstWidth,
-            dstHeight};
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        // Game image (aspect ratio and filter from the display settings), then the settings overlay.
+        ps2xov::drawGame(frameTex, presentWidth, presentHeight);
+        ps2xov::frame(m_memory.getRDRAM(), m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0ull);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
@@ -2585,6 +3261,7 @@ void PS2Runtime::run()
         m_debugUiInitialized = false;
     }
     UnloadTexture(frameTex);
+    UnloadTexture(prevTex);
     CloseWindow();
 
     RUNTIME_LOG("[run] exiting loop");

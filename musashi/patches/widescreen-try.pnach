@@ -1,0 +1,382 @@
+gametitle=SLUS_209.83 widescreen candidates (console-graphics widescreen.py)
+comment=Enable ONE section at a time. Each changes one 4:3 value to its 16:9 value.
+
+[Widescreen try 01: 0.800000012 at 0x00119574 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00119574,word,3C013F19
+patch=1,EE,00119578,word,3421999A
+
+[Widescreen try 02: 0.75 at 0x001631F4 (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001631F4,word,3C013F10
+
+[Widescreen try 03: 0.75 at 0x00164880 (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00164880,word,3C013F10
+
+[Widescreen try 04: 1.25 at 0x00164888 (code, lui)]
+author=console-graphics widescreen.py
+description=640/512 PAL frame 1.25 -> 1.6640625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00164888,word,3C013FD5
+
+[Widescreen try 05: 1.25 at 0x00164DC8 (code, lui)]
+author=console-graphics widescreen.py
+description=640/512 PAL frame 1.25 -> 1.6640625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00164DC8,word,3C013FD5
+
+[Widescreen try 06: 0.800000012 at 0x0016F35C (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0016F35C,word,3C013F19
+patch=1,EE,0016F360,word,3421999A
+
+[Widescreen try 07: 0.800000012 at 0x0016F4A4 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0016F4A4,word,3C013F19
+patch=1,EE,0016F4A8,word,3421999A
+
+[Widescreen try 08: 0.800000012 at 0x0016FA0C (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0016FA0C,word,3C013F19
+patch=1,EE,0016FA10,word,3421999A
+
+[Widescreen try 09: 0.800000012 at 0x001700BC (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001700BC,word,3C013F19
+patch=1,EE,001700C0,word,3421999A
+
+[Widescreen try 10: 0.800000012 at 0x001715A8 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001715A8,word,3C013F19
+patch=1,EE,001715AC,word,3421999A
+
+[Widescreen try 11: 0.699999988 at 0x00171A1C (code, lui+ori)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699999988 -> 0.524999976. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00171A1C,word,3C013F06
+patch=1,EE,00171A20,word,34216666
+
+[Widescreen try 12: 0.75 at 0x0017CC8C (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0017CC8C,word,3C013F10
+
+[Widescreen try 13: 0.75 at 0x0018182C (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0018182C,word,3C013F10
+
+[Widescreen try 14: 0.800000012 at 0x001887A0 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001887A0,word,3C013F19
+patch=1,EE,001887A4,word,3421999A
+
+[Widescreen try 15: 0.699999988 at 0x001891EC (code, lui+ori)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699999988 -> 0.524999976. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001891EC,word,3C013F06
+patch=1,EE,001891F0,word,34216666
+
+[Widescreen try 16: 0.800000012 at 0x00189D94 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00189D94,word,3C013F19
+patch=1,EE,00189D98,word,3421999A
+
+[Widescreen try 17: 0.75 at 0x0018FFEC (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0018FFEC,word,3C013F10
+
+[Widescreen try 18: 0.75 at 0x0019010C (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0019010C,word,3C013F10
+
+[Widescreen try 19: 0.75 at 0x00190220 (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00190220,word,3C013F10
+
+[Widescreen try 20: 0.75 at 0x001A9984 (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001A9984,word,3C013F10
+
+[Widescreen try 21: 0.699999988 at 0x001B2818 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699999988 -> 0.524999976. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001B2818,word,3C013F06
+patch=1,EE,001B281C,word,34216666
+
+[Widescreen try 22: 0.800000012 at 0x001D31F4 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001D31F4,word,3C013F19
+patch=1,EE,001D31F8,word,3421999A
+
+[Widescreen try 23: 0.800000012 at 0x001D8724 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001D8724,word,3C013F19
+patch=1,EE,001D8728,word,3421999A
+
+[Widescreen try 24: 0.800000012 at 0x001D87C4 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001D87C4,word,3C013F19
+patch=1,EE,001D87C8,word,3421999A
+
+[Widescreen try 25: 0.75 at 0x001DEFCC (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001DEFCC,word,3C013F10
+
+[Widescreen try 26: 1.25 at 0x001E1B70 (code, lui)]
+author=console-graphics widescreen.py
+description=640/512 PAL frame 1.25 -> 1.6640625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001E1B70,word,3C013FD5
+
+[Widescreen try 27: 0.699999988 at 0x001E6168 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699999988 -> 0.524999976. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,001E6168,word,3C013F06
+patch=1,EE,001E616C,word,34216666
+
+[Widescreen try 28: 0.699999988 at 0x00200030 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699999988 -> 0.524999976. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00200030,word,3C013F06
+patch=1,EE,00200034,word,34216666
+
+[Widescreen try 29: 0.800000012 at 0x00233A00 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00233A00,word,3C013F19
+patch=1,EE,00233A04,word,3421999A
+
+[Widescreen try 30: 0.800000012 at 0x00237E68 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.800000012 -> 0.600000024. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00237E68,word,3C013F19
+patch=1,EE,00237E6C,word,3421999A
+
+[Widescreen try 31: 1.25 at 0x0023C2F0 (code, lui)]
+author=console-graphics widescreen.py
+description=640/512 PAL frame 1.25 -> 1.6640625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0023C2F0,word,3C013FD5
+
+[Widescreen try 32: 0.75 at 0x0023C32C (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0023C32C,word,3C013F10
+
+[Widescreen try 33: 0.699999988 at 0x0024B844 (code, lui+ori)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699999988 -> 0.524999976. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0024B844,word,3C013F06
+patch=1,EE,0024B848,word,34216666
+
+[Widescreen try 34: 0.699999988 at 0x0024C56C (code, lui+ori)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699999988 -> 0.524999976. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0024C56C,word,3C013F06
+patch=1,EE,0024C570,word,34216666
+
+[Widescreen try 35: 0.75 at 0x00258F1C (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,00258F1C,word,3C013F10
+
+[Widescreen try 36: 0.75 at 0x0025D368 (code, lui)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,0025D368,word,3C013F10
+
+[Widescreen try 37: 0.699662983 at 0x003AEF40 (data, .rodata)]
+author=console-graphics widescreen.py
+description=448/640 frame 0.699662983 -> 0.524747252. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003AEF40,word,3F0655D6
+
+[Widescreen try 38: 0.750110984 at 0x003AEFE8 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.750110984 -> 0.562583208. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003AEFE8,word,3F100574
+
+[Widescreen try 39: 0.799685001 at 0x003AF09C (data, .rodata)]
+author=console-graphics widescreen.py
+description=512/640 PAL frame 0.799685001 -> 0.599763751. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003AF09C,word,3F198A1E
+
+[Widescreen try 40: 0.87462002 at 0x003AF1D8 (data, .rodata)]
+author=console-graphics widescreen.py
+description=448/512 frame 0.87462002 -> 0.65596503. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003AF1D8,word,3F27ED53
+
+[Widescreen try 41: 0.75 at 0x003BBB7C (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBB7C,word,3F100000
+
+[Widescreen try 42: 0.75 at 0x003BBC08 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBC08,word,3F100000
+
+[Widescreen try 43: 0.75 at 0x003BBC58 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBC58,word,3F100000
+
+[Widescreen try 44: 0.75 at 0x003BBD0C (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBD0C,word,3F100000
+
+[Widescreen try 45: 0.75 at 0x003BBD48 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBD48,word,3F100000
+
+[Widescreen try 46: 0.75 at 0x003BBD98 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBD98,word,3F100000
+
+[Widescreen try 47: 0.75 at 0x003BBDD4 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBDD4,word,3F100000
+
+[Widescreen try 48: 0.75 at 0x003BBE74 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBE74,word,3F100000
+
+[Widescreen try 49: 0.75 at 0x003BBFB0 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBFB0,word,3F100000
+
+[Widescreen try 50: 0.75 at 0x003BBFC4 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBFC4,word,3F100000
+
+[Widescreen try 51: 0.75 at 0x003BBFEC (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BBFEC,word,3F100000
+
+[Widescreen try 52: 0.75 at 0x003BC028 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC028,word,3F100000
+
+[Widescreen try 53: 0.75 at 0x003BC03C (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC03C,word,3F100000
+
+[Widescreen try 54: 0.875 at 0x003BC050 (data, .rodata)]
+author=console-graphics widescreen.py
+description=448/512 frame 0.875 -> 0.65625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC050,word,3F280000
+
+[Widescreen try 55: 0.875 at 0x003BC064 (data, .rodata)]
+author=console-graphics widescreen.py
+description=448/512 frame 0.875 -> 0.65625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC064,word,3F280000
+
+[Widescreen try 56: 0.75 at 0x003BC078 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC078,word,3F100000
+
+[Widescreen try 57: 0.875 at 0x003BC08C (data, .rodata)]
+author=console-graphics widescreen.py
+description=448/512 frame 0.875 -> 0.65625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC08C,word,3F280000
+
+[Widescreen try 58: 0.75 at 0x003BC0A0 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC0A0,word,3F100000
+
+[Widescreen try 59: 0.75 at 0x003BC0B4 (data, .rodata)]
+author=console-graphics widescreen.py
+description=3:4 height/width 0.75 -> 0.5625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC0B4,word,3F100000
+
+[Widescreen try 60: 0.875 at 0x003BC0C8 (data, .rodata)]
+author=console-graphics widescreen.py
+description=448/512 frame 0.875 -> 0.65625. Right if the view widens without stretching.
+gsaspectratio=16:9
+patch=1,EE,003BC0C8,word,3F280000

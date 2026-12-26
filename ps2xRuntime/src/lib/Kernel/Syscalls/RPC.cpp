@@ -1,6 +1,10 @@
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
+#include "ps2_diag_counters.h"
+
+#include <cstdlib>
+#include <cstring>
 
 namespace ps2_syscalls
 {
@@ -342,6 +346,7 @@ namespace ps2_syscalls
     void SifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         std::lock_guard<std::recursive_mutex> rpcCallLock(g_sif_call_rpc_mutex);
+        ps2_diag::bump(ps2_diag::counters().rpcCalls);
 
         const uint32_t clientPtr = getRegU32(ctx, 4);
         const uint32_t rpcNum = getRegU32(ctx, 5);
@@ -667,17 +672,52 @@ namespace ps2_syscalls
                 return;
             }
 
+            // Called straight from the guest's sceSifCallRpc (guestResult == nullptr): the end function
+            // completes the call, as the SIF interrupt does on a real console, so it is queued and runs at
+            // the guest's next safe point (its next call or loop edge) instead of being run through
+            // invokeCurrent. invokeCurrent unwinds every recompiled frame with a C++ exception, and on
+            // macOS that costs about a millisecond per throw: a game that calls an RPC with an end
+            // function in a loop (Musashi's movie player does, 100s of times per frame) spent 90 % of its
+            // time there. PS2X_RPC_CALLBACK=inline brings the old behaviour back.
+            static const bool runCallbackInline = []()
+            {
+                const char *mode = std::getenv("PS2X_RPC_CALLBACK");
+                return mode != nullptr && std::strcmp(mode, "inline") == 0;
+            }();
+            const bool queueCallback = guestResult == nullptr && !runCallbackInline;
+
             GuestInvocation callback{};
             callback.kind = GuestInvocationKind::RpcCallback;
             callback.context = parent;
             callback.context.pc = callbackFunction;
             SET_GPR_U32(&callback.context, 4, endParameter);
-            SET_GPR_U32(&callback.context, 29, runtime->eeScheduler().invocationStackTop());
+            // 0 = the scheduler picks the stack when the invocation starts, on whichever thread runs it.
+            SET_GPR_U32(&callback.context, 29, queueCallback ? 0u : runtime->eeScheduler().invocationStackTop());
             SET_GPR_U32(&callback.context, 31, 0u);
             callback.onComplete = [completeClient](const R5900Context &, R5900Context &base)
             {
+                ps2_diag::bump(ps2_diag::counters().rpcQueuedRun);
                 completeClient(base, true);
             };
+            ps2_diag::bump(ps2_diag::counters().rpcWithEnd);
+            {
+                auto &dc = ps2_diag::counters();
+                dc.lastQClient.store(clientPtr, std::memory_order_relaxed);
+                dc.lastQSid.store(sid, std::memory_order_relaxed);
+                dc.lastQRpc.store(rpcNum, std::memory_order_relaxed);
+                dc.lastQFn.store(callbackFunction, std::memory_order_relaxed);
+                dc.lastQParam.store(endParameter, std::memory_order_relaxed);
+                dc.lastQParentPc.store(parent.pc, std::memory_order_relaxed);
+                dc.lastQParentRa.store(getRegU32(&parent, 31), std::memory_order_relaxed);
+                dc.lastQParentSp.store(getRegU32(&parent, 29), std::memory_order_relaxed);
+            }
+            if (queueCallback)
+            {
+                ps2_diag::bump(ps2_diag::counters().rpcQueued);
+                runtime->eeScheduler().queueInvocation(std::move(callback));
+                return;
+            }
+            ps2_diag::bump(ps2_diag::counters().rpcInline);
             runtime->eeScheduler().invokeCurrent(std::move(callback));
         };
 

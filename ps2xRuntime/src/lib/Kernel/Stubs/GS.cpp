@@ -1,9 +1,17 @@
+#include "runtime/ps2_mtvu.h"
+#include <cstdio>
+#include <cstdlib>
 #include "Common.h"
 #include "GS.h"
 #include "ps2_log.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
+
+#include "runtime/gs/gs_pgs_bridge.h"
+#include <atomic>
+std::atomic<uint32_t> g_ps2xLateReadbackRa{0};
+namespace GSPgs { uint32_t ReadFifoLate(uint8_t *dst, uint32_t bytes); } // gs_pgs_bridge.cpp
 
 namespace ps2_stubs
 {
@@ -136,6 +144,7 @@ namespace ps2_stubs
                 return;
             }
 
+            ps2MtvuSync();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testa.reg & 0xFFu), clear.testa.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.prim.reg & 0xFFu), clear.prim.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.rgbaq.reg & 0xFFu), clear.rgbaq.value);
@@ -666,6 +675,12 @@ namespace ps2_stubs
         const uint32_t totalQwc = headerQwc + imageQwc;
 
         uint32_t pktAddr = runtime->guestMalloc(totalQwc * 16u, 16u);
+        {
+            static int dbgCount = 0;
+            if (std::getenv("PS2X_PERF_LOG") != nullptr && dbgCount++ < 8)
+                std::fprintf(stderr, "[gsload] pkt=0x%x bytes=0x%x src=0x%x heap base=0x%x end=0x%x limit=0x%x\n", pktAddr,
+                             totalQwc * 16u, srcAddr, runtime->guestHeapBase(), runtime->guestHeapEnd(), runtime->guestHeapLimit());
+        }
         if (pktAddr == 0)
         {
             setReturnS32(ctx, -1);
@@ -796,7 +811,14 @@ namespace ps2_stubs
         mem.processPendingTransfers();
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
-        runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
+        ps2MtvuSync();
+        // A game override can name one caller (return address) that is fine with the previous frame's pixels: waiting for
+        // the GPU in the middle of a frame costs the EE thread ~5 ms.
+        const uint32_t lateRa = g_ps2xLateReadbackRa.load(std::memory_order_relaxed);
+        if (lateRa != 0u && getRegU32(ctx, 31) == lateRa && GSPgs::Active())
+            GSPgs::ReadFifoLate(dst, totalImageBytes & ~15u);
+        else
+            runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
         runtime->guestFree(pktAddr);
 
         setReturnS32(ctx, 0);
@@ -1229,6 +1251,7 @@ namespace ps2_stubs
             if (sendsClear && hasSeededGsClearPacket(db.clear0))
             {
                 const uint32_t clearContext = static_cast<uint32_t>((db.clear0.prim.value >> 9) & 0x1u);
+                ps2MtvuSync();
                 runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear0.rgbaq.value));
             }
             if (sendsClear)
@@ -1241,6 +1264,7 @@ namespace ps2_stubs
             if (sendsClear && hasSeededGsClearPacket(db.clear1))
             {
                 const uint32_t clearContext = static_cast<uint32_t>((db.clear1.prim.value >> 9) & 0x1u);
+                ps2MtvuSync();
                 runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear1.rgbaq.value));
             }
             if (sendsClear)
@@ -1283,6 +1307,7 @@ namespace ps2_stubs
         if (mode == 0)
         {
             mem.processPendingTransfers();
+            ps2MtvuSync();
 
             uint32_t count = 0;
             constexpr uint32_t kTimeout = 0x1000000;

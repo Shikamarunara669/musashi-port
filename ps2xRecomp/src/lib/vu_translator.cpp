@@ -16,7 +16,44 @@ namespace ps2recomp
     {
     }
 
+    // VU0 macro ops: vf0 is the read-only constant (0,0,0,1), so writes to it are dropped (games use "vsub $vf0, a, b"
+    // only to set flags), and the FMAC ops update the MAC and status flags that cfc2 $vi16/$vi17 and branches read.
     std::string VuTranslator::translate(const Instruction &inst)
+    {
+        std::string code = translateImpl(inst);
+        const uint8_t format = inst.rs;
+        if (format < COP2_CO || format > COP2_CO + 15)
+            return code;
+        size_t pos = 0;
+        const std::string vf0Write = "ctx->vu0_vf[0] = ";
+        while ((pos = code.find(vf0Write, pos)) != std::string::npos)
+        {
+            code.replace(pos, vf0Write.size(), "(void)");
+            pos += 6;
+        }
+        const uint8_t special1 = static_cast<uint8_t>(inst.function & 0x3F);
+        bool fmac = false;
+        if (special1 >= 0x3C)
+        {
+            const uint8_t f2 = static_cast<uint8_t>((((inst.raw >> 6) & 0x1F) << 2) | (inst.raw & 0x3));
+            fmac = f2 <= 0x0F || (f2 >= 0x18 && f2 <= 0x1C) || f2 == 0x1E || (f2 >= 0x20 && f2 <= 0x2A && f2 != 0x2B) ||
+                   f2 == 0x2C || f2 == 0x2D || f2 == 0x2E;
+        }
+        else
+        {
+            fmac = special1 <= 0x0F || (special1 >= 0x18 && special1 <= 0x1C) || special1 == 0x1E ||
+                   (special1 >= 0x20 && special1 <= 0x2A) || special1 == 0x2C || special1 == 0x2D || special1 == 0x2E;
+        }
+        if (fmac && code.find("__m128 res =") != std::string::npos)
+        {
+            const size_t end = code.rfind('}');
+            if (end != std::string::npos)
+                code.insert(end, fmt::format(" PS2_VU0_FMAC_FLAGS(ctx, res, {}); ", static_cast<unsigned>(inst.vectorInfo.vectorField)));
+        }
+        return code;
+    }
+
+    std::string VuTranslator::translateImpl(const Instruction &inst)
     {
         uint8_t format = inst.rs; // Use parsed rs field for COP2 format
         uint8_t rt = inst.rt;
@@ -87,7 +124,8 @@ namespace ps2recomp
             case VU0_CR_CLIP:
                 return fmt::format("ctx->vu0_clip_flags = GPR_U32(ctx, {}) & 0x00FFFFFFu;", rt);
             case VU0_CR_R:
-                return fmt::format("ctx->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(GPR_U32(ctx, {}))));", rt);
+                // R keeps 23 bits; the exponent always reads as 1.0 (VRGET returns a float in [1, 2)).
+                return fmt::format("ctx->vu0_r = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>((GPR_U32(ctx, {}) & 0x7FFFFFu) | 0x3F800000u)));", rt);
             case VU0_CR_I:
                 return fmt::format("{{ uint32_t tmp = GPR_U32(ctx, {}); std::memcpy(&ctx->vu0_i, &tmp, sizeof(tmp)); }}", rt);
             case VU0_CR_Q:

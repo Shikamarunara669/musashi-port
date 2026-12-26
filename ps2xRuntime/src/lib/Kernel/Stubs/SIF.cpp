@@ -6,6 +6,8 @@
 #include "runtime/ee_scheduler.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -303,14 +305,26 @@ namespace ps2_stubs
     {
         (void)rdram;
         const uint32_t reqSize = getRegU32(ctx, 4);
-        setReturnU32(ctx, runtime ? runtime->allocateIopMemory(reqSize, 64u) : 0u);
+        const uint32_t result = runtime ? runtime->allocateIopMemory(reqSize, 64u) : 0u;
+        {
+            static int s_logged = 0;
+            if (s_logged++ < 300)
+                std::fprintf(stderr, "[iopheap] AllocIopHeap size=0x%x -> 0x%x ra=0x%x\n", reqSize, result, getRegU32(ctx, 31));
+        }
+        setReturnU32(ctx, result);
     }
 
     void sceSifAllocSysMemory(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)rdram;
         const uint32_t size = getRegU32(ctx, 5);
-        setReturnU32(ctx, runtime ? runtime->allocateIopMemory(size, 64u) : 0u);
+        const uint32_t result = runtime ? runtime->allocateIopMemory(size, 64u) : 0u;
+        {
+            static int s_logged = 0;
+            if (s_logged++ < 300)
+                std::fprintf(stderr, "[iopheap] AllocSysMemory size=0x%x -> 0x%x ra=0x%x\n", size, result, getRegU32(ctx, 31));
+        }
+        setReturnU32(ctx, result);
     }
 
     void sceSifBindRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -354,14 +368,26 @@ namespace ps2_stubs
     {
         (void)rdram;
         const uint32_t addr = getRegU32(ctx, 4);
-        setReturnS32(ctx, runtime && runtime->freeIopMemory(addr) ? 0 : -1);
+        const bool freed = runtime && runtime->freeIopMemory(addr);
+        {
+            static int s_logged = 0;
+            if (s_logged++ < 300)
+                std::fprintf(stderr, "[iopheap] FreeIopHeap addr=0x%x -> %d ra=0x%x\n", addr, freed ? 1 : 0, getRegU32(ctx, 31));
+        }
+        setReturnS32(ctx, freed ? 0 : -1);
     }
 
     void sceSifFreeSysMemory(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)rdram;
         const uint32_t addr = getRegU32(ctx, 4);
-        setReturnS32(ctx, runtime && runtime->freeIopMemory(addr) ? 0 : -1);
+        const bool freed = runtime && runtime->freeIopMemory(addr);
+        {
+            static int s_logged = 0;
+            if (s_logged++ < 300)
+                std::fprintf(stderr, "[iopheap] FreeSysMemory addr=0x%x -> %d ra=0x%x\n", addr, freed ? 1 : 0, getRegU32(ctx, 31));
+        }
+        setReturnS32(ctx, freed ? 0 : -1);
     }
 
     void sceSifGetDataTable(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -640,7 +666,9 @@ namespace ps2_stubs
         const uint32_t count = getRegU32(ctx, 5);
 
         const uint32_t listAddr = getRegU32(ctx, 4);
-        PS2_IF_AGRESSIVE_LOGS({
+        static const bool traceSif = std::getenv("PS2X_TRACE_SIF") != nullptr; // per-call log lines cost ~1.5 % of the EE thread
+        if (traceSif)
+            PS2_IF_AGRESSIVE_LOGS({
             std::cerr << "[sceSifSetDma:CALL] pc=0x" << std::hex << ctx->pc
                       << " ra=0x" << getRegU32(ctx, 31)
                       << " list=0x" << listAddr
@@ -690,6 +718,31 @@ namespace ps2_stubs
             if (xfer.size <= 0)
             {
                 continue;
+            }
+            {
+                // Real SIF1 DMA moves whole quadwords from a quadword-aligned EE address: the DMAC ignores the low 4 bits of
+                // the source and the kernel rounds the size up to 16 bytes; the IOP side writes whole words.
+                // PS2X_SIF_HWALIGN=0 keeps the old byte-exact copy. PS2X_SIF_XLOG=1 logs unaligned requests.
+                static const bool hwAlign = []() { const char *e = std::getenv("PS2X_SIF_HWALIGN"); return !(e && e[0] == '0'); }();
+                static const bool xlog = []() { const char *e = std::getenv("PS2X_SIF_XLOG"); return e && e[0] == '1'; }();
+                static uint32_t xlogCount = 0u, xlogTotal = 0u;
+                const bool unaligned = (xfer.src & 0xFu) != 0u || (static_cast<uint32_t>(xfer.size) & 0xFu) != 0u || (xfer.dest & 3u) != 0u;
+                if (xlog && unaligned)
+                {
+                    ++xlogTotal;
+                    if (xlogCount < 120u || (xlogTotal % 500u) == 0u)
+                    {
+                        ++xlogCount;
+                        std::fprintf(stderr, "[sifx] n=%u src=0x%x dest=0x%x size=0x%x attr=0x%x ra=0x%x\n", xlogTotal, xfer.src, xfer.dest,
+                                     static_cast<uint32_t>(xfer.size), static_cast<uint32_t>(xfer.attr), getRegU32(ctx, 31));
+                    }
+                }
+                if (hwAlign && unaligned)
+                {
+                    xfer.src &= ~0xFu;
+                    xfer.dest &= ~3u;
+                    xfer.size = static_cast<int32_t>((static_cast<uint32_t>(xfer.size) + 15u) & ~15u);
+                }
             }
 
             const uint32_t sizeBytes = static_cast<uint32_t>(xfer.size);

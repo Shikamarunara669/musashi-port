@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "iop_spu2.h"
 
 #include <algorithm>
@@ -565,6 +567,36 @@ namespace ps2x::iop::detail
         };
         copy(0u, core.inputLeft);
         copy(kBlockBytes / 2u, core.inputRight);
+        {
+            // PS2X_ADMA_DUMP=file: raw AutoDMA blocks as read (8-byte header: core, address; then 512 L + 512 R bytes).
+            static FILE *admaDump = []() -> FILE * { const char *e = std::getenv("PS2X_ADMA_DUMP"); return e ? std::fopen(e, "wb") : nullptr; }();
+            static uint32_t admaDumped = 0u;
+            if (admaDump && admaDumped < 60000u)
+            {
+                ++admaDumped;
+                const uint32_t hdr[2] = {coreIndex, address};
+                std::fwrite(hdr, sizeof(hdr), 1, admaDump);
+                std::fwrite(core.inputLeft.data(), 2, kAdmaBlockFrames, admaDump);
+                std::fwrite(core.inputRight.data(), 2, kAdmaBlockFrames, admaDump);
+                if ((admaDumped & 255u) == 0u)
+                    std::fflush(admaDump);
+            }
+        }
+        {
+            static const bool admaLog = std::getenv("PS2X_ADMA_LOG") != nullptr;
+            static uint32_t admaBlocks = 0u;
+            if (admaLog && (admaBlocks++ % 400u) == 0u)
+            {
+                std::fprintf(stderr, "[adma] core=%u addr=0x%x remaining=0x%x mmix=%04x L:", coreIndex, address, core.adma.remaining,
+                             static_cast<unsigned>(core.regs[kRegMmix / 2u]));
+                for (int k = 0; k < 12; ++k)
+                    std::fprintf(stderr, " %d", core.inputLeft[static_cast<size_t>(k)]);
+                std::fprintf(stderr, " R:");
+                for (int k = 0; k < 6; ++k)
+                    std::fprintf(stderr, " %d", core.inputRight[static_cast<size_t>(k)]);
+                std::fprintf(stderr, "\n");
+            }
+        }
 
         // Mirror the block into the core's input area so IRQ addresses there fire like on hardware.
         const uint32_t base = 0x2000u + coreIndex * 0x400u + core.admaHalf * 0x100u;

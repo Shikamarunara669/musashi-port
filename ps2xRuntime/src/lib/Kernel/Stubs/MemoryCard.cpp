@@ -410,14 +410,10 @@ namespace ps2_stubs
                 return kMcResultUpLimitHandle;
             }
 
-            for (int attempt = 0; attempt < 0x10000; ++attempt)
+            // MCMAN hands out the lowest free descriptor, starting at 0. Games rely on it: Musashi reads
+            // its saves through fd 0 whatever sceMcSync reported for the open.
+            for (int32_t fd = 0; fd < 0x10000; ++fd)
             {
-                if (g_mcNextFd <= 0)
-                {
-                    g_mcNextFd = 1;
-                }
-
-                const int32_t fd = g_mcNextFd++;
                 if (g_mcFiles.find(fd) != g_mcFiles.end())
                 {
                     continue;
@@ -578,6 +574,7 @@ namespace ps2_stubs
             }
             setMcCommandResultLocked(kMcCmdClose, result);
         }
+        RUNTIME_LOG("[MC] Close fd=" << static_cast<int32_t>(getRegU32(ctx, 4)) << " -> " << result);
         setReturnS32(ctx, 0);
     }
 
@@ -1040,6 +1037,7 @@ namespace ps2_stubs
             }
             setMcCommandResultLocked(kMcCmdOpen, result);
         }
+        RUNTIME_LOG("[MC] Open port=" << port << " '" << path << "' flags=0x" << std::hex << flags << std::dec << " -> " << result);
         setReturnS32(ctx, 0);
     }
 
@@ -1078,6 +1076,8 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdRead, result);
         }
+        RUNTIME_LOG("[MC] Read fd=" << fd << " dst=0x" << std::hex << dstAddr << std::dec << " size=" << size << " -> " << result
+                    << " a0..a3=" << std::hex << getRegU32(ctx, 4) << "," << getRegU32(ctx, 5) << "," << getRegU32(ctx, 6) << "," << getRegU32(ctx, 7) << std::dec);
         setReturnS32(ctx, 0);
     }
 

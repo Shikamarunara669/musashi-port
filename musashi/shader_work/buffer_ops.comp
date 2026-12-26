@@ -1,0 +1,33 @@
+#version 450
+// Compute replacement for vkCmdFillBuffer / vkCmdCopyBuffer so the work stays inside a compute encoder on MoltenVK.
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) buffer Dst
+{
+	uint data[];
+} dst;
+
+layout(std430, set = 0, binding = 1) readonly buffer Src
+{
+	uint data[];
+} src;
+
+layout(push_constant) uniform Registers
+{
+	uint dst_offset;
+	uint src_offset;
+	uint count;
+	uint value;
+	uint copy;
+} registers;
+
+void main()
+{
+	uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+	if (i >= registers.count)
+		return;
+	if (registers.copy != 0u)
+		dst.data[registers.dst_offset + i] = src.data[registers.src_offset + i];
+	else
+		dst.data[registers.dst_offset + i] = registers.value;
+}

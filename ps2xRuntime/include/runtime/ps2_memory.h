@@ -390,6 +390,7 @@ public:
     std::atomic<uint64_t> m_vu1CodeGeneration{0};
     // I/O registers
     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
+    uint32_t *m_fromIpuChcr = nullptr; // cached &m_ioRegisters[0x1000B000] (polled at every EE checkpoint)
 
     // Registers
     GSRegisters gs_regs;

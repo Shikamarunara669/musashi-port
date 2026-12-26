@@ -43,6 +43,16 @@ function(EnableFastReleaseMode TargetName)
 
     if(IPO_SUPPORTED)
         set_property(TARGET ${TargetName} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        # ThinLTO cache: a link after a small change reuses the optimized objects of every unchanged module
+        # (minutes -> seconds for the big recompiled runner).
+        get_target_property(_ps2x_type ${TargetName} TYPE)
+        if(_ps2x_type STREQUAL "EXECUTABLE" OR _ps2x_type STREQUAL "SHARED_LIBRARY")
+            if(APPLE)
+                target_link_options(${TargetName} PRIVATE $<$<CONFIG:Release>:-Wl,-cache_path_lto,${CMAKE_BINARY_DIR}/lto-cache>)
+            elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_link_options(${TargetName} PRIVATE $<$<CONFIG:Release>:-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache>)
+            endif()
+        endif()
     else()
         message(WARNING "Interprocedural optimization not supported: ${ipo_error}")
     endif()

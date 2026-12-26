@@ -1,0 +1,28 @@
+#version 450
+// Clears many buffer ranges in one dispatch (replaces several vkCmdFillBuffer calls per VRAM copy batch).
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) buffer Dst
+{
+	uint data[];
+} dst;
+
+layout(std140, set = 0, binding = 1) uniform Ranges
+{
+	uvec4 ranges[1024]; // x = dst offset (words), y = count (words), z = value
+};
+
+layout(push_constant) uniform Registers
+{
+	uint num_ranges;
+} registers;
+
+void main()
+{
+	uint r = gl_WorkGroupID.y;
+	if (r >= registers.num_ranges)
+		return;
+	uvec4 range = ranges[r];
+	for (uint i = gl_GlobalInvocationID.x; i < range.y; i += gl_NumWorkGroups.x * 256u)
+		dst.data[range.x + i] = range.z;
+}

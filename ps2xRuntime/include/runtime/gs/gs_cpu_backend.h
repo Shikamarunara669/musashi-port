@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/gs/gs_metal_raster.h"
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_texture_page_cache.h"
 
@@ -222,6 +223,10 @@ private:
     void DrawPrimitiveRows(const GSPrimitiveBatch &batch, const RasterContext &raster);
     void PrepareTexturePageCache(const GSDrawState &state);
     void QueuePrimitive(const GSPrimitiveBatch &batch);
+    // Draws the queued copy strips (see StripGroup in gs_cpu_backend.cpp).
+    void DrawStripGroupUnlocked();
+    // Draws a sprite that samples only its own rows of its own buffer in parallel row bands; false if not one.
+    bool DrawRowLocalParallelUnlocked(const GSPrimitiveBatch &batch);
     // Rasterizes everything queued and waits for it, so VRAM and the texture cache are current.
     void FlushPendingUnlocked(FlushReason reason = FlushReason::Other);
     // Hands the queued batch to the raster workers and returns while they draw it, leaving the caller free
@@ -378,7 +383,10 @@ private:
     mutable std::condition_variable m_queueProgress;
     std::deque<Command> m_queue;
     uint64_t m_queueSubmitted = 0;
-    uint64_t m_queueCompleted = 0;
+    // Bumped without the queue lock (per command); readers waiting in WaitForQueue are counted so the
+    // GS thread only takes the lock to wake them when someone is actually waiting.
+    std::atomic<uint64_t> m_queueCompleted{0};
+    mutable std::atomic<int> m_queueWaiters{0};
     bool m_queueStop = false;
     const GSRegisters *m_displayRegs = nullptr;
     uint64_t m_lastQueuedVSync = 0;
@@ -387,6 +395,9 @@ private:
     std::vector<uint8_t> m_capturedVram;
     GSPresentationRequest m_capturedDisplay{};
     std::vector<uint8_t> m_captureScratch;
+    // Captures queued on the GPU (GSMetal::Raster::QueueCapture), by tag = the vblank they belong to.
+    GSPresentationRequest m_gpuCaptureDisplays[8]{};
+    uint64_t m_lastPublishedCaptureTick = 0;
     uint32_t m_rasterParticipants = 0;
     // Rebuilds the texture cache's copied page after a parallel draw into the page it holds.
     std::vector<uint8_t> m_pageRebuildScratch;
@@ -415,4 +426,28 @@ private:
         std::function<void(uint32_t)> job;
     };
     InFlight m_inflight;
+    // Metal rasterizer for untracked batches (PS2X_GS_GPU=1); its batch counts as in flight too.
+    std::unique_ptr<GSMetal::Raster> m_metal;
+    bool m_gpuInFlight = false;
+    bool m_gpuValidateBatch = false;
+    bool TryDrawPendingOnGpuUnlocked();
+    // Pages the GPU batches still in flight write, and the texture pages they read.
+    std::bitset<512> m_gpuWritePages;
+    std::bitset<512> m_gpuReadPages;
+    // FlushPendingUnlocked for an operation that touches only these VRAM pages: it waits for GPU batches
+    // in flight only when they draw to (or sample from) memory the operation reads (or writes).
+    void FlushPendingForUnlocked(FlushReason reason, const std::bitset<512> &reads, const std::bitset<512> &writes);
+    bool CanSkipGpuWaitUnlocked(const std::bitset<512> &reads, const std::bitset<512> &writes);
+    // Host->local uploads queued on the GPU and not yet waited for, kept on the CPU so palette loads that
+    // read them need not wait for the GPU (the palette is usually uploaded right before it is loaded).
+    struct GpuUploadRec
+    {
+        uint32_t dbp = 0, dbw = 0, psm = 0, dsax = 0, dsay = 0, rrw = 0, start = 0;
+        std::vector<uint32_t> values;
+        std::bitset<512> pages;
+    };
+    std::vector<GpuUploadRec> m_gpuUploads;
+    std::bitset<512> m_gpuRasterWritePages;
+    bool m_clutOverlay = false;
+    bool ClutReadableFromUploadsUnlocked(uint32_t cpsm, uint32_t cbp, uint32_t cbw, const std::bitset<512> &clutPages) const;
 };

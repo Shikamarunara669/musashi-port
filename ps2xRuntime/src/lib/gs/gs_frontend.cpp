@@ -9,10 +9,17 @@
 #include <cstring>
 #include <iostream>
 #include <sstream>
+#include <atomic>
+#include <cmath>
+#include "runtime/gs/gs_pgs_bridge.h"
+extern thread_local uint8_t g_gifCurrentPath; // ps2_gif_arbiter.cpp
+extern std::atomic<bool> g_ps2xBadVertex;
 
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
+    // Row stride of the latched paraLLEl-GS frame (its own width, up to 1024 at 2x internal resolution).
+    std::atomic<uint32_t> s_pgsFrameStride{kHostFrameWidth};
 
     GSPrimReg decodePrimRegister(uint64_t value)
     {
@@ -120,6 +127,9 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
         m_backend = std::make_unique<GSCpuBackend>();
     m_backend->Initialize(vram, vramSize);
     reset();
+    // PS2X_GS_PGS=1: paraLLEl-GS draws; this front end only forwards GIF data and register writes.
+    if (privRegs)
+        GSPgs::Start(privRegs);
 }
 
 void GS::reset()
@@ -526,6 +536,31 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
 
 void GS::latchHostPresentationFrame()
 {
+    if (GSPgs::Active())
+    {
+        // The newest paraLLEl-GS scanout, into the 640-wide host frame layout used below.
+        static thread_local std::vector<uint8_t> rgba;
+        static thread_local uint64_t serial = 0;
+        uint32_t w = 0, h = 0;
+        if (!GSPgs::LatestFrame(rgba, w, h, serial))
+            return;
+        // Kept at its own width (2x internal resolution scans out 1024 wide); copyLatchedHostPresentationFrame
+        // reads it back with the same stride (s_pgsFrameStride).
+        const uint32_t cw = std::min<uint32_t>(w, 4096u), ch = std::min<uint32_t>(h, 4096u);
+        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        m_hostPresentationFrame.assign(static_cast<size_t>(cw) * ch * 4u, 0u);
+        for (uint32_t y = 0; y < ch; ++y)
+            std::memcpy(m_hostPresentationFrame.data() + static_cast<size_t>(y) * cw * 4u,
+                        rgba.data() + static_cast<size_t>(y) * w * 4u, static_cast<size_t>(cw) * 4u);
+        s_pgsFrameStride.store(cw, std::memory_order_relaxed);
+        m_hostPresentationWidth = cw;
+        m_hostPresentationHeight = ch;
+        m_hostPresentationDisplayFbp = 0u;
+        m_hostPresentationSourceFbp = 0u;
+        m_hostPresentationUsedPreferred = false;
+        m_hasHostPresentationFrame = true;
+        return;
+    }
     GSPresentationRequest request{};
     {
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
@@ -610,7 +645,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
     if (outWidth != 0u && outHeight != 0u)
     {
-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+        const size_t sourceRowBytes = static_cast<size_t>(GSPgs::Active() ? s_pgsFrameStride.load(std::memory_order_relaxed) : kHostFrameWidth) * 4u;
         for (uint32_t y = 0; y < outHeight; ++y)
         {
             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;
@@ -640,6 +675,12 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (GSPgs::Active())
+    {
+        if (data && sizeBytes >= 16u)
+            GSPgs::Gif(g_gifCurrentPath, data, sizeBytes);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
@@ -739,6 +780,13 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (GSPgs::Active())
+    {
+        if (!data || sizeBytes < 16u)
+            return false;
+        GSPgs::Gif(3u, data, sizeBytes);
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16u || !m_backend)
         return false;
@@ -876,8 +924,29 @@ bool GS::tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeByt
     return true;
 }
 
+namespace
+{
+// PS2X_GLYPH_LOG: the register writes before the first font-glyph vertex kicks (4-bit HL/HH textures).
+struct RegWriteRec { uint8_t mode; uint8_t reg; uint64_t lo; uint64_t hi; };
+RegWriteRec g_regRing[24];
+uint32_t g_regRingPos = 0;
+bool glyphLogOn()
+{
+    static const bool on = std::getenv("PS2X_GLYPH_LOG") != nullptr;
+    return on;
+}
+inline void noteRegWrite(uint8_t mode, uint8_t reg, uint64_t lo, uint64_t hi)
+{
+    if (!glyphLogOn())
+        return;
+    g_regRing[g_regRingPos % 24u] = RegWriteRec{mode, reg, lo, hi};
+    ++g_regRingPos;
+}
+} // namespace
+
 void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 {
+    noteRegWrite(1, regDesc, lo, hi);
     switch (regDesc)
     {
     case 0x00:
@@ -1062,12 +1131,18 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    if (GSPgs::Active())
+    {
+        GSPgs::WriteRegister(regAddr, value);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
 }
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    noteRegWrite(0, regAddr, value, 0);
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1527,8 +1602,31 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 
 void GS::vertexKick(bool drawing)
 {
+    if (drawing && m_prim.tme && !m_prim.fst)
+    {
+        const float q = m_vtxQueue[m_vtxCount % kMaxVerts].q;
+        if (q != 0.0f && std::fabs(q) < 1e-20f)
+            g_ps2xBadVertex.store(true, std::memory_order_relaxed);
+    }
     ++m_vtxCount;
     ++m_vtxIndex;
+    if (glyphLogOn())
+    {
+        static uint32_t dumps = 0;
+        const GSContext &gc = activeContext();
+        if (dumps < 3u && m_prim.tme && (gc.tex0.psm == 0x24u || gc.tex0.psm == 0x2Cu))
+        {
+            ++dumps;
+            std::fprintf(stderr, "[glyphregs] kick #%u (oldest first; mode 1 = packed desc, 0 = register)\n", dumps);
+            const uint32_t n = std::min<uint32_t>(g_regRingPos, 24u);
+            for (uint32_t k = 0; k < n; ++k)
+            {
+                const RegWriteRec &r = g_regRing[(g_regRingPos - n + k) % 24u];
+                std::fprintf(stderr, "[glyphregs]   m=%u reg=0x%02x lo=%016llx hi=%016llx\n", r.mode, r.reg,
+                             static_cast<unsigned long long>(r.lo), static_cast<unsigned long long>(r.hi));
+            }
+        }
+    }
 
     PS2_IF_AGRESSIVE_LOGS({
         const uint32_t debugIndex = s_debugGsVertexKickCount.fetch_add(1, std::memory_order_relaxed);
@@ -1617,18 +1715,24 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
+    if (GSPgs::Active())
+        return false; // the clear packet that follows draws it
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
+    if (GSPgs::Active())
+        return false;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
+    if (GSPgs::Active())
+        return GSPgs::ReadFifo(dst, maxBytes & ~15u);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
 }

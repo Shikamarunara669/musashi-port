@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <cstring>
 
+// The path of the packet being handed to the GS (read by the paraLLEl-GS bridge in gs_frontend.cpp).
+thread_local uint8_t g_gifCurrentPath = 3;
+
 GifArbiter::GifArbiter(ProcessPacketFn processFn)
     : m_processFn(std::move(processFn))
 {
@@ -57,6 +60,7 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
+            g_gifCurrentPath = static_cast<uint8_t>(pkt.pathId);
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
     }

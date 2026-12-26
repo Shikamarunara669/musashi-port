@@ -1,3 +1,4 @@
+#include "runtime/ps2_mtvu.h"
 #include <algorithm>
 #include <cctype>
 
@@ -1979,6 +1980,7 @@ namespace
     {
         if (!runtime || !pairs || !runtime->syncCoreSubsystems())
             return;
+        ps2MtvuSync();
         for (size_t i = 0; i < pairCount; ++i)
         {
             runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);

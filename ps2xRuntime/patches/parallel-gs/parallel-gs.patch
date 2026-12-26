@@ -1,0 +1,3488 @@
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index ea00016..5c70215 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -1,3 +1,13 @@
++#include <algorithm>
++#include <atomic>
++// Diagnostic trap (defined in the PS2Recomp bridge, gs_pgs_bridge.cpp).
++extern std::atomic<uint64_t> g_pgsTrapBitbltbuf, g_pgsTrapTrxreg;
++extern std::atomic<uint32_t> g_pgsTrapHits;
++#include <cstring>
++#include <unordered_map>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
+ // SPDX-FileCopyrightText: 2024 Arntzen Software AS
+ // SPDX-FileContributor: Hans-Kristian Arntzen
+ // SPDX-FileContributor: Runar Heyer
+@@ -12,6 +22,10 @@
+ 
+ namespace ParallelGS
+ {
++static const char *texture_dump_dir();
++static constexpr uint32_t NumBlocks = 16384; // of 256 bytes in VRAM
++static bool content_enabled();
++
+ GSInterface::GSInterface()
+ 	: tracker(*this), renderer(tracker)
+ {
+@@ -48,6 +62,7 @@ bool GSInterface::init(Vulkan::Device *device, const GSOptions &options)
+ 	sync_vram_host_pages.resize(num_pages_u32);
+ 	block_buffer.reserve(num_pages_u32);
+ 
++	swap_device = device;
+ 	if (!renderer.init(device, options))
+ 		return false;
+ 
+@@ -130,6 +145,7 @@ static bool write_mask_is_16bit_channel_slice(uint32_t psm, uint32_t color_mask)
+ 	return false;
+ }
+ 
++namespace { struct RpStats { unsigned long n[16]={}, prims[16]={}, inst=0, small=0, ct[8]={}; ~RpStats(){ if(!getenv("PGS_RP_STATS")) return; const char *nm[]={"FBPointer","Overflow","TexHazard","CopyHazard","Submission","Pressure","HostAccess","?","FeedbackMode","FeedbackPSM"}; for(int i=0;i<10;i++) if(n[i]) fprintf(stderr,"[rpstat] %-10s passes %lu prims %lu\n",nm[i],n[i],prims[i]); fprintf(stderr,"[rpstat] instances %lu passes<64prims %lu coarse3..6 %lu %lu %lu %lu\n",inst,small,ct[3],ct[4],ct[5],ct[6]); } } g_rpstats; }
+ void GSInterface::flush_render_pass(FlushReason reason)
+ {
+ 	ParallelGS::RenderPass rp = {};
+@@ -165,6 +181,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
+ 		else
+ 			rp.coarse_tile_size_log2 = 6;
+ 
++		{ static const char *ov = getenv("PGS_COARSE"); if (ov && rp.num_primitives > 1000) rp.coarse_tile_size_log2 = atoi(ov); }
+ 		if (sampling_rate_y_log2 != 0 && rp.coarse_tile_size_log2 > 3)
+ 			rp.coarse_tile_size_log2 -= 1;
+ 
+@@ -187,6 +204,8 @@ void GSInterface::flush_render_pass(FlushReason reason)
+ 		}
+ 
+ 		rp.num_instances = render_pass.num_instances;
++		{ unsigned r = unsigned(reason) & 15; g_rpstats.n[r]++; g_rpstats.prims[r] += rp.num_primitives; g_rpstats.inst += rp.num_instances; if (rp.num_primitives < 64) g_rpstats.small++; g_rpstats.ct[rp.coarse_tile_size_log2 & 7]++;
++		  static unsigned long seq = 0; seq++; if (getenv("PGS_RP_STATS") && seq >= (getenv("PGS_RP_FROM") ? strtoul(getenv("PGS_RP_FROM"), nullptr, 10) : 3000ul) && seq < (getenv("PGS_RP_FROM") ? strtoul(getenv("PGS_RP_FROM"), nullptr, 10) : 3000ul) + 50) { auto &i0 = render_pass.instances[0]; fprintf(stderr, "[rp] %lu r%u prims %u inst %u fbp %x fbw %u psm %x bb %d,%d-%d,%d zbp %x tex %zu ctx%u\n", seq, r, rp.num_primitives, rp.num_instances, unsigned(i0.frame.desc.FBP), unsigned(i0.frame.desc.FBW), unsigned(i0.frame.desc.PSM), i0.bb.x, i0.bb.y, i0.bb.z, i0.bb.w, unsigned(i0.zbuf.desc.ZBP), render_pass.tex_infos.size(), 0u); } }
+ 
+ 		// It's possible the last RP instance was added, but there are no primitives yet, since
+ 		// we ended up flushing before we could expand the BB.
+@@ -259,6 +278,14 @@ void GSInterface::flush_render_pass(FlushReason reason)
+ 				}
+ 			}
+ 
++			if (render_pass.reads_own_frame && !render_pass.field_aware_rendering)
++			{
++				// Full-screen blur: strips that read the resolved frame and blend it over itself. Super-sampling only
++				// costs time here. Pixels the blur leaves alone keep their samples (see end_tile in the shader).
++				pass.sampling_rate_x_log2 = 0;
++				pass.sampling_rate_y_log2 = 0;
++			}
++
+ 			pass.z_sensitive = inst.z_sensitive;
+ 			pass.z_write = inst.z_write;
+ 		}
+@@ -269,6 +296,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
+ 
+ 		// Affects shader variants.
+ 		rp.has_aa1 = render_pass.has_aa1;
++		rp.reads_own_frame = render_pass.reads_own_frame;
+ 		rp.has_scanmsk = render_pass.has_scanmsk;
+ 
+ 		// Debug stuff
+@@ -316,6 +344,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
+ 	render_pass.texture_map.clear();
+ 	render_pass.tex_infos.clear();
+ 	render_pass.tex_infos_has_super_samples = false;
++	render_pass.reads_own_frame = false;
+ 	render_pass.tex0_infos.clear();
+ 	render_pass.state_vector_map.clear();
+ 	render_pass.state_vectors.clear();
+@@ -388,8 +417,14 @@ void GSInterface::flush(PageTrackerFlushFlags flags, FlushReason reason)
+ 	{
+ 		TRACE_HEADER("FLUSH CACHE UPLOAD", Reg64<DummyBits>{0});
+ 		renderer.flush_cache_upload();
+-		// VRAM may have changed, so need to reset memoization state.
+-		render_pass.num_memoized_palettes = 0;
++		// VRAM may have changed, so need to reset memoization state, except for palettes identified by their bytes:
++		// the loaded palette stays in the CLUT buffer until the render pass ends.
++		uint32_t kept = 0;
++		if ((flags & PAGE_TRACKER_FLUSH_FB_BIT) == 0)
++			for (uint32_t i = 0; i < render_pass.num_memoized_palettes; i++)
++				if (render_pass.memoized_palettes[i].content_id != 0)
++					render_pass.memoized_palettes[kept++] = render_pass.memoized_palettes[i];
++		render_pass.num_memoized_palettes = kept;
+ 	}
+ 
+ 	if ((flags & PAGE_TRACKER_FLUSH_FB_BIT) != 0)
+@@ -679,8 +714,82 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+ 	page.block_mask = clut_page.block_mask;
+ 	page.write_mask = clut_page.write_mask;
+ 
++	uint64_t content_id = get_palette_content_id(palette_desc, page);
++	static const bool pal_log = getenv("PGS_PAL_LOG") != nullptr;
++	if (pal_log && content_id == 0 && !block_owner.empty())
++	{
++		auto &t = palette_desc.tex0.desc;
++		static std::unordered_map<uint64_t, uint32_t> seen;
++		const uint64_t k = uint64_t(t.CBP) << 32 | uint64_t(t.CPSM) << 24 | uint64_t(t.PSM) << 16 | uint64_t(t.CSM) << 8 | uint64_t(t.CSA);
++		if (seen[k]++ == 200)
++		{
++			fprintf(stderr, "[pal] cbp %x cpsm %x psm %x csm %u csa %u mask %x scale %g pages %ux%u owners", uint32_t(t.CBP), uint32_t(t.CPSM), uint32_t(t.PSM),
++			        uint32_t(t.CSM), uint32_t(t.CSA), palette_desc.csm1_mask, palette_desc.csm2_x_scale, page.page_width, page.page_height);
++			for (uint32_t b = 0; b < 4; b++)
++				if (const auto *o = block_owner[(uint32_t(t.CBP) + b) & (NumBlocks - 1)])
++					fprintf(stderr, " [dbp %x psm %x %ux%u pal %d owned %u/%zu]", uint32_t(o->copy.bitbltbuf.desc.DBP), uint32_t(o->copy.bitbltbuf.desc.DPSM),
++					        uint32_t(o->copy.trxreg.desc.RRW), uint32_t(o->copy.trxreg.desc.RRH), int(o->palette), o->owned, o->blocks.size());
++				else
++					fprintf(stderr, " none");
++			for (auto &d : deferred_palettes)
++				if (d.copy.bitbltbuf.desc.DBP == t.CBP)
++					fprintf(stderr, " {def %ux%u id %d pend %d}", uint32_t(d.copy.trxreg.desc.RRW), uint32_t(d.copy.trxreg.desc.RRH), d.content_id != 0, int(d.pending));
++			fprintf(stderr, "\n");
++		}
++	}
++	if (try_lazy_palette(palette_desc, page, content_id))
++		return;
++	// This load is a real one: the ones before it that it does not cover come first.
++	{
++		auto covered = [&](const LazyPalette &l) { return (l.page.csa_mask & ~page.csa_mask) == 0; };
++		lazy_palettes.erase(std::remove_if(lazy_palettes.begin(), lazy_palettes.end(), covered), lazy_palettes.end());
++		load_lazy_palettes();
++	}
++	if (content_id != 0 && reuse_loaded_palette(palette_desc, page, content_id))
++		return;
++	load_palette(palette_desc, page, 0);
++}
++
++// Is this palette loaded in the render pass already?
++bool GSInterface::reuse_loaded_palette(const PaletteUploadDescriptor &palette_desc, const PageRectCLUT &page, uint64_t content_id)
++{
++	// Already loaded from the same bytes in this render pass? Only when every newer entry replaces the same part of
++	// the CLUT, so that nothing written since is lost.
++	for (uint32_t i = render_pass.num_memoized_palettes; i; i--)
++	{
++		auto &memoized = render_pass.memoized_palettes[i - 1];
++		if (memoized.csa_mask != page.csa_mask)
++			break;
++		if (memoized.content_id == content_id &&
++		    memoized.upload.texclut.bits == palette_desc.texclut.bits &&
++		    memoized.upload.tex0.bits == palette_desc.tex0.bits &&
++		    memoized.upload.csm2_x_scale == palette_desc.csm2_x_scale &&
++		    memoized.upload.csm2_x_bias == palette_desc.csm2_x_bias &&
++		    memoized.upload.csm1_mask == palette_desc.csm1_mask &&
++		    memoized.upload.csm1_reference_base == palette_desc.csm1_reference_base)
++		{
++			if (memoized.clut_instance != render_pass.clut_instance)
++				mark_texture_state_dirty();
++			render_pass.clut_instance = memoized.clut_instance;
++			if (i < render_pass.num_memoized_palettes)
++			{
++				auto entry = memoized;
++				memmove(render_pass.memoized_palettes + i - 1, render_pass.memoized_palettes + i,
++				        (render_pass.num_memoized_palettes - i) * sizeof(render_pass.memoized_palettes[0]));
++				render_pass.memoized_palettes[render_pass.num_memoized_palettes - 1] = entry;
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++void GSInterface::load_palette(PaletteUploadDescriptor palette_desc, const PageRectCLUT &page, uint64_t known_content_id)
++{
++	// This also writes a kept-back upload on these pages.
+ 	tracker.mark_texture_read(page);
+ 	tracker.register_cached_clut_clobber(page);
++	const uint64_t content_id = known_content_id ? known_content_id : get_palette_content_id(palette_desc, page);
+ 
+ 	// Try to find a memoized palette. In case game constantly uploads CLUT redundantly.
+ 	// This is very common, and this optimization is extremely important.
+@@ -709,6 +818,7 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+ 		}
+ 
+ 		if (memoized.csa_mask == page.csa_mask &&
++		    memoized.content_id == content_id &&
+ 		    memoized.upload.texclut.bits == palette_desc.texclut.bits &&
+ 		    memoized.upload.tex0.bits == palette_desc.tex0.bits &&
+ 		    memoized.upload.csm2_x_scale == palette_desc.csm2_x_scale &&
+@@ -736,6 +846,7 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+ 				last_memoized.csa_mask = page.csa_mask;
+ 				last_memoized.upload = palette_desc;
+ 				last_memoized.clut_instance = render_pass.clut_instance;
++				last_memoized.content_id = content_id;
+ 			}
+ 
+ 			return;
+@@ -785,6 +896,7 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
+ 	memoized.clut_instance = render_pass.clut_instance;
+ 	memoized.csa_mask = page.csa_mask;
+ 	memoized.upload = palette_desc;
++	memoized.content_id = content_id;
+ 
+ 	TRACE("CACHE CLUT", palette_desc);
+ 
+@@ -909,7 +1021,7 @@ bool GSInterface::get_and_clear_dirty_flag(StateDirtyFlags flags)
+ void GSInterface::mark_render_pass_has_texture_feedback(const TEX0Bits &tex0, RenderPass::Feedback mode)
+ {
+ 	if (render_pass.feedback_mode != RenderPass::Feedback::None && mode != render_pass.feedback_mode)
+-		tracker.flush_render_pass(FlushReason::TextureHazard);
++		tracker.flush_render_pass(FlushReason(8));
+ 
+ 	if (render_pass.feedback_mode != RenderPass::Feedback::None)
+ 	{
+@@ -917,7 +1029,7 @@ void GSInterface::mark_render_pass_has_texture_feedback(const TEX0Bits &tex0, Re
+ 		    (is_palette_format(render_pass.feedback_psm) &&
+ 		     render_pass.feedback_cpsm != uint32_t(tex0.CPSM)))
+ 		{
+-			tracker.flush_render_pass(FlushReason::TextureHazard);
++			tracker.flush_render_pass(FlushReason(9));
+ 		}
+ 	}
+ 
+@@ -1202,7 +1314,23 @@ void GSInterface::texture_page_rects_read_full()
+ {
+ 	auto &tex = state_tracker.tex;
+ 	for (uint32_t level = 0; level < tex.rect.levels; level++)
+-		tracker.mark_texture_read(state_tracker.tex.page_rects[level]);
++	{
++		auto &pr = tex.page_rects[level];
++		if (fb_split_tracking && (pr.page_width > 1 || pr.page_height > 1))
++		{
++			auto &prim = registers.prim;
++			auto &ctx = registers.ctx[prim.desc.CTXT];
++			PageRect pieces[3];
++			uint32_t n = compute_page_rects_split(pieces, tex.levels[level].base,
++			                                      tex.rect.x >> level, tex.rect.y >> level,
++			                                      tex.rect.width >> level, tex.rect.height >> level,
++			                                      tex.levels[level].stride, uint32_t(ctx.tex0.desc.PSM));
++			for (uint32_t i = 0; i < n; i++)
++				tracker.mark_texture_read(pieces[i]);
++		}
++		else
++			tracker.mark_texture_read(pr);
++	}
+ }
+ 
+ void GSInterface::invalidate_texture_hash(Util::Hash hash, bool clut)
+@@ -1220,8 +1348,12 @@ void GSInterface::invalidate_texture_hash(Util::Hash hash, bool clut)
+ 
+ void GSInterface::forget_in_render_pass_memoization()
+ {
+-	// Forget any palette memoization.
+-	render_pass.num_memoized_palettes = 0;
++	// Forget any palette memoization by address; palettes identified by their bytes stay (see flush()).
++	uint32_t kept = 0;
++	for (uint32_t i = 0; i < render_pass.num_memoized_palettes; i++)
++		if (render_pass.memoized_palettes[i].content_id != 0)
++			render_pass.memoized_palettes[kept++] = render_pass.memoized_palettes[i];
++	render_pass.num_memoized_palettes = kept;
+ 	mark_texture_state_dirty();
+ }
+ 
+@@ -1229,7 +1361,7 @@ void GSInterface::recycle_image_handle(Vulkan::ImageHandle image)
+ {
+ 	// If we're debugging we don't want the confusion of aliased image handles.
+ 	// It screws with debug label names.
+-	if (!debug_mode.feedback_render_target)
++	if (!debug_mode.feedback_render_target && content_image_set.count(image.get()) == 0)
+ 		renderer.recycle_image_handle(std::move(image));
+ }
+ 
+@@ -1265,6 +1397,8 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 
+ 	if (feedback_mode == FBFeedbackMode::Pixel)
+ 	{
++		if (!lazy_palettes.empty())
++			load_lazy_palettes();
+ 		mark_render_pass_has_texture_feedback(ctx.tex0.desc,
+ 		                                      render_pass.is_color_feedback ?
+ 		                                      RenderPass::Feedback::Color : RenderPass::Feedback::Depth);
+@@ -1325,7 +1459,8 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		}
+ 
+ 		// Lock the current CLUT upload as sensitive.
+-		renderer.mark_clut_read(render_pass.clut_instance);
++		if (lazy_palettes.empty())
++			renderer.mark_clut_read(render_pass.clut_instance);
+ 	}
+ 	else
+ 	{
+@@ -1598,12 +1733,91 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 	// - Preserving per sample data during blit passes, etc.
+ 	if (desc.rect.levels == 1 && super_sampled_textures &&
+ 	    get_bits_per_pixel(desc.tex0.desc.PSM) >= 8 &&
+-	    PRIMType(prim.desc.PRIM) == PRIMType::Sprite &&
++	    uint32_t(desc.tex0.desc.TBP0) != uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE && // blurs: see reads_own_frame
++	    (PRIMType(prim.desc.PRIM) == PRIMType::Sprite ||
++	     // The finished frame copied to the buffer that is shown, in tiles made of triangle strips.
++	     (PRIMType(prim.desc.PRIM) == PRIMType::TriangleStrip && prim.desc.FST && desc.tex0.desc.TBP0 == 0 && desc.tex0.desc.TBW == ctx.frame.desc.FBW)) &&
+ 	    tracker.texture_may_super_sample(state_tracker.tex.page_rects[0]))
+ 	{
+ 		desc.samples = 1u << (sampling_rate_x_log2 + sampling_rate_y_log2);
+ 	}
+ 
++	uint64_t content_key = 0;
++	if (content_enabled() && feedback_mode == FBFeedbackMode::None)
++		content_key = get_texture_content_key(desc, csa_mask);
++	if (content_key != 0 && texture_dump_dir())
++		dump_texture(desc, content_key);
++	if (content_key != 0)
++	{
++		auto *known = render_pass.texture_map.find(content_key);
++		if (known && known->valid)
++		{
++			content_stats.hit++;
++			state_tracker.last_texture_descriptor = {};
++			state_tracker.last_texture_index = known->index;
++			state_tracker.last_texture_index_valid_at_texflush = state_tracker.texflush_counter;
++			state_tracker.texflush_counter_pending = false;
++			return known->index;
++		}
++	}
++	Vulkan::ImageHandle content_image;
++	const TextureSwapper::Swap *swap = nullptr;
++	uint32_t swap_width = 0, swap_height = 0;
++	int swap_dx = 0, swap_dy = 0;
++	if (content_key != 0 && swapper.active())
++	{
++		swap = find_texture_swap(desc, content_key, swap_dx, swap_dy);
++		if (swap)
++		{
++			const auto *slot = block_owner[state_tracker.tex.levels[0].base & (NumBlocks - 1)];
++			content_image = swap->image;
++			swap_width = slot->copy.trxreg.desc.RRW;
++			swap_height = slot->copy.trxreg.desc.RRH;
++			content_stats.hit++;
++			for (uint32_t level = 0; level < desc.rect.levels; level++)
++			{
++				auto blob = content_blobs.find(block_owner[state_tracker.tex.levels[level].base & (NumBlocks - 1)]->hash);
++				if (blob != content_blobs.end())
++				{
++					blob->second.drawn = true;
++					blob->second.last_frame = content_frame;
++				}
++			}
++		}
++	}
++	if (content_key != 0 && !swap)
++	{
++		auto held = content_images.find(content_key);
++		if (held != content_images.end())
++		{
++			content_stats.hit++;
++			held->second.last_frame = content_frame;
++			content_image = held->second.image;
++			for (uint32_t level = 0; level < desc.rect.levels; level++)
++			{
++				auto blob = content_blobs.find(block_owner[state_tracker.tex.levels[level].base & (NumBlocks - 1)]->hash);
++				if (blob != content_blobs.end())
++				{
++					blob->second.drawn = true;
++					blob->second.last_frame = content_frame;
++				}
++			}
++		}
++		else
++			content_stats.miss++;
++	}
++	if (!content_image && csa_mask != 0 && !lazy_palettes.empty())
++	{
++		// This one has to be decoded: the palette is needed after all.
++		load_lazy_palettes();
++		desc.palette_bank = render_pass.clut_instance;
++		desc.latest_palette_bank = render_pass.latest_clut_instance;
++		renderer.mark_clut_read(render_pass.clut_instance);
++	}
++	if (!content_image && num_pending_content != 0)
++		for (uint32_t level = 0; level < desc.rect.levels; level++)
++			resolve_content(&state_tracker.tex.page_rects[level]);
++
+ 	Util::Hasher hasher;
+ 	hasher.u64(desc.tex0.bits);
+ 	hasher.u64(desc.tex1.bits);
+@@ -1618,7 +1832,8 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 	// live as long as we can maintain the render pass.
+ 	hasher.u64(desc.palette_bank);
+ 	hasher.u32(desc.samples);
+-	auto *cached_index = render_pass.texture_map.find(hasher.get());
++	const Util::Hash texture_hash = content_image ? Util::Hash(content_key) : hasher.get();
++	auto *cached_index = render_pass.texture_map.find(texture_hash);
+ 
+ 	// For explicit feedback, we have to be super careful, and we skip these checks.
+ 	// This is mostly relevant for potential feedback and textures placed at an address
+@@ -1627,7 +1842,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 	                          cached_index->valid_at_texflush == state_tracker.texflush_counter &&
+ 	                          feedback_mode == FBFeedbackMode::None;
+ 
+-	if (!skip_hazard_checks)
++	if (!content_image && !skip_hazard_checks && !strip_sweep.continues)
+ 	{
+ 		if (render_pass.is_potential_feedback)
+ 		{
+@@ -1674,12 +1889,16 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 	{
+ 		// If we're not caching in the page tracker, we have to at least do hazard tracking on the first read from VRAM.
+ 		// Any subsequent read from this texture will ignore hazard tracking.
+-		if (render_pass.is_potential_feedback)
++		if (strip_sweep.continues || content_image)
++		{
++			// Reads the frame as it was before the render pass, or no VRAM at all.
++		}
++		else if (render_pass.is_potential_feedback)
+ 			texture_page_rects_read_safe_region();
+ 		else if (!long_term_cache_texture || skip_hazard_checks)
+ 			texture_page_rects_read_full();
+ 
+-		if (!debug_mode.disable_sampler_feedback && long_term_cache_texture)
++		if (!content_image && !debug_mode.disable_sampler_feedback && long_term_cache_texture)
+ 		{
+ 			// Framebuffer textures should be analyzed properly.
+ 			// It's very unlikely that these textures will persist across multiple render passes anyway.
+@@ -1701,7 +1920,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 			}
+ 		}
+ 
+-		auto image = tracker.find_cached_texture(hasher.get());
++		auto image = content_image ? content_image : tracker.find_cached_texture(hasher.get());
++		if (image && !content_image && content_key != 0 && long_term_cache_texture)
++			add_content_image(content_key, image);
+ 		if (!image)
+ 		{
+ 			TRACE("CACHE IMAGE", desc);
+@@ -1732,7 +1953,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 					}
+ 				}
+ 			}
+-			else
++			if (long_term_cache_texture && content_key != 0)
++				add_content_image(content_key, image);
++			if (!long_term_cache_texture)
+ 			{
+ 				// Potential feedback textures are handled explicitly w.r.t. FB hazards,
+ 				// but we still need to consider potential copy hazards.
+@@ -1755,7 +1978,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		}
+ 		else
+ 		{
+-			render_pass.texture_map.emplace_replace(hasher.get(), texture_index,
++			render_pass.texture_map.emplace_replace(texture_hash, texture_index,
+ 				state_tracker.texflush_counter, long_term_cache_texture);
+ 		}
+ 
+@@ -1790,11 +2013,29 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
+ 		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
+ 
++		if (swap)
++		{
++			// The new image shows the whole upload, whatever part of it the game reads.
++			info.info.sizes.z = 1.0f / float(swap_width);
++			info.info.sizes.w = 1.0f / float(swap_height);
++			info.info.bias = vec2(float(swap_dx) / float(swap_width), float(swap_dy) / float(swap_height));
++			if (uint32_t(desc.clamp.desc.WMS) == CLAMPBits::CLAMP)
++				info.info.region.z = float(width) - 1.0f;
++			if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::CLAMP)
++				info.info.region.w = float(height) - 1.0f;
++		}
++
+ 		info.info.arrayed = int(desc.samples > 1);
+ 		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
++		if (swap)
++			info.info.flags |= TEX_INFO_SWAPPED | int(swap->entry->alpha_mode) << 8 | int(swap->entry->alpha) << 16;
+ 		if (info.info.arrayed)
+ 			render_pass.tex_infos_has_super_samples = true;
+ 
++		// The finished frame copied pixel by pixel (see above): every sample goes to its own place.
++		if (info.info.arrayed && PRIMType(prim.desc.PRIM) == PRIMType::TriangleStrip)
++			info.info.flags |= TEX_INFO_FORCE_SAMPLE_MAPPING;
++
+ 		// Common pattern for esoteric channel re-mapping. Don't try to be clever here. Force sample mapping.
+ 		if (info.info.arrayed && is_palette_format(psm) && desc.clamp.desc.has_region_repeat())
+ 			info.info.flags |= TEX_INFO_FORCE_SAMPLE_MAPPING;
+@@ -2485,6 +2726,11 @@ void GSInterface::drawing_kick_append()
+ 	auto &prim = registers.prim;
+ 	auto &ctx = registers.ctx[prim.desc.CTXT];
+ 
++	// Double resolution: the HUD, drawn right after the blur, gets a pass of its own with all samples.
++	if (super_sampled_textures && render_pass.reads_own_frame && render_pass.primitive_count != 0 &&
++	    !(prim.desc.TME && uint32_t(ctx.tex0.desc.TBP0) == uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE))
++		tracker.flush_render_pass(FlushReason::TextureHazard);
++
+ 	VertexAttribute attr[3];
+ 	VertexPosition pos[3];
+ 
+@@ -2520,6 +2766,63 @@ void GSInterface::drawing_kick_append()
+ 		}
+ 	}
+ 
++	if (sprite_hook && (current_gif_path != 1 || sprite_hook_world.load(std::memory_order_relaxed)))
++	{
++		constexpr float px = 1.0f / float(1 << PGS_SUBPIXEL_BITS);
++		constexpr uint32_t n = num_vertices == 1 ? 2 : num_vertices;
++		GSSpriteHookInfo info = {};
++		info.world = current_gif_path == 1;
++		info.tex0 = ctx.tex0.bits;
++		info.zmax = pos[0].z;
++		info.rgb = attr[0].rgba & 0xffffffu;
++		for (uint32_t i = 1; i < n; i++)
++			info.zmax = std::max<uint32_t>(info.zmax, pos[i].z);
++		info.fbp = ctx.frame.desc.FBP;
++		info.textured = prim.desc.TME != 0;
++		const uint32_t tbp = ctx.tex0.desc.TBP0;
++		info.reads_frame = info.textured && (tbp == 0 || tbp == uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE);
++		info.x0 = info.x1 = float(pos[0].pos.x) * px;
++		info.y0 = info.y1 = float(pos[0].pos.y) * px;
++		for (uint32_t i = 1; i < n; i++)
++		{
++			info.x0 = std::min(info.x0, float(pos[i].pos.x) * px);
++			info.x1 = std::max(info.x1, float(pos[i].pos.x) * px);
++			info.y0 = std::min(info.y0, float(pos[i].pos.y) * px);
++			info.y1 = std::max(info.y1, float(pos[i].pos.y) * px);
++		}
++		GSSpriteHookResult r = {};
++		if (sprite_hook(info, r))
++		{
++			// A sprite that sticks out of a partial scissor (scrolling text) is cut here, since the scissor itself stays put.
++			if constexpr (quad && num_vertices == 2)
++			{
++				const int clip_lo = int(ctx.scissor.desc.SCAX0) << PGS_SUBPIXEL_BITS;
++				const int clip_hi = int(ctx.scissor.desc.SCAX1 + 1) << PGS_SUBPIXEL_BITS;
++				const int span = pos[1].pos.x - pos[0].pos.x;
++				if (span != 0 && clip_lo < clip_hi && (clip_lo > 0 || clip_hi < (512 << PGS_SUBPIXEL_BITS)))
++				{
++					const VertexAttribute a0 = attr[0], a1 = attr[1];
++					const int base = pos[0].pos.x;
++					for (uint32_t i = 0; i < 2; i++)
++					{
++						const int cut = std::min(std::max(int(pos[i].pos.x), clip_lo), clip_hi);
++						if (cut == pos[i].pos.x)
++							continue;
++						const float t = float(cut - base) / float(span);
++						pos[i].pos.x = cut;
++						attr[i].st.x = a0.st.x + (a1.st.x - a0.st.x) * t;
++						attr[i].uv.x = uint16_t(std::lround(float(a0.uv.x) + (float(a1.uv.x) - float(a0.uv.x)) * t));
++					}
++				}
++			}
++			for (uint32_t i = 0; i < n; i++)
++			{
++				pos[i].pos.x = int(std::lround((r.ax + (float(pos[i].pos.x) * px - r.ax) * r.sx) * float(1 << PGS_SUBPIXEL_BITS)));
++				pos[i].pos.y = int(std::lround((r.ay + (float(pos[i].pos.y) * px - r.ay) * r.sy) * float(1 << PGS_SUBPIXEL_BITS)));
++			}
++		}
++	}
++
+ 	ivec2 lo_pos = muglm::min(pos[0].pos, pos[1].pos);
+ 	ivec2 hi_pos = muglm::max(pos[0].pos, pos[1].pos);
+ 
+@@ -2623,6 +2926,33 @@ void GSInterface::drawing_kick_append()
+ 	else if (render_pass.is_potential_feedback || (render_pass.is_potential_channel_shuffle && quad))
+ 		compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, uv_bb, nullptr, nullptr);
+ 
++	static const bool strip_sweeps = getenv("PGS_NO_STRIP_SWEEP") == nullptr;
++	bool sweep_candidate = false;
++	strip_sweep.continues = false;
++	if (strip_sweeps && quad && feedback_mode == FBFeedbackMode::Sliced && render_pass.is_color_feedback &&
++	    !render_pass.is_potential_channel_shuffle &&
++	    uint32_t(ctx.tex0.desc.TBP0) == uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE &&
++	    uint32_t(ctx.tex0.desc.TBW) == uint32_t(ctx.frame.desc.FBW) &&
++	    uint32_t(ctx.tex0.desc.PSM) == uint32_t(ctx.frame.desc.PSM))
++	{
++		const int w = bb.z - bb.x + 1, h = bb.w - bb.y + 1;
++		const int uw = uv_bb.z - uv_bb.x + 1, uh = uv_bb.w - uv_bb.y + 1;
++		sweep_candidate = ((w <= 64 && h >= 128) || (h <= 64 && w >= 128)) &&
++		                  std::abs(uv_bb.x - bb.x) <= 8 && std::abs(uv_bb.y - bb.y) <= 8 &&
++		                  std::abs(uw - w) <= 4 && std::abs(uh - h) <= 4;
++	}
++
++	if (sweep_candidate && strip_sweep.active && render_pass.primitive_count != 0 &&
++	    render_pass.primitive_count == strip_sweep.next_primitive &&
++	    strip_sweep.texflushes == num_texflush_writes &&
++	    strip_sweep.frame == ctx.frame.bits && strip_sweep.tex0 == ctx.tex0.bits && strip_sweep.clamp == ctx.clamp.bits &&
++	    (bb.x > strip_sweep.area.z || bb.z < strip_sweep.area.x || bb.y > strip_sweep.area.w || bb.w < strip_sweep.area.y))
++	{
++		strip_sweep.continues = true;
++		// The strip samples its own part of the frame.
++		mark_texture_state_dirty();
++	}
++
+ 	render_pass.current_primitive_is_channel_shuffle = false;
+ 	if (quad && render_pass.is_potential_channel_shuffle)
+ 	{
+@@ -2814,7 +3144,22 @@ void GSInterface::drawing_kick_append()
+ 		// but this seems unlikely without solid proof that games care.
+ 		auto fb_rect = compute_fb_rect();
+ 		fb_rect.write_mask &= fb_instance.color_write_mask;
+-		tracker.mark_fb_write(fb_rect);
++		if (fb_split_tracking && (fb_rect.page_width > 1 || fb_rect.page_height > 1))
++		{
++			auto &inst = render_pass.instances[render_pass.current_instance];
++			PageRect pieces[3];
++			uint32_t n = compute_page_rects_split(pieces, inst.frame.desc.FBP * PGS_BLOCKS_PER_PAGE,
++			                                      inst.bb.x, inst.bb.y, inst.bb.z - inst.bb.x + 1,
++			                                      inst.bb.w - inst.bb.y + 1, inst.frame.desc.FBW,
++			                                      inst.frame.desc.PSM);
++			for (uint32_t i = 0; i < n; i++)
++			{
++				pieces[i].write_mask &= fb_instance.color_write_mask;
++				tracker.mark_fb_write(pieces[i]);
++			}
++		}
++		else
++			tracker.mark_fb_write(fb_rect);
+ 
+ 		if (fb_instance.z_sensitive)
+ 		{
+@@ -2831,10 +3176,29 @@ void GSInterface::drawing_kick_append()
+ 	TRACE("Primitive", prim_attr);
+ 	TRACE("DRAW", render_pass.primitive_count);
+ 
++	if (prim.desc.TME && uint32_t(ctx.tex0.desc.TBP0) == uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE)
++		render_pass.reads_own_frame = true;
+ 	render_pass.prim[render_pass.primitive_count] = prim_attr;
+ 	memcpy(render_pass.positions + 3 * render_pass.primitive_count, pos, sizeof(pos));
+ 	memcpy(render_pass.attributes + 3 * render_pass.primitive_count, attr, sizeof(attr));
+ 	render_pass.primitive_count++;
++	strip_sweep.active = sweep_candidate;
++	if (sweep_candidate)
++	{
++		if (strip_sweep.continues)
++		{
++			strip_sweep.area = ivec4(std::min<int>(strip_sweep.area.x, bb.x), std::min<int>(strip_sweep.area.y, bb.y),
++			                         std::max<int>(strip_sweep.area.z, bb.z), std::max<int>(strip_sweep.area.w, bb.w));
++		}
++		else
++			strip_sweep.area = bb;
++		strip_sweep.next_primitive = render_pass.primitive_count;
++		strip_sweep.texflushes = num_texflush_writes;
++		strip_sweep.frame = ctx.frame.bits;
++		strip_sweep.tex0 = ctx.tex0.bits;
++		strip_sweep.clamp = ctx.clamp.bits;
++	}
++	strip_sweep.continues = false;
+ 	// Commit this here as well. Need to do it after flushing state, since that may reset any tracking state.
+ 	render_pass.last_triangle_is_parallelogram_candidate = is_parallelogram_candidate;
+ 	if (render_pass.current_primitive_is_channel_shuffle)
+@@ -2986,6 +3350,1024 @@ void GSInterface::check_pending_transfer()
+ 	}
+ }
+ 
++static uint64_t hash_palette_bytes(const std::vector<uint64_t> &data)
++{
++	uint64_t h = 0x9E3779B97F4A7C15ull ^ data.size();
++	for (uint64_t v : data)
++	{
++		h ^= v;
++		h *= 0xFF51AFD7ED558CCDull;
++		h ^= h >> 32;
++	}
++	return h ? h : 1;
++}
++
++// Only whole CSM1 32-bit palettes at the start of a buffer: 256 colors (16x16) or 16 colors (8x2).
++static bool is_palette_upload(const CopyDescriptor &copy, const PageRect &rect)
++{
++	const uint32_t w = copy.trxreg.desc.RRW, h = copy.trxreg.desc.RRH;
++	return copy.bitbltbuf.desc.DPSM == PSMCT32 && copy.trxpos.desc.DSAX == 0 && copy.trxpos.desc.DSAY == 0 &&
++	       ((w == 16 && h == 16) || (w == 8 && h == 2)) && rect.page_width == 1 && rect.page_height == 1;
++}
++
++bool GSInterface::try_defer_palette(const PageRect &rect, uint64_t key)
++{
++	if (!is_palette_upload(transfer_state.copy, rect))
++		return false;
++
++	auto &payload = transfer_state.host_to_local_payload;
++	if (payload.size() != transfer_state.required_qwords)
++		return false;
++
++	DeferredPalette *slot = nullptr;
++	for (auto &s : deferred_palettes)
++		if (s.key == key)
++			slot = &s;
++	if (!slot)
++		return false;
++
++	const uint64_t id = hash_palette_bytes(payload);
++	if (slot->pending && slot->content_id == id && slot->payload == payload)
++		return true;
++
++	// Does the render pass still hold this palette?
++	bool loaded = false;
++	for (uint32_t i = 0; i < render_pass.num_memoized_palettes && !loaded; i++)
++		loaded = render_pass.memoized_palettes[i].content_id == id &&
++		         render_pass.memoized_palettes[i].upload.tex0.desc.CBP == transfer_state.copy.bitbltbuf.desc.DBP;
++
++	if (!loaded || tracker.page_has_pending_fb_access(rect))
++	{
++		// Written for real by the caller; whatever was kept back here is overwritten completely.
++		if (slot->pending)
++		{
++			slot->pending = false;
++			slot->content_id = 0;
++			num_deferred_palettes--;
++		}
++		return false;
++	}
++
++	if (!slot->pending)
++	{
++		slot->pending = true;
++		num_deferred_palettes++;
++	}
++	slot->copy = transfer_state.copy;
++	slot->rect = rect;
++	slot->payload.assign(payload.begin(), payload.end());
++	slot->content_id = id;
++	return true;
++}
++
++// The palette in transfer_state is what VRAM holds at rect now.
++void GSInterface::note_palette_written(const PageRect &rect, uint64_t key)
++{
++	// PGS_NO_PALETTE_DEFER=1: palettes are never identified by their bytes, so nothing is kept back or reused.
++	static const bool enabled = getenv("PGS_NO_PALETTE_DEFER") == nullptr;
++	if (!enabled || !is_palette_upload(transfer_state.copy, rect))
++		return;
++
++	DeferredPalette *slot = nullptr;
++	for (auto &s : deferred_palettes)
++		if (s.key == key)
++			slot = &s;
++	if (!slot)
++	{
++		if (deferred_palettes.size() >= 32)
++		{
++			resolve_deferred_palettes(nullptr, nullptr);
++			deferred_palettes.clear();
++		}
++		deferred_palettes.emplace_back();
++		slot = &deferred_palettes.back();
++		slot->key = key;
++	}
++	if (slot->pending)
++	{
++		slot->pending = false;
++		num_deferred_palettes--;
++	}
++	slot->copy = transfer_state.copy;
++	slot->rect = rect;
++	slot->payload.assign(transfer_state.host_to_local_payload.begin(), transfer_state.host_to_local_payload.end());
++	slot->content_id = hash_palette_bytes(slot->payload);
++	slot->write_gen = tracker.get_write_gen(rect.base_page);
++}
++
++// Identifies the bytes a palette load would read as the game sees them; 0 when that is not known.
++uint64_t GSInterface::get_palette_content_id(const PaletteUploadDescriptor &upload, const PageRect &rect) const
++{
++	auto &desc = upload.tex0.desc;
++	if (desc.CPSM != PSMCT32 || desc.CSM != TEX0Bits::CSM_LAYOUT_RECT || upload.csm1_mask != 0 ||
++	    upload.csm2_x_scale != 1.0f || rect.page_width > 2 || rect.page_height != 1)
++		return 0;
++
++	const bool full = desc.PSM == PSMT8 || desc.PSM == PSMT8H;
++	// Across two pages: such an upload is not kept as a palette but as any other picture.
++	if (rect.page_width == 2)
++		return get_blocks_content_id(desc.CBP, full ? 4 : 1);
++	const DeferredPalette *found = nullptr;
++	for (auto &s : deferred_palettes)
++	{
++		if (s.content_id == 0 || s.copy.bitbltbuf.desc.DBP != desc.CBP)
++			continue;
++		if (full && s.copy.trxreg.desc.RRW != 16)
++			continue;
++		// A kept-back upload is newer than what VRAM holds.
++		if (s.pending)
++		{
++			found = &s;
++			break;
++		}
++		if (s.write_gen == tracker.get_write_gen(s.rect.base_page))
++		{
++			bool replaced = false;
++			if (!block_owner.empty())
++				for (uint32_t b = 0; b < (s.copy.trxreg.desc.RRW == 16 ? 4u : 1u); b++)
++				{
++					const auto *owner = block_owner[(uint32_t(desc.CBP) + b) & 16383];
++					replaced = replaced || (owner && (!owner->palette || owner->copy.bitbltbuf.desc.DBP != s.copy.bitbltbuf.desc.DBP ||
++					                                  owner->copy.trxreg.desc.RRW != s.copy.trxreg.desc.RRW));
++				}
++			if (!replaced)
++				found = &s;
++		}
++	}
++	if (!found)
++		return get_blocks_content_id(desc.CBP, full ? 4 : 1); // part of a larger upload
++	// Another kept-back upload may cover part of the same blocks: then the bytes are a mix.
++	if (num_deferred_palettes != 0)
++		for (auto &s : deferred_palettes)
++			if (&s != found && s.pending && s.rect.base_page == found->rect.base_page &&
++			    (s.rect.block_mask & found->rect.block_mask) != 0)
++				return 0;
++	return found->content_id;
++}
++
++void GSInterface::resolve_deferred_palettes(const PageRect *rect, const void *except_key)
++{
++	if (num_pending_content != 0 && !except_key)
++		resolve_content(rect);
++	const uint64_t except = except_key ? *static_cast<const uint64_t *>(except_key) : 0;
++	for (size_t i = 0; i < deferred_palettes.size() && num_deferred_palettes != 0; i++)
++	{
++		auto &s = deferred_palettes[i];
++		if (!s.pending || (except_key && s.key == except))
++			continue;
++		if (rect)
++		{
++			bool overlap = false;
++			for (uint32_t y = 0; y < rect->page_height && !overlap; y++)
++			{
++				const uint32_t first = rect->base_page + y * rect->page_stride;
++				const uint32_t mask = vram_size / PageSize - 1;
++				overlap = ((s.rect.base_page - first) & mask) < rect->page_width;
++			}
++			// Same page: only when blocks are shared too.
++			if (!overlap || (s.rect.block_mask & rect->block_mask) == 0)
++				continue;
++		}
++
++		s.pending = false;
++		num_deferred_palettes--;
++
++		CopyDescriptor copy = s.copy;
++		copy.host_data = s.payload.data();
++		copy.host_data_size = s.payload.size() * sizeof(uint64_t);
++		copy.host_data_size_offset = 0;
++		copy.host_data_size_required = copy.host_data_size;
++		copy.needs_shadow_vram = false;
++		const PageRect dst = s.rect;
++		const bool own = content_own_write;
++		content_own_write = true; // the game has seen these bytes there since the upload
++		tracker.mark_transfer_write(dst);
++		content_own_write = own;
++		renderer.copy_vram(copy, dst);
++		s.write_gen = tracker.get_write_gen(dst.base_page);
++		tracker.invalidate_texture_cache(render_pass.clut_instance);
++		invalidate_promoted_backbuffer(copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
++	}
++}
++
++// ---- Textures by content (see ContentSlot).
++static uint64_t hash_bytes(const uint64_t *data, size_t count)
++{
++	constexpr uint64_t M = 0x9FB21C651E98DF25ull;
++	uint64_t h[4] = { 0x9E3779B97F4A7C15ull ^ count, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull };
++	size_t i = 0;
++	for (; i + 4 <= count; i += 4)
++		for (int k = 0; k < 4; k++)
++		{
++			h[k] = (h[k] ^ data[i + k]) * M;
++			h[k] ^= h[k] >> 29;
++		}
++	for (; i < count; i++)
++	{
++		h[0] = (h[0] ^ data[i]) * M;
++		h[0] ^= h[0] >> 29;
++	}
++	uint64_t r = 0;
++	for (uint64_t v : h)
++	{
++		r = (r ^ v) * 0xFF51AFD7ED558CCDull;
++		r ^= r >> 32;
++	}
++	return r ? r : 1;
++}
++
++// PGS_NO_CONTENT=1: off.
++static bool content_enabled()
++{
++	static const bool enabled = getenv("PGS_NO_CONTENT") == nullptr;
++	return enabled;
++}
++
++void GSInterface::note_vram_write(const PageRect &rect)
++{
++	if (content_own_write || block_owner.empty())
++		return;
++	if (num_pending_content != 0)
++		resolve_content(&rect);
++	for (uint32_t y = 0; y < rect.page_height; y++)
++		for (uint32_t x = 0; x < rect.page_width; x++)
++		{
++			const uint32_t page = (rect.base_page + y * rect.page_stride + x) & (NumBlocks / 32 - 1);
++			for (uint32_t b = 0; b < 32; b++)
++				if (rect.block_mask >> b & 1)
++				{
++					auto *&owner = block_owner[page * 32 + b];
++					if (owner)
++						owner->owned--;
++					owner = nullptr;
++				}
++		}
++}
++
++// Identifies the bytes of consecutive blocks through the uploads they came from; 0 when not known.
++uint64_t GSInterface::get_blocks_content_id(uint32_t first, uint32_t count) const
++{
++	if (block_owner.empty() || !content_enabled())
++		return 0;
++	uint64_t h = 0x27D4EB2F165667C5ull;
++	for (uint32_t i = 0; i < count; i++)
++	{
++		const uint32_t b = (first + i) & (NumBlocks - 1);
++		const auto *slot = block_owner[b];
++		// A 16-color palette fills only a part of its block.
++		if (!slot || (count > 1 && slot->palette && slot->blocks.size() == 1))
++			return 0;
++		h = (h ^ slot->hash) * 0x9FB21C651E98DF25ull;
++		h = (h ^ (h >> 31) ^ block_index[b]) * 0xFF51AFD7ED558CCDull;
++		h ^= h >> 32;
++	}
++	return h ? h : 1;
++}
++
++void GSInterface::write_content(const CopyDescriptor &from, const PageRect &rect, uint64_t hash)
++{
++	auto itr = content_blobs.find(hash);
++	if (itr == content_blobs.end())
++		return;
++	CopyDescriptor copy = from;
++	copy.host_data = itr->second.payload.data();
++	copy.host_data_size = itr->second.payload.size() * sizeof(uint64_t);
++	copy.host_data_size_offset = 0;
++	copy.host_data_size_required = copy.host_data_size;
++	copy.needs_shadow_vram = false;
++	const bool own = content_own_write;
++	content_own_write = true;
++	tracker.mark_transfer_write(rect);
++	renderer.copy_vram(copy, rect);
++	content_own_write = own;
++	tracker.invalidate_texture_cache(render_pass.clut_instance);
++}
++
++bool GSInterface::try_lazy_palette(const PaletteUploadDescriptor &upload, const PageRectCLUT &page, uint64_t content_id)
++{
++	// PGS_NO_LAZY=1: every palette load is done at once.
++	static const bool enabled = getenv("PGS_NO_LAZY") == nullptr;
++	if (!enabled || content_id == 0 || !content_enabled() || block_owner.empty())
++		return false;
++	const uint32_t cbp = upload.tex0.desc.CBP;
++	const uint32_t count = upload.tex0.desc.PSM == PSMT8 || upload.tex0.desc.PSM == PSMT8H ? 4 : 1;
++	const auto *slot = block_owner[cbp & (NumBlocks - 1)];
++	const bool whole = slot && (slot->palette || (count == 4 && slot->blocks.size() == 4 && slot->copy.bitbltbuf.desc.DPSM == PSMCT32 &&
++	                                              slot->copy.trxreg.desc.RRW == 16 && slot->copy.trxreg.desc.RRH == 16 &&
++	                                              slot->copy.trxpos.desc.DSAX == 0 && slot->copy.trxpos.desc.DSAY == 0 &&
++	                                              content_blobs.find(slot->hash) != content_blobs.end()));
++	if (!whole || slot->copy.bitbltbuf.desc.DBP != cbp || slot->blocks.size() < count)
++		return false;
++	for (uint32_t i = 1; i < count; i++)
++		if (block_owner[(cbp + i) & (NumBlocks - 1)] != slot)
++			return false;
++
++	auto covered = [&](const LazyPalette &l) { return (l.page.csa_mask & ~page.csa_mask) == 0; };
++	lazy_palettes.erase(std::remove_if(lazy_palettes.begin(), lazy_palettes.end(), covered), lazy_palettes.end());
++	LazyPalette lazy;
++	lazy.upload = upload;
++	lazy.page = page;
++	lazy.content_id = content_id;
++	lazy.hash = slot->hash;
++	lazy.copy = slot->copy;
++	lazy.rect = slot->rect;
++	lazy_palettes.push_back(lazy);
++	palette_blobs[content_id] = lazy.hash;
++	content_blobs[lazy.hash].last_frame = content_frame;
++	content_stats.lazy++;
++	mark_texture_state_dirty();
++	return true;
++}
++
++// Does the remembered palette loads for real, in order.
++void GSInterface::load_lazy_palettes()
++{
++	if (lazy_palettes.empty())
++		return;
++	std::vector<LazyPalette> todo;
++	todo.swap(lazy_palettes);
++	for (auto &l : todo)
++	{
++		if (reuse_loaded_palette(l.upload, l.page, l.content_id))
++			continue;
++		content_stats.loaded++;
++		const uint32_t cbp = l.upload.tex0.desc.CBP;
++		auto *owner = block_owner[cbp & (NumBlocks - 1)];
++		if (owner && owner->hash == l.hash && owner->copy.bitbltbuf.desc.DBP == cbp && owner->owned == owner->blocks.size())
++		{
++			if (!owner->palette)
++				resolve_content(&l.rect);
++			load_palette(l.upload, l.page, l.content_id);
++			continue;
++		}
++		// Another upload took its place meanwhile: bring the old bytes back for the load, then the new ones.
++		content_stats.late++;
++		resolve_content(&l.rect);
++		write_content(l.copy, l.rect, l.hash);
++		load_palette(l.upload, l.page, l.content_id);
++		const uint32_t count = l.copy.trxreg.desc.RRW == 16 ? 4 : 1;
++		const ContentSlot *last = nullptr;
++		for (uint32_t i = 0; i < count; i++)
++		{
++			auto *now = block_owner[(cbp + i) & (NumBlocks - 1)];
++			if (now && now != last)
++				write_content(now->copy, now->rect, now->hash);
++			last = now;
++		}
++	}
++	mark_texture_state_dirty();
++}
++
++void GSInterface::set_content_pending(ContentSlot &slot, bool pending)
++{
++	if (slot.pending == pending)
++		return;
++	slot.pending = pending;
++	auto &rect = slot.rect;
++	for (uint32_t y = 0; y < rect.page_height; y++)
++		for (uint32_t x = 0; x < rect.page_width; x++)
++			pending_pages[(rect.base_page + y * rect.page_stride + x) & (NumBlocks / 32 - 1)] += pending ? 1 : uint16_t(-1);
++	if (pending)
++	{
++		slot.order = ++content_order;
++		pending_content.push_back(&slot);
++		num_pending_content++;
++	}
++	else
++	{
++		pending_content.erase(std::find(pending_content.begin(), pending_content.end(), &slot));
++		num_pending_content--;
++	}
++}
++
++// These blocks hold this upload from now on. A pending upload that nothing is left of needs no write any more.
++void GSInterface::claim_blocks(ContentSlot &slot)
++{
++	uint16_t index = 0;
++	for (uint16_t b : slot.blocks)
++	{
++		block_index[b] = index++;
++		auto *&owner = block_owner[b];
++		if (owner == &slot)
++			continue;
++		if (owner && --owner->owned == 0 && owner->pending)
++			set_content_pending(*owner, false);
++		owner = &slot;
++		slot.owned++;
++	}
++}
++
++// Writes pending uploads to VRAM: those whose blocks are seen on the pages of rect (nullptr: all).
++void GSInterface::resolve_content(const PageRect *rect)
++{
++	if (num_pending_content == 0 || content_own_write)
++		return;
++
++	std::vector<ContentSlot *> todo;
++	auto add = [&](ContentSlot *slot) {
++		if (slot && slot->pending && std::find(todo.begin(), todo.end(), slot) == todo.end())
++			todo.push_back(slot);
++	};
++
++	if (rect)
++	{
++		for (uint32_t y = 0; y < rect->page_height; y++)
++			for (uint32_t x = 0; x < rect->page_width; x++)
++			{
++				const uint32_t page = (rect->base_page + y * rect->page_stride + x) & (NumBlocks / 32 - 1);
++				if (pending_pages[page] == 0)
++					continue;
++				for (uint32_t b = 0; b < 32; b++)
++					if (rect->block_mask >> b & 1)
++						add(block_owner[page * 32 + b]);
++			}
++	}
++	else
++		todo = pending_content;
++
++	// Writing an upload also overwrites blocks that belong to newer pending ones: those follow.
++	for (size_t i = 0; i < todo.size(); i++)
++		for (uint16_t b : todo[i]->blocks)
++			add(block_owner[b]);
++	if (todo.empty())
++		return;
++
++	std::sort(todo.begin(), todo.end(), [](const ContentSlot *a, const ContentSlot *b) { return a->order < b->order; });
++	for (auto *slot : todo)
++		set_content_pending(*slot, false);
++
++	content_own_write = true;
++	for (auto *slot : todo)
++	{
++		auto &blob = content_blobs[slot->hash];
++		blob.resolves++;
++		content_stats.resolved++;
++		CopyDescriptor copy = slot->copy;
++		copy.host_data = blob.payload.data();
++		copy.host_data_size = blob.payload.size() * sizeof(uint64_t);
++		copy.host_data_size_offset = 0;
++		copy.host_data_size_required = copy.host_data_size;
++		copy.needs_shadow_vram = false;
++		tracker.mark_transfer_write(slot->rect);
++		renderer.copy_vram(copy, slot->rect);
++		invalidate_promoted_backbuffer(copy.bitbltbuf.desc.DBP / PGS_BLOCKS_PER_PAGE);
++	}
++	content_own_write = false;
++	tracker.invalidate_texture_cache(render_pass.clut_instance);
++}
++
++GSInterface::ContentUpload GSInterface::begin_content_upload(const PageRect &rect, uint64_t key, ContentSlot *&out_slot)
++{
++	auto &copy = transfer_state.copy;
++	const uint32_t psm = copy.bitbltbuf.desc.DPSM, w = copy.trxreg.desc.RRW, h = copy.trxreg.desc.RRH;
++	const auto layout = get_data_structure(psm);
++	const uint32_t bw = 1u << layout.block_width_log2, bh = 1u << layout.block_height_log2;
++	const uint32_t sx = copy.trxpos.desc.DSAX, sy = copy.trxpos.desc.DSAY;
++
++	if (block_owner.empty())
++	{
++		block_owner.resize(NumBlocks);
++		pending_pages.resize(NumBlocks / 32);
++		block_index.resize(NumBlocks);
++	}
++
++	if (key != 0 && psm == PSMCT32 && is_palette_upload(copy, rect) && content_slots.size() < 8192 &&
++	    transfer_state.host_to_local_payload.size() == transfer_state.required_qwords)
++	{
++		auto &payload = transfer_state.host_to_local_payload;
++		auto &slot = content_slots[key];
++		if (slot.blocks.empty())
++		{
++			slot.copy = copy;
++			slot.copy.host_data = nullptr;
++			slot.rect = rect;
++			slot.palette = true;
++			for (uint32_t b = 0; b < (w == 16 ? 4u : 1u); b++)
++				slot.blocks.push_back(uint16_t((copy.bitbltbuf.desc.DBP + b) & (NumBlocks - 1)));
++		}
++		out_slot = &slot;
++		const uint64_t hash = hash_bytes(payload.data(), payload.size());
++		const bool fb_access = tracker.page_has_pending_fb_access(rect);
++		auto &blob = content_blobs[hash];
++		blob.last_frame = content_frame;
++		if (blob.payload.empty())
++		{
++			blob.payload.assign(payload.begin(), payload.end());
++			content_blob_bytes += payload.size() * sizeof(uint64_t);
++		}
++		if (slot.hash == hash && slot.owned == slot.blocks.size() && !fb_access)
++		{
++			content_stats.same++;
++			return ContentUpload::Skip;
++		}
++		// Whatever else these blocks belonged to is over. (A 16-color palette fills only a part of its block, so a
++		// pending upload that covers the block goes first.)
++		for (uint16_t b : slot.blocks)
++		{
++			if (block_owner[b] == &slot || !block_owner[b])
++				continue;
++			if (block_owner[b]->pending)
++			{
++				PageRect one = {};
++				one.base_page = b / 32;
++				one.page_width = one.page_height = one.page_stride = 1;
++				one.block_mask = 1u << (b & 31);
++				one.write_mask = UINT32_MAX;
++				resolve_content(&one);
++			}
++			block_owner[b]->owned--;
++			block_owner[b] = nullptr;
++		}
++		set_content_pending(slot, false);
++		claim_blocks(slot);
++		slot.hash = hash;
++		if (fb_access)
++		{
++			content_stats.real++;
++			return ContentUpload::Write;
++		}
++		set_content_pending(slot, true);
++		content_stats.deferred++;
++		return ContentUpload::Skip;
++	}
++
++	const bool known_format = psm == PSMCT32 || psm == PSMCT16 || psm == PSMCT16S || psm == PSMT8 || psm == PSMT4;
++	if (key == 0 || !known_format || ((sx | w) & (bw - 1)) != 0 || ((sy | h) & (bh - 1)) != 0 ||
++	    transfer_state.host_to_local_payload.size() != transfer_state.required_qwords)
++	{
++		// Written the usual way; what these blocks held is over now, also when the write turns out to be redundant.
++		note_vram_write(rect);
++		mark_texture_state_dirty();
++		content_stats.other++;
++		return ContentUpload::NotKnown;
++	}
++
++	if (content_slots.size() >= 8192 && content_slots.find(key) == content_slots.end())
++	{
++		resolve_content(nullptr);
++		content_slots.clear();
++		std::fill(block_owner.begin(), block_owner.end(), nullptr);
++	}
++
++	auto &slot = content_slots[key];
++	out_slot = &slot;
++	if (slot.blocks.empty())
++	{
++		slot.copy = copy;
++		slot.copy.host_data = nullptr;
++		slot.rect = rect;
++		const uint32_t stride = psm == PSMT4 || psm == PSMT8 ? copy.bitbltbuf.desc.DBW >> 1 : copy.bitbltbuf.desc.DBW;
++		for (uint32_t y = sy; y < sy + h; y += bh)
++			for (uint32_t x = sx; x < sx + w; x += bw)
++			{
++				const uint32_t page = (y >> layout.page_height_log2) * stride + (x >> layout.page_width_log2);
++				const uint64_t bit = swizzle_block_mask_PS2(
++						0, (x & (layout.page_width - 1)) >> layout.block_width_log2,
++						(y & (layout.page_height - 1)) >> layout.block_height_log2, 1, 1, psm);
++				uint32_t block = 0;
++				while (block < 31 && !(bit >> block & 1))
++					block++;
++				slot.blocks.push_back(uint16_t((copy.bitbltbuf.desc.DBP + page * 32 + block) & (NumBlocks - 1)));
++			}
++		// A rectangle that wraps onto itself holds no whole picture.
++		auto sorted = slot.blocks;
++		std::sort(sorted.begin(), sorted.end());
++		if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
++		{
++			content_slots.erase(key);
++			out_slot = nullptr;
++			note_vram_write(rect);
++			return ContentUpload::NotKnown;
++		}
++	}
++
++	auto &payload = transfer_state.host_to_local_payload;
++	uint64_t hash = hash_bytes(payload.data(), payload.size());
++	hash ^= (uint64_t(psm) << 48 | uint64_t(w) << 24 | h) * 0x9E3779B97F4A7C15ull;
++
++	const bool fb_access = tracker.page_has_pending_fb_access(rect);
++	if (slot.hash == hash && slot.owned == slot.blocks.size() && !fb_access)
++	{
++		content_stats.same++;
++		return ContentUpload::Skip;
++	}
++
++	auto itr = content_blobs.find(hash);
++	if (itr != content_blobs.end())
++		itr->second.last_frame = content_frame;
++
++	const bool defer = itr != content_blobs.end() && itr->second.drawn && itr->second.resolves < 8 && !fb_access &&
++	                   itr->second.payload.size() == payload.size();
++	// Whatever is pending here and not covered completely goes first when this one is written now. (A pending one stays
++	// pending otherwise: the order of the uploads is kept.)
++	set_content_pending(slot, false);
++	claim_blocks(slot);
++	slot.hash = hash;
++	if (defer)
++	{
++		set_content_pending(slot, true);
++		content_stats.deferred++;
++		mark_texture_state_dirty_with_flush();
++		return ContentUpload::Skip;
++	}
++
++	if (num_pending_content != 0)
++	{
++		// Older pending uploads that share blocks with this one.
++		bool shares = false;
++		for (auto *p : pending_content)
++			if (p->owned != p->blocks.size())
++				shares = true;
++		if (shares)
++		{
++			// They look at their own blocks only: hand ours back for the moment.
++			std::vector<ContentSlot *> older;
++			std::vector<uint8_t> mine(NumBlocks);
++			for (uint16_t b : slot.blocks)
++				mine[b] = 1;
++			for (auto *p : pending_content)
++				for (uint16_t b : p->blocks)
++					if (mine[b])
++					{
++						older.push_back(p);
++						break;
++					}
++			if (!older.empty())
++			{
++				for (uint16_t b : slot.blocks)
++					block_owner[b] = nullptr;
++				slot.owned = 0;
++				for (auto *p : older)
++					if (p->pending)
++					{
++						for (uint16_t b : p->blocks)
++							if (block_owner[b] == p)
++							{
++								PageRect one = {};
++								one.base_page = b / 32;
++								one.page_width = one.page_height = one.page_stride = 1;
++								one.block_mask = 1u << (b & 31);
++								one.write_mask = UINT32_MAX;
++								resolve_content(&one);
++								break;
++							}
++					}
++				claim_blocks(slot);
++			}
++		}
++	}
++	if (itr == content_blobs.end())
++	{
++		auto &blob = content_blobs[hash];
++		blob.payload.assign(payload.begin(), payload.end());
++		blob.last_frame = content_frame;
++		content_blob_bytes += payload.size() * sizeof(uint64_t);
++	}
++	content_stats.real++;
++	mark_texture_state_dirty_with_flush();
++	return ContentUpload::Write;
++}
++
++// What the texture shows (its bytes, its palette, how they are read); 0 when that is not known.
++uint64_t GSInterface::get_texture_content_key(const TextureDescriptor &desc, uint32_t csa_mask)
++{
++	if (block_owner.empty() || desc.samples != 1 || render_pass.is_potential_feedback || strip_sweep.continues)
++		return 0;
++
++	const uint32_t psm = desc.tex0.desc.PSM;
++	const auto layout = get_data_structure(psm);
++	Util::Hasher hasher;
++
++	for (uint32_t level = 0; level < desc.rect.levels; level++)
++	{
++		auto &l = state_tracker.tex.levels[level];
++		const auto *slot = block_owner[l.base & (NumBlocks - 1)];
++		if (!slot || slot->owned != slot->blocks.size())
++		{
++			content_stats.unknown_slot++;
++			return 0;
++		}
++		const uint32_t w = std::max<uint32_t>(1, (desc.rect.x + desc.rect.width) >> level);
++		const uint32_t h = std::max<uint32_t>(1, (desc.rect.y + desc.rect.height) >> level);
++		auto &copy = slot->copy;
++		if (copy.bitbltbuf.desc.DBP != l.base || copy.bitbltbuf.desc.DPSM != psm || copy.trxpos.desc.DSAX != 0 ||
++		    copy.trxpos.desc.DSAY != 0 || copy.trxreg.desc.RRW < w || copy.trxreg.desc.RRH < h ||
++		    (copy.bitbltbuf.desc.DBW != l.stride && w > uint32_t(layout.page_width)))
++		{
++			content_stats.unknown_shape++;
++			return 0;
++		}
++		if (tracker.page_has_pending_fb_access(slot->rect))
++		{
++			content_stats.fb++;
++			return 0;
++		}
++		hasher.u64(slot->hash);
++	}
++
++	key_source.palette_id = 0;
++	const LazyPalette *lazy = nullptr;
++	if (csa_mask != 0)
++	{
++		for (size_t i = lazy_palettes.size(); i; i--)
++		{
++			auto &l = lazy_palettes[i - 1];
++			if ((l.page.csa_mask & csa_mask) == 0)
++				continue;
++			if ((csa_mask & ~l.page.csa_mask) != 0 || uint32_t(l.upload.tex0.desc.CSA) != uint32_t(desc.tex0.desc.CSA))
++			{
++				content_stats.unknown_palette++;
++				return 0;
++			}
++			lazy = &l;
++			break;
++		}
++		// The newest palette load must be the one in use, cover all that is read, and be known.
++		if (lazy)
++		{
++			hasher.u64(lazy->content_id);
++			key_source.palette_id = lazy->content_id;
++			hasher.u32(uint32_t(lazy->upload.tex0.desc.CPSM) << 8 | uint32_t(lazy->upload.tex0.desc.PSM));
++		}
++		else if (render_pass.num_memoized_palettes == 0)
++		{
++			content_stats.unknown_palette++;
++			return 0;
++		}
++		else
++		{
++			auto &pal = render_pass.memoized_palettes[render_pass.num_memoized_palettes - 1];
++			if (pal.content_id == 0 || pal.clut_instance != render_pass.clut_instance || (csa_mask & ~pal.csa_mask) != 0 ||
++			    pal.upload.csm1_mask != 0 || uint32_t(pal.upload.tex0.desc.CSA) != uint32_t(desc.tex0.desc.CSA))
++			{
++				palette_unknown[pal.clut_instance != render_pass.clut_instance ? 0 : (csa_mask & ~pal.csa_mask) != 0 ? 1 :
++				                pal.content_id != 0 ? 2 : pal.upload.tex0.desc.CPSM != PSMCT32 ? 3 :
++				                pal.upload.tex0.desc.CSM != TEX0Bits::CSM_LAYOUT_RECT ? 4 :
++				                !block_owner[pal.upload.tex0.desc.CBP] ? 5 : 6]++;
++				content_stats.unknown_palette++;
++				return 0;
++			}
++			hasher.u64(pal.content_id);
++			key_source.palette_id = pal.content_id;
++			hasher.u32(uint32_t(pal.upload.tex0.desc.CPSM) << 8 | uint32_t(pal.upload.tex0.desc.PSM));
++		}
++	}
++
++	auto tex0 = desc.tex0;
++	tex0.desc.TBP0 = 0;
++	tex0.desc.TBW = 0;
++	tex0.desc.CSA = 0;
++	hasher.u64(tex0.bits);
++	hasher.u64(desc.tex1.bits);
++	hasher.u64(desc.texa.bits);
++	hasher.u64(desc.clamp.bits);
++	hasher.u32(0x434f4e54);
++	return hasher.get();
++}
++
++// PGS_TEX_DUMP=folder: every texture drawn from a known upload is written there once (<id>.tex, see tools/tex_tool.py).
++static const char *texture_dump_dir()
++{
++	static const char *dir = getenv("PGS_TEX_DUMP");
++	return dir;
++}
++
++GSInterface::TextureName GSInterface::get_texture_name(const TextureDescriptor &desc) const
++{
++	TextureName name;
++	const auto *slot = block_owner[state_tracker.tex.levels[0].base & (NumBlocks - 1)];
++	auto blob = content_blobs.find(slot->hash);
++	const uint32_t psm = desc.tex0.desc.PSM, w = slot->copy.trxreg.desc.RRW, h = slot->copy.trxreg.desc.RRH;
++	if (blob == content_blobs.end() || (psm != PSMT8 && psm != PSMT4 && psm != PSMCT32))
++		return name;
++	const uint32_t bits = psm == PSMT8 ? 8 : psm == PSMT4 ? 4 : 32;
++	auto &payload = blob->second.payload;
++	if (payload.size() * 64 < size_t(w) * h * bits)
++		return name;
++	static const auto table = [] {
++		std::vector<uint32_t> t(256);
++		uint32_t x = 0x9E3779B9u;
++		for (auto &v : t)
++		{
++			x ^= x << 13;
++			x ^= x >> 17;
++			x ^= x << 5;
++			v = x;
++		}
++		return t;
++	}();
++	name.rows.resize(h);
++	name.cols.resize(w);
++	auto *bytes = reinterpret_cast<const uint8_t *>(payload.data());
++	for (uint32_t y = 0, i = 0; y < h; y++)
++		for (uint32_t x = 0; x < w; x++, i++)
++		{
++			uint32_t v;
++			if (bits == 8)
++				v = table[bytes[i]];
++			else if (bits == 4)
++				v = table[(bytes[i >> 1] >> ((i & 1) * 4)) & 15];
++			else
++			{
++				memcpy(&v, bytes + size_t(i) * 4, 4);
++				v = (v ^ (v >> 15)) * 0x2C1B3C6Du;
++				v = (v ^ (v >> 12)) * 0x297A2D39u;
++				v ^= v >> 15;
++			}
++			name.rows[y] += v;
++			name.cols[x] += v;
++		}
++	auto spread = [](uint64_t v) {
++		v = (v + 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
++		v = (v ^ (v >> 29)) * 0x94D049BB133111EBull;
++		return v ^ (v >> 32);
++	};
++	uint64_t sum_rows = 0, sum_cols = 0;
++	for (uint32_t v : name.rows)
++		sum_rows += spread(v);
++	for (uint32_t v : name.cols)
++		sum_cols += spread(v);
++	Util::Hasher hasher;
++	hasher.u64(sum_rows);
++	hasher.u64(sum_cols);
++	hasher.u64(key_source.palette_id);
++	hasher.u32(psm);
++	hasher.u32(w << 16 | h);
++	name.id = hasher.get();
++	return name;
++}
++
++bool GSInterface::set_texture_pack(const char *path)
++{
++	flush();
++	swap_names.clear();
++	swapper.close();
++	return path && *path && swapper.open(path);
++}
++
++const TextureSwapper::Swap *GSInterface::find_texture_swap(const TextureDescriptor &desc, uint64_t content_key, int &dx, int &dy)
++{
++	auto itr = swap_names.find(content_key);
++	if (itr == swap_names.end())
++	{
++		// The image is as large as the upload: repeating only works when the game sees the same size.
++		const auto *slot = block_owner[state_tracker.tex.levels[0].base & (NumBlocks - 1)];
++		const uint32_t w = slot->copy.trxreg.desc.RRW, h = slot->copy.trxreg.desc.RRH;
++		auto &clamp = registers.ctx[registers.prim.desc.CTXT].clamp.desc;
++		const bool fits = uint32_t(clamp.WMS) != CLAMPBits::REGION_REPEAT && uint32_t(clamp.WMT) != CLAMPBits::REGION_REPEAT &&
++		                  (uint32_t(clamp.WMS) != CLAMPBits::REPEAT || w == 1u << uint32_t(desc.tex0.desc.TW)) &&
++		                  (uint32_t(clamp.WMT) != CLAMPBits::REPEAT || h == 1u << uint32_t(desc.tex0.desc.TH));
++		SwapName found;
++		if (fits)
++		{
++			auto name = get_texture_name(desc);
++			if (name.id != 0 && swapper.find_roll(name.id, name.rows, name.cols, found.dx, found.dy))
++				found.id = name.id;
++		}
++		if (swap_names.size() > 100000)
++			swap_names.clear();
++		itr = swap_names.emplace(content_key, found).first;
++	}
++	dx = itr->second.dx;
++	dy = itr->second.dy;
++	return itr->second.id ? swapper.find(itr->second.id, content_frame) : nullptr;
++}
++
++void GSInterface::dump_texture(const TextureDescriptor &desc, uint64_t content_key)
++{
++	if (dumped_keys.count(content_key) != 0)
++		return;
++	const auto name = get_texture_name(desc);
++	const uint64_t id = name.id;
++	if (id == 0 || dumped_textures.count(id) != 0)
++	{
++		dumped_keys.insert(content_key);
++		return;
++	}
++	const auto *slot = block_owner[state_tracker.tex.levels[0].base & (NumBlocks - 1)];
++	auto blob = content_blobs.find(slot->hash);
++	auto pal = content_blobs.end();
++	if (key_source.palette_id != 0)
++	{
++		auto p = palette_blobs.find(key_source.palette_id);
++		if (p != palette_blobs.end())
++			pal = content_blobs.find(p->second);
++		if (pal == content_blobs.end())
++			return;
++	}
++	if (blob == content_blobs.end() || blob->second.payload.empty())
++		return;
++	dumped_textures.insert(id);
++	dumped_keys.insert(content_key);
++	auto &clamp = registers.ctx[registers.prim.desc.CTXT].clamp.desc;
++	const uint32_t header[16] = {
++		0x58455431u, uint32_t(desc.tex0.desc.PSM), uint32_t(slot->copy.trxreg.desc.RRW), uint32_t(slot->copy.trxreg.desc.RRH),
++		1u << uint32_t(desc.tex0.desc.TW), 1u << uint32_t(desc.tex0.desc.TH), uint32_t(desc.rect.levels), uint32_t(desc.tex0.desc.CSA),
++		uint32_t(clamp.WMS), uint32_t(clamp.WMT), uint32_t(desc.texa.bits), uint32_t(desc.texa.bits >> 32),
++		uint32_t(blob->second.payload.size() * 8), pal == content_blobs.end() ? 0u : uint32_t(pal->second.payload.size() * 8),
++		registers.prim.desc.FST ? 1u : 0u, uint32_t(desc.rect.width) << 16 | uint32_t(desc.rect.height) };
++	char path[1024];
++	snprintf(path, sizeof(path), "%s/%016llx.tex", texture_dump_dir(), static_cast<unsigned long long>(id));
++	if (FILE *f = fopen(path, "rb"))
++	{
++		fclose(f);
++		return;
++	}
++	if (FILE *f = fopen(path, "wb"))
++	{
++		fwrite(header, 1, sizeof(header), f);
++		fwrite(blob->second.payload.data(), 8, blob->second.payload.size(), f);
++		if (pal != content_blobs.end())
++			fwrite(pal->second.payload.data(), 8, pal->second.payload.size(), f);
++		fwrite(name.rows.data(), 4, name.rows.size(), f);
++		fwrite(name.cols.data(), 4, name.cols.size(), f);
++		fclose(f);
++	}
++}
++
++void GSInterface::add_content_image(uint64_t key, const Vulkan::ImageHandle &image)
++{
++	auto &entry = content_images[key];
++	if (entry.image)
++	{
++		content_image_set.erase(entry.image.get());
++		content_image_bytes -= entry.bytes;
++	}
++	entry.image = image;
++	entry.last_frame = content_frame;
++	entry.bytes = size_t(image->get_width()) * image->get_height() * 4 * (image->get_create_info().levels > 1 ? 4 : 3) / 3;
++	content_image_set.insert(image.get());
++	content_image_bytes += entry.bytes;
++	for (uint32_t level = 0; level < state_tracker.tex.rect.levels; level++)
++		if (const auto *slot = block_owner[state_tracker.tex.levels[level].base & (NumBlocks - 1)])
++		{
++			auto blob = content_blobs.find(slot->hash);
++			if (blob != content_blobs.end())
++				blob->second.drawn = true;
++		}
++}
++
++// Once a frame: what has not been used for long goes when there is much of it.
++void GSInterface::trim_content()
++{
++	content_frame++;
++	if (content_frame == 1)
++		if (const char *pack = getenv("PGS_TEX_PACK"))
++			fprintf(stderr, "[textures] %s: %s\n", pack, set_texture_pack(pack) ? "open" : "not found");
++	if (swapper.active())
++		swapper.update(*swap_device, content_frame);
++	static const bool log = getenv("PGS_CONTENT_LOG") != nullptr;
++	if (log && content_frame % 60 == 0)
++	{
++		auto &s = content_stats;
++		fprintf(stderr, "[content] per frame: uploads kept back %.1f same %.1f written %.1f (after all %.1f) other %.1f | textures hit %.1f new %.1f, unknown: slot %.1f shape %.1f palette %.1f fb %.1f | held %.1f + %.1f MB\n",
++		        s.deferred / 60.0, s.same / 60.0, s.real / 60.0, s.resolved / 60.0, s.other / 60.0, s.hit / 60.0, s.miss / 60.0,
++		        s.unknown_slot / 60.0, s.unknown_shape / 60.0, s.unknown_palette / 60.0, s.fb / 60.0,
++		        content_blob_bytes / 1048576.0, content_image_bytes / 1048576.0);
++		fprintf(stderr, "[content] palettes: older %.1f partial %.1f csa %.1f not32 %.1f line %.1f unowned %.1f owned %.1f\n", palette_unknown[0] / 60.0,
++		        palette_unknown[1] / 60.0, palette_unknown[2] / 60.0, palette_unknown[3] / 60.0, palette_unknown[4] / 60.0, palette_unknown[5] / 60.0, palette_unknown[6] / 60.0);
++		fprintf(stderr, "[content] palettes remembered %.1f loaded %.1f (late %.1f)\n", s.lazy / 60.0, s.loaded / 60.0, s.late / 60.0);
++		if (swapper.active())
++			fprintf(stderr, "[content] new textures: %.1f MB\n", swapper.image_bytes / 1048576.0);
++		for (auto &v : palette_unknown)
++			v = 0;
++		s = {};
++	}
++
++	if (content_frame % 32 != 0)
++		return;
++	if (content_image_bytes > 160 * 1024 * 1024)
++		for (auto itr = content_images.begin(); itr != content_images.end();)
++		{
++			if (content_frame - itr->second.last_frame > 240)
++			{
++				content_image_set.erase(itr->second.image.get());
++				content_image_bytes -= itr->second.bytes;
++				itr = content_images.erase(itr);
++			}
++			else
++				++itr;
++		}
++	if (content_blob_bytes > 96 * 1024 * 1024)
++	{
++		std::unordered_set<uint64_t> needed;
++		for (auto *p : pending_content)
++			needed.insert(p->hash);
++		for (auto &l : lazy_palettes)
++			needed.insert(l.hash);
++		for (auto itr = content_blobs.begin(); itr != content_blobs.end();)
++		{
++			if (content_frame - itr->second.last_frame > 240 && needed.count(itr->first) == 0)
++			{
++				content_blob_bytes -= itr->second.payload.size() * sizeof(uint64_t);
++				itr = content_blobs.erase(itr);
++			}
++			else
++				++itr;
++		}
++	}
++}
++
+ void GSInterface::flush_pending_transfer(bool keep_alive)
+ {
+ 	if (transfer_state.host_to_local_active &&
+@@ -3010,13 +4392,105 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+ 
+ 		bool copy_cpu = false;
+ 
++		// Redundant upload elimination: games that stream textures/CLUTs through a fixed VRAM slot often upload the
++		// exact same bytes again and again (98% of uploads in light-burst effects here). If the destination pages
++		// were not written by anything since our previous identical upload, VRAM already holds these bytes, so the
++		// copy, the hazard flush it would force and the texture/CLUT re-decode can all be skipped.
++		static const bool upload_dedup = getenv("PGS_NO_UPLOAD_DEDUP") == nullptr;
++		struct UploadMemo { std::vector<uint64_t> payload; std::vector<uint32_t> gens; };
++		static std::unordered_map<uint64_t, UploadMemo> upload_memo;
++		static unsigned long dedup_hits = 0, dedup_total = 0;
++		const bool dedup_candidate = upload_dedup &&
++			transfer_state.last_flushed_qwords == 0 &&
++			transfer_state.required_qwords != 0 &&
++			transfer_state.host_to_local_payload.size() >= transfer_state.required_qwords &&
++			transfer_state.copy.trxreg.desc.RRW + transfer_state.copy.trxpos.desc.DSAX <= 2048 &&
++			transfer_state.copy.trxreg.desc.RRH + transfer_state.copy.trxpos.desc.DSAY <= 2048 &&
++			dst_rect.page_width * dst_rect.page_height <= 64;
++		const uint64_t memo_key = (uint64_t(transfer_state.copy.bitbltbuf.bits) * 0x9E3779B97F4A7C15ull) ^
++		                          (uint64_t(transfer_state.copy.trxpos.bits) * 0xC2B2AE3D27D4EB4Full) ^
++		                          (uint64_t(transfer_state.copy.trxreg.bits) * 0x165667B19E3779F9ull);
++		// Kept-back palettes on these pages: the game sees them as written, so they go first (not the same slot: this
++		// upload replaces it completely).
++		const uint64_t palette_key = dedup_candidate ? memo_key : 0;
++		if (num_deferred_palettes != 0 || (num_pending_content != 0 && !palette_key))
++			resolve_deferred_palettes(&dst_rect, palette_key ? &palette_key : nullptr);
++
++		ContentSlot *content_slot = nullptr;
++		const auto content_upload = content_enabled() ? begin_content_upload(dst_rect, palette_key, content_slot) : ContentUpload::NotKnown;
++		const bool content_identified = content_slot != nullptr;
++		if (content_upload == ContentUpload::NotKnown)
++			content_slot = nullptr; // palettes: identified, but written below as ever
++		if (content_upload == ContentUpload::Skip)
++		{
++			transfer_state.last_flushed_qwords = uint32_t(transfer_state.host_to_local_payload.size());
++			if (!keep_alive)
++			{
++				transfer_state.host_to_local_payload.clear();
++				transfer_state.last_flushed_qwords = 0;
++				transfer_state.host_to_local_active = false;
++			}
++			return;
++		}
++
++		if (dedup_candidate && try_defer_palette(dst_rect, palette_key))
++		{
++			if (!keep_alive)
++			{
++				transfer_state.host_to_local_payload.clear();
++				transfer_state.last_flushed_qwords = 0;
++				transfer_state.host_to_local_active = false;
++			}
++			else
++				transfer_state.last_flushed_qwords = uint32_t(transfer_state.host_to_local_payload.size());
++			return;
++		}
++
++		if (dedup_candidate && !content_slot)
++		{
++			dedup_total++;
++			auto it = upload_memo.find(memo_key);
++			bool same = it != upload_memo.end() &&
++			            it->second.payload.size() == transfer_state.host_to_local_payload.size() &&
++			            memcmp(it->second.payload.data(), transfer_state.host_to_local_payload.data(),
++			                   transfer_state.host_to_local_payload.size() * sizeof(uint64_t)) == 0 &&
++			            !tracker.page_has_pending_fb_access(dst_rect);
++			if (same)
++			{
++				uint32_t gi = 0;
++				for (unsigned y = 0; y < dst_rect.page_height && same; y++)
++					for (unsigned x = 0; x < dst_rect.page_width && same; x++)
++						if (gi >= it->second.gens.size() ||
++						    tracker.get_write_gen(dst_rect.base_page + y * dst_rect.page_stride + x) != it->second.gens[gi++])
++							same = false;
++			}
++			if (same)
++			{
++				note_palette_written(dst_rect, memo_key);
++				dedup_hits++;
++				static const bool dedup_log = getenv("PGS_DEDUP_LOG") != nullptr;
++				if (dedup_log && (dedup_hits % 10000) == 0)
++					fprintf(stderr, "[dedup] skipped %lu of %lu complete uploads\n", dedup_hits, dedup_total);
++				transfer_state.last_flushed_qwords = uint32_t(transfer_state.host_to_local_payload.size());
++				if (!keep_alive)
++				{
++					transfer_state.host_to_local_payload.clear();
++					transfer_state.last_flushed_qwords = 0;
++					transfer_state.host_to_local_active = false;
++				}
++				return;
++			}
++		}
++
++		content_own_write = content_identified;
+ 		transfer_state.copy.host_data = transfer_state.host_to_local_payload.data();
+ 		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
+ 		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
+ 		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
+ 
+ 		// This is an arbitrarily chosen value to deal with known problematic games.
+-		constexpr uint32_t CopyCacheHazardLimit = 400;
++		// PGS_COPY_HAZARD_LIMIT overrides (local experiment: huge = never force CPU waits).
++		static const uint32_t CopyCacheHazardLimit = getenv("PGS_COPY_HAZARD_LIMIT") ? uint32_t(strtoul(getenv("PGS_COPY_HAZARD_LIMIT"), nullptr, 0)) : 400u;
+ 
+ 		// Can we resolve this on CPU timeline?
+ 		// Only bother with cases which are known to fix hazards.
+@@ -3140,6 +4614,25 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+ 			renderer.copy_vram(transfer_state.copy, dst_rect);
+ 		}
+ 
++		content_own_write = false;
++		if (dedup_candidate && !content_slot)
++		{
++			if (upload_memo.size() > 8192)
++				upload_memo.clear();
++			auto &memo = upload_memo[memo_key];
++			memo.payload.assign(transfer_state.host_to_local_payload.begin(), transfer_state.host_to_local_payload.end());
++			memo.gens.clear();
++			for (unsigned y = 0; y < dst_rect.page_height; y++)
++				for (unsigned x = 0; x < dst_rect.page_width; x++)
++					memo.gens.push_back(tracker.get_write_gen(dst_rect.base_page + y * dst_rect.page_stride + x));
++			note_palette_written(dst_rect, memo_key);
++		}
++		else if (upload_dedup && transfer_state.last_flushed_qwords == 0)
++		{
++			// A partial or unusual upload with this key invalidates any memo for it.
++			upload_memo.erase(memo_key);
++		}
++
+ 		// Very possible we just have to flush early and we never receive more image data until
+ 		// game kicks a new transfer.
+ 		transfer_state.last_flushed_qwords = uint32_t(transfer_state.host_to_local_payload.size());
+@@ -3186,6 +4679,20 @@ void GSInterface::init_transfer()
+ 
+ 	auto XDIR = transfer_state.copy.trxdir.desc.XDIR;
+ 
++	if (XDIR != HOST_TO_LOCAL && has_deferred_palettes())
++	{
++		const uint64_t no_key = 0;
++		resolve_deferred_palettes(nullptr, &no_key);
++		auto src_rect = compute_page_rect(transfer_state.copy.bitbltbuf.desc.SBP,
++		                                  transfer_state.copy.trxpos.desc.SSAX,
++		                                  transfer_state.copy.trxpos.desc.SSAY,
++		                                  transfer_state.copy.trxreg.desc.RRW,
++		                                  transfer_state.copy.trxreg.desc.RRH,
++		                                  transfer_state.copy.bitbltbuf.desc.SBW,
++		                                  transfer_state.copy.bitbltbuf.desc.SPSM);
++		resolve_content(&src_rect);
++	}
++
+ 	if (XDIR == LOCAL_TO_LOCAL)
+ 	{
+ 		auto dst_rect = compute_page_rect(transfer_state.copy.bitbltbuf.desc.DBP,
+@@ -3222,9 +4729,19 @@ void GSInterface::init_transfer()
+ 	}
+ 	else if (XDIR == LOCAL_TO_HOST)
+ 	{
++		// Diagnostic trap for the bridge (PS2X_GIF_TRAP): which packet started this readback.
++		{
++			g_pgsTrapBitbltbuf.store(transfer_state.copy.bitbltbuf.bits, std::memory_order_relaxed);
++			g_pgsTrapTrxreg.store(transfer_state.copy.trxreg.bits, std::memory_order_relaxed);
++			g_pgsTrapHits.fetch_add(1, std::memory_order_relaxed);
++		}
++		// PS_GPU24 (0x12): 24-bit packed readback of a 32-bit buffer (Musashi reads the frame back this way when an
++		// enemy dies). Same memory layout as PSMCT24.
++		const uint32_t readback_psm = transfer_state.copy.bitbltbuf.desc.SPSM == PS_GPU24 ?
++		                              uint32_t(PSMCT24) : uint32_t(transfer_state.copy.bitbltbuf.desc.SPSM);
+ 		uint32_t required_bytes = (transfer_state.copy.trxreg.desc.RRW *
+ 		                           transfer_state.copy.trxreg.desc.RRH *
+-		                           get_bits_per_pixel(transfer_state.copy.bitbltbuf.desc.SPSM)) / 8;
++		                           get_bits_per_pixel(readback_psm)) / 8;
+ 
+ 		transfer_state.fifo_readback.reserve(required_bytes);
+ 		transfer_state.fifo_readback_128b_offset = 0;
+@@ -3236,7 +4753,7 @@ void GSInterface::init_transfer()
+ 										  transfer_state.copy.trxreg.desc.RRW,
+ 										  transfer_state.copy.trxreg.desc.RRH,
+ 										  transfer_state.copy.bitbltbuf.desc.SBW,
+-										  transfer_state.copy.bitbltbuf.desc.SPSM);
++										  readback_psm);
+ 
+ 		uint64_t host_timeline = tracker.get_host_read_timeline(src_rect);
+ 
+@@ -3246,10 +4763,14 @@ void GSInterface::init_transfer()
+ 			return;
+ 		}
+ 
+-		if (host_timeline == UINT64_MAX)
++		// Submit pending work before waiting, also when the pages already carry a timeline value: a value
++		// that was assigned but not submitted yet never signals (the GS thread hung here on Musashi's
++		// enemy-death frame readback).
++		if (host_timeline == UINT64_MAX || renderer.query_timeline() < host_timeline)
+ 		{
+-			host_timeline = tracker.mark_submission_timeline(FlushReason::HostAccess);
+-			renderer.flush_submit(host_timeline);
++			const uint64_t submitted = tracker.mark_submission_timeline(FlushReason::HostAccess);
++			renderer.flush_submit(submitted);
++			host_timeline = host_timeline == UINT64_MAX ? submitted : std::max<uint64_t>(host_timeline, submitted);
+ 			if (debug_mode.deterministic_timeline_query)
+ 				renderer.wait_timeline(host_timeline);
+ 		}
+@@ -3257,7 +4778,7 @@ void GSInterface::init_transfer()
+ 
+ 		void *mapped = renderer.begin_host_vram_access();
+ 
+-		switch (transfer_state.copy.bitbltbuf.desc.SPSM)
++		switch (readback_psm)
+ 		{
+ #define PSM_DISPATCH(psm) \
+ 		case psm: \
+@@ -3791,6 +5312,7 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
+ 	// We'll have to rely on our own tracking,
+ 	// but there are some edge cases where TEXFLUSH is a useful heuristic.
+ 	TRACE("TEXFLUSH", Reg64<DummyBits>{0});
++	num_texflush_writes++;
+ 
+ 	// This is relevant for textures which are held during a render pass.
+ 	// If game never uses texflush, we should probably ignore any potential feedback hazards which are very unlikely to be real hazards.
+@@ -4193,6 +5715,7 @@ void GSInterface::setup_handlers()
+ 
+ void *GSInterface::map_vram_write(size_t offset, size_t size)
+ {
++	resolve_deferred_palettes(nullptr, nullptr);
+ 	if (!size)
+ 		return nullptr;
+ 
+@@ -4239,6 +5762,7 @@ void GSInterface::end_vram_write(size_t offset, size_t size)
+ 
+ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+ {
++	resolve_deferred_palettes(nullptr, nullptr);
+ 	if (!size)
+ 		return nullptr;
+ 
+@@ -4267,6 +5791,8 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+ void GSInterface::flush()
+ {
+ 	flush_pending_transfer(true);
++	const uint64_t no_key = 0;
++	resolve_deferred_palettes(nullptr, &no_key); // pending textures (resolve_content) can stay
+ 	uint64_t value = tracker.mark_submission_timeline();
+ 	renderer.flush_submit(value);
+ 	if (debug_mode.deterministic_timeline_query)
+@@ -4304,6 +5830,7 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+ 	assert(size % 16 == 0);
+ 	size /= 16;
+ 	auto &path = paths[path_index];
++	current_gif_path = path_index;
+ 
+ 	if (size == 0)
+ 		return;
+@@ -4340,10 +5867,13 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+ 		}
+ 		else
+ 		{
+-			if (path.reg == 0 && optimized_draw_handler[path_index])
++			// Only whole loops that are still in this buffer: size counts the whole transfer, not what is
++			// left of it, so a tag that ends past the buffer used to run on into memory that was not part of
++			// the transfer, mark itself finished and read the next transfer's data as a GIF tag (the textures
++			// and models that broke after a fight). A partial loop goes through the PACKED path below.
++			if (path.reg == 0 && optimized_draw_handler[path_index] && size - i >= nreg)
+ 			{
+-				// Should this divide be optimized to use divide by constant trick?
+-				uint32_t nloops_to_run = std::min<uint32_t>(size / nreg, path.tag.NLOOP - path.loop);
++				uint32_t nloops_to_run = std::min<uint32_t>(uint32_t((size - i) / nreg), path.tag.NLOOP - path.loop);
+ 				(this->*optimized_draw_handler[path_index])(&qwords[i], nloops_to_run);
+ 				i += nloops_to_run * nreg;
+ 				path.loop += nloops_to_run;
+@@ -4637,6 +6167,19 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
+ {
+ 	auto info = info_;
+ 	auto ffmd = priv_registers.smode2.FFMD;
++	trim_content();
++	if (num_pending_content != 0)
++		for (uint32_t fbp : { uint32_t(priv_registers.dispfb1.FBP), uint32_t(priv_registers.dispfb2.FBP) })
++		{
++			PageRect shown = {};
++			shown.base_page = fbp;
++			shown.page_width = 1;
++			shown.page_height = 160;
++			shown.page_stride = 1;
++			shown.block_mask = UINT32_MAX;
++			shown.write_mask = UINT32_MAX;
++			resolve_content(&shown);
++		}
+ 
+ 	// Somewhat of a hack to avoid having to turn off force_progressive manually.
+ 	if (state_tracker.has_complex_scanmsk_timeout)
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+index 9f05da8..9dba895 100644
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -4,17 +4,39 @@
+ // SPDX-License-Identifier: LGPL-3.0+
+ 
+ #pragma once
++#include <unordered_map>
++#include <unordered_set>
++#include <atomic>
++#include <cstdlib>
+ 
+ #include "page_tracker.hpp"
+ #include "gs_renderer.hpp"
+ #include "gs_registers.hpp"
+ #include "device.hpp"
++#include "texture_swap.hpp"
+ #include "intrusive_hash_map.hpp"
+ #include "dynamic_array.hpp"
+ #include <stddef.h>
+ #include <vector>
+ #include <type_traits>
+ 
++// Lets the host move / scale 2D sprites (HUD, menus) before they are drawn: widescreen and HUD size.
++struct GSSpriteHookInfo
++{
++	bool world; // GIF path 1 (only seen while the hook asks for it)
++	uint64_t tex0;
++	uint32_t zmax;
++	uint32_t rgb;
++	uint32_t fbp;            // frame buffer page
++	bool textured, reads_frame; // reads_frame: the texture is a frame buffer
++	float x0, y0, x1, y1;    // pixels in the frame buffer
++};
++struct GSSpriteHookResult
++{
++	float ax, ay, sx, sy;    // x' = ax + (x - ax) * sx
++};
++using GSSpriteHook = bool (*)(const GSSpriteHookInfo &, GSSpriteHookResult &);
++
+ namespace ParallelGS
+ {
+ struct ContextState
+@@ -264,6 +286,11 @@ public:
+ 
+ 	// GIF payload format.
+ 	void gif_transfer(uint32_t path, const void *data, size_t size);
++	// Called for every primitive that does not come from VU1 (PATH1).
++	// New textures from a pack file; null or a missing file: the game's own.
++	bool set_texture_pack(const char *path);
++	void set_sprite_hook(GSSpriteHook hook) { sprite_hook = hook; }
++	void set_sprite_hook_world(bool world) { sprite_hook_world.store(world, std::memory_order_relaxed); }
+ 
+ 	// Manually tickle register state and perform any work associated with accessing said register.
+ 	void write_register(RegisterAddr addr, uint64_t payload);
+@@ -300,6 +327,7 @@ public:
+ 
+ 	FlushStats consume_flush_stats();
+ 	double get_accumulated_timestamps(TimestampType type) const;
++	double consume_gpu_busy_ms() { return renderer.consume_gpu_busy_ms(); }
+ 
+ 	void read_transfer_fifo(void *data, uint32_t num_128b_words);
+ 
+@@ -313,7 +341,14 @@ private:
+ 	void forget_in_render_pass_memoization();
+ 	void recycle_image_handle(Vulkan::ImageHandle image);
+ 	void flush_render_pass(FlushReason reason);
++	bool fb_split_tracking = getenv("PGS_NO_SPLIT") == nullptr;
+ 	uint64_t query_timeline();
++	// Palette uploads kept back because the render pass already holds that palette (see DeferredPalette).
++	bool has_deferred_palettes() const { return num_deferred_palettes != 0 || num_pending_content != 0; }
++	// Something else than a known upload writes these pages.
++	void note_vram_write(const PageRect &rect);
++	// Writes kept-back palettes to VRAM: those on the pages of rect (nullptr: all), except the one called except.
++	void resolve_deferred_palettes(const PageRect *rect, const void *except);
+ 
+ 	void mark_texture_state_dirty();
+ 	void mark_texture_state_dirty_with_flush();
+@@ -340,6 +375,138 @@ private:
+ 		uint32_t fifo_readback_128b_size = 0;
+ 	} transfer_state;
+ 
++	// Games stream many palettes through one VRAM slot: upload A, draw, upload B, draw, upload A ... Each upload over a
++	// slot that was read forces a barrier, a copy, a palette decode and new textures. The bytes of each upload to such a
++	// slot are identified; when the render pass has already loaded a palette with the same bytes from the same slot,
++	// the upload is only remembered (pending) and the loaded palette is used again. VRAM is brought up to date before
++	// anything else can see those pages.
++	struct DeferredPalette
++	{
++		uint64_t key = 0;
++		CopyDescriptor copy = {};
++		PageRect rect = {};
++		std::vector<uint64_t> payload; // newest upload
++		uint64_t content_id = 0;       // of payload
++		uint32_t write_gen = 0;        // of the page right after payload was written to VRAM
++		bool pending = false;          // payload is not in VRAM yet
++	};
++	std::vector<DeferredPalette> deferred_palettes;
++
++	// Blurs copy the frame onto itself, shifted by a pixel or two, as a row of narrow sprites. Every strip reads a sliver
++	// of the one before it, so each would need a render pass of its own. The PS2 reads those slivers from its texture
++	// cache (the game issues no TEXFLUSH in between), i.e. as they were before the sweep: so does the whole row here,
++	// in one render pass. A strip that overlaps the strips drawn so far starts the next sweep.
++	struct StripSweep
++	{
++		bool active = false;
++		bool continues = false; // the sprite being drawn goes on with the sweep
++		uint32_t next_primitive = 0;
++		uint32_t texflushes = 0;
++		uint64_t frame = 0, tex0 = 0, clamp = 0;
++		ivec4 area = ivec4(0);
++	};
++	StripSweep strip_sweep;
++
++	// Textures by content. Games stream the same textures through the same few VRAM slots again and again. The bytes of
++	// every whole upload are identified, and each VRAM block knows which upload it holds as the game sees it. A texture
++	// whose blocks all come from known uploads is looked up by what it shows, not by where it is: the image decoded the
++	// first time is used again. An upload whose textures are held that way is only remembered (pending); VRAM is brought
++	// up to date when anything else needs those blocks.
++	struct ContentSlot // one upload rectangle
++	{
++		CopyDescriptor copy = {};
++		PageRect rect = {};
++		std::vector<uint16_t> blocks;
++		uint64_t hash = 0;
++		uint32_t owned = 0; // blocks that still hold this upload
++		uint32_t order = 0;
++		bool pending = false; // not in VRAM yet
++		bool palette = false; // only identified; written the usual way
++	};
++	struct ContentBlob // the bytes of an upload
++	{
++		std::vector<uint64_t> payload;
++		uint32_t last_frame = 0;
++		uint32_t resolves = 0; // times a pending upload had to be written after all
++		bool drawn = false;    // an image made from it is held
++	};
++	struct ContentImage
++	{
++		Vulkan::ImageHandle image;
++		uint32_t last_frame = 0;
++		size_t bytes = 0;
++	};
++	std::unordered_map<uint64_t, ContentSlot> content_slots;
++	std::unordered_map<uint64_t, ContentBlob> content_blobs;
++	std::unordered_map<uint64_t, ContentImage> content_images;
++	std::unordered_set<const Vulkan::Image *> content_image_set;
++	std::vector<ContentSlot *> block_owner; // 16384 blocks of 256 bytes
++	std::vector<uint16_t> block_index;      // position of the block in its upload
++	std::vector<uint16_t> pending_pages;    // pending uploads per page
++	std::vector<ContentSlot *> pending_content;
++	size_t content_blob_bytes = 0, content_image_bytes = 0;
++	uint32_t num_pending_content = 0, content_order = 0, content_frame = 0;
++	bool content_own_write = false;
++	struct { uint64_t deferred, same, real, resolved, other, hit, miss, unknown_slot, unknown_shape, unknown_palette, fb, lazy, loaded, late; } content_stats = {};
++
++	// Palette loads (TEX0 with CLD) whose bytes are known. Most of the time every texture drawn with them is already held
++	// as a finished image, so the palette never has to reach the GPU: the load is remembered and only done when a texture
++	// has to be decoded after all. Newest last; what a newer one covers completely is gone.
++	struct LazyPalette
++	{
++		PaletteUploadDescriptor upload = {};
++		PageRectCLUT page = {};
++		uint64_t content_id = 0;
++		uint64_t hash = 0;        // content_blobs: the uploaded bytes
++		CopyDescriptor copy = {}; // how they were uploaded
++		PageRect rect = {};
++	};
++	std::vector<LazyPalette> lazy_palettes;
++	bool try_lazy_palette(const PaletteUploadDescriptor &upload, const PageRectCLUT &page, uint64_t content_id);
++	void load_lazy_palettes();
++	bool reuse_loaded_palette(const PaletteUploadDescriptor &upload, const PageRectCLUT &page, uint64_t content_id);
++	void load_palette(PaletteUploadDescriptor upload, const PageRectCLUT &page, uint64_t known_content_id);
++	void write_content(const CopyDescriptor &copy, const PageRect &rect, uint64_t hash);
++
++	enum class ContentUpload { NotKnown, Skip, Write };
++	ContentUpload begin_content_upload(const PageRect &rect, uint64_t key, ContentSlot *&slot);
++	void end_content_upload(ContentSlot &slot);
++	void claim_blocks(ContentSlot &slot);
++	void set_content_pending(ContentSlot &slot, bool pending);
++	void resolve_content(const PageRect *rect);
++	uint64_t get_texture_content_key(const TextureDescriptor &desc, uint32_t csa_mask);
++	void add_content_image(uint64_t key, const Vulkan::ImageHandle &image);
++
++	// Texture dump and new textures. A texture is named by the bytes of its whole upload and of its palette.
++	struct KeySource { uint64_t palette_id = 0; };
++	KeySource key_source; // of the last get_texture_content_key()
++	std::unordered_map<uint64_t, uint64_t> palette_blobs; // palette content id -> content_blobs
++	std::unordered_set<uint64_t> dumped_textures, dumped_keys;
++	// Named by its pixels in a way that does not change when they are scrolled around; the sums tell how far.
++	struct TextureName
++	{
++		uint64_t id = 0;
++		std::vector<uint32_t> rows, cols;
++	};
++	TextureName get_texture_name(const TextureDescriptor &desc) const;
++	Vulkan::Device *swap_device = nullptr;
++	void dump_texture(const TextureDescriptor &desc, uint64_t content_key);
++	TextureSwapper swapper;
++	struct SwapName { uint64_t id = 0; int dx = 0, dy = 0; };
++	std::unordered_map<uint64_t, SwapName> swap_names; // by content key; id 0 = never swapped
++	const TextureSwapper::Swap *find_texture_swap(const TextureDescriptor &desc, uint64_t content_key, int &dx, int &dy);
++	void trim_content();
++	uint64_t get_blocks_content_id(uint32_t first, uint32_t count) const;
++	uint64_t palette_unknown[8] = {};
++	GSSpriteHook sprite_hook = nullptr;
++	std::atomic<bool> sprite_hook_world{false};
++	uint32_t current_gif_path = 0;
++	uint32_t num_texflush_writes = 0;
++	uint32_t num_deferred_palettes = 0;
++	bool try_defer_palette(const PageRect &rect, uint64_t key);
++	void note_palette_written(const PageRect &rect, uint64_t key);
++	uint64_t get_palette_content_id(const PaletteUploadDescriptor &upload, const PageRect &rect) const;
++
+ 	void flush_pending_transfer(bool keep_alive);
+ 	void check_pending_transfer();
+ 	void init_transfer();
+@@ -362,6 +529,7 @@ private:
+ 		std::vector<TEX0Bits> tex0_infos;
+ 
+ 		bool tex_infos_has_super_samples = false;
++		bool reads_own_frame = false; // a primitive is textured from the frame buffer it draws to (blur)
+ 
+ 		uint32_t clut_instance = 0;
+ 		uint32_t latest_clut_instance = 0;
+@@ -386,6 +554,7 @@ private:
+ 			uint32_t clut_instance;
+ 			uint32_t csa_mask;
+ 			PaletteUploadDescriptor upload;
++			uint64_t content_id; // what the palette's VRAM held (0: not known); such entries survive VRAM changes
+ 		};
+ 		MemoizedPaletteState memoized_palettes[NumMemoizedPalettes];
+ 		uint32_t num_memoized_palettes = 0;
+diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
+index dbe032d..d2fc7df 100644
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -4,6 +4,9 @@
+ // SPDX-License-Identifier: LGPL-3.0+
+ 
+ #include "gs_renderer.hpp"
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include "logging.hpp"
+ #include "gs_interface.hpp"
+ #include "gs_registers_debug.hpp"
+@@ -15,6 +18,7 @@
+ #include "thread_name.hpp"
+ #include <utility>
+ #include <algorithm>
++#include <cstring>
+ #include <cmath>
+ #include <climits>
+ 
+@@ -26,6 +30,7 @@
+ 
+ namespace ParallelGS
+ {
++unsigned long long g_pgs_sites[16];
+ // If we've seen a normal render pass, just flush right away.
+ // Normal 3D games seem to be between 4k and 40k primitives per frame.
+ static constexpr uint32_t MinimumPrimitivesForFlush = 4096;
+@@ -760,6 +765,7 @@ GSRenderer::GSRenderer(PageTracker &tracker_)
+ 	timeline_thread = std::thread([this]() {
+ 		Util::set_current_thread_name("PGS-Waiter");
+ 		uint64_t last_waited = 0;
++		int64_t last_done_ns = 0;
+ 
+ 		for (;;)
+ 		{
+@@ -773,6 +779,12 @@ GSRenderer::GSRenderer(PageTracker &tracker_)
+ 
+ 			last_waited++;
+ 			timeline->wait_timeline(last_waited);
++			{
++				const int64_t done = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++				const int64_t start = std::max(last_done_ns, submit_time_ns[last_waited & 1023].load(std::memory_order_relaxed));
++				gpu_busy_ns.fetch_add(std::max<int64_t>(0, done - start), std::memory_order_relaxed);
++				last_done_ns = done;
++			}
+ 
+ 			{
+ 				std::lock_guard<std::mutex> holder{timeline_lock};
+@@ -789,9 +801,27 @@ bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
+ 
+ 	Vulkan::ResourceLayout layout;
+ 	shaders = Shaders<>(*device_, layout, 0);
++	{
++		Vulkan::ResourceLayout ops_layout = {};
++		ops_layout.sets[0].storage_buffer_mask = 3;
++		ops_layout.sets[0].meta[0].array_size = 1;
++		ops_layout.sets[0].meta[1].array_size = 1;
++		ops_layout.push_constant_size = 20;
++		buffer_ops_program = device_->request_program(pgs_spv_buffer_ops, pgs_spv_buffer_ops_size, &ops_layout);
++		compute_buffer_ops = buffer_ops_program && getenv("PGS_COMPUTE_FILLS") != nullptr;
++
++		Vulkan::ResourceLayout fill_layout = {};
++		fill_layout.sets[0].storage_buffer_mask = 1;
++		fill_layout.sets[0].uniform_buffer_mask = 2;
++		fill_layout.sets[0].meta[0].array_size = 1;
++		fill_layout.sets[0].meta[1].array_size = 1;
++		fill_layout.push_constant_size = 4;
++		multi_fill_program = device_->request_program(pgs_spv_multi_fill, pgs_spv_multi_fill_size, &fill_layout);
++		batched_copy_fills = multi_fill_program && getenv("PGS_BATCH_FILLS") != nullptr;
++	}
+ 	blit_quad = device_->request_program(shaders.quad, shaders.blit_circuit);
+-	sample_quad[0] = device_->request_program(shaders.quad, shaders.sample_circuit[0]);
+-	sample_quad[1] = device_->request_program(shaders.quad, shaders.sample_circuit[1]);
++	sample_quad[0] = device_->request_program(shaders.quad, device_->request_shader(pgs_spv_sample_circuit, pgs_spv_sample_circuit_size, &shaders.sample_circuit[0]->get_layout()));
++	sample_quad[1] = device_->request_program(shaders.quad, device_->request_shader(pgs_spv_sample_circuit_promoted, pgs_spv_sample_circuit_promoted_size, &shaders.sample_circuit[1]->get_layout()));
+ 	weave_quad = device_->request_program(shaders.quad, shaders.weave);
+ 
+ 	flush_submit(0);
+@@ -1056,9 +1086,14 @@ void GSRenderer::wait_timeline(uint64_t value)
+ 		start_ts = device->write_calibrated_timestamp();
+ 
+ 	std::unique_lock<std::mutex> holder{timeline_lock};
+-	timeline_cond.wait(holder, [this, value]() {
++	// Wait in 3 s steps and say so: a value that was never submitted would otherwise hang silently.
++	while (!timeline_cond.wait_for(holder, std::chrono::seconds(3), [this, value]() {
+ 		return timeline_value.load(std::memory_order_relaxed) >= value;
+-	});
++	}))
++	{
++		fprintf(stderr, "[pgs] still waiting for GPU timeline %llu (now %llu)\n", (unsigned long long)value,
++		        (unsigned long long)timeline_value.load(std::memory_order_relaxed));
++	}
+ 
+ 	if (enable_timestamps && device)
+ 	{
+@@ -1102,12 +1137,12 @@ void GSRenderer::flush_qword_clears()
+ 
+ 	if (wgx <= device->get_gpu_properties().limits.maxComputeWorkGroupCount[0])
+ 	{
+-		clear_cmd->dispatch(wgx, 1, 1);
++		{ g_pgs_sites[0]++; clear_cmd->dispatch(wgx, 1, 1); }
+ 	}
+ 	else
+ 	{
+ 		// Shouldn't really happen, but if it does, just eat the extra dummy threads.
+-		clear_cmd->dispatch(0xffff, (wgx + 0xfffe) / 0xffff, 1);
++		{ g_pgs_sites[0]++; clear_cmd->dispatch(0xffff, (wgx + 0xfffe) / 0xffff, 1); }
+ 	}
+ 
+ 	qword_clears.clear();
+@@ -1122,6 +1157,12 @@ void GSRenderer::flush_submit(uint64_t value)
+ 	if (enable_timestamps)
+ 		start_ts = device->write_calibrated_timestamp();
+ 
++	// PGS_SYNC_PROFILE (local diagnostic): wait for the GPU after every flush and report GPU wall time per flush.
++	static const bool sync_profile = getenv("PGS_SYNC_PROFILE") != nullptr;
++	const FlushStats prof_stats = stats;
++	const auto prof_t0 = std::chrono::steady_clock::now();
++	static double stage_ms[8] = {};
++	auto stage = [&](int k) { if (!sync_profile) return; const auto t = std::chrono::steady_clock::now(); device->wait_idle(); stage_ms[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+ 	total_stats.allocated_scratch_memory += stats.allocated_scratch_memory;
+ 	total_stats.allocated_image_memory += stats.allocated_image_memory;
+ 	total_stats.num_copies += stats.num_copies;
+@@ -1146,6 +1187,7 @@ void GSRenderer::flush_submit(uint64_t value)
+ 	if (!qword_clears.empty())
+ 		flush_qword_clears();
+ 
++	submit_time_ns[value & 1023].store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+ 	if (async_transfer_cmd)
+ 	{
+ 		Vulkan::Semaphore sem;
+@@ -1215,6 +1257,23 @@ void GSRenderer::flush_submit(uint64_t value)
+ 	if (!device->get_system_handles().timeline_trace_file)
+ 		device->next_frame_context();
+ 
++	if (sync_profile)
++	{
++		device->wait_idle();
++		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_t0).count();
++		static double tot_ms = 0.0, bucket_ms[5] = {}; static uint64_t n = 0, bucket_n[5] = {}, prims = 0, pal = 0, copies = 0;
++		const unsigned b = prof_stats.num_primitives == 0 ? 0 : prof_stats.num_primitives < 100 ? 1 : prof_stats.num_primitives < 1000 ? 2 : prof_stats.num_primitives < 5000 ? 3 : 4;
++		bucket_ms[b] += ms; bucket_n[b]++; tot_ms += ms; n++; prims += prof_stats.num_primitives; pal += prof_stats.num_palette_updates; copies += prof_stats.num_copies;
++		if ((n % 50u) == 0u)
++		{
++			fprintf(stderr, "[syncprof] flushes=%llu total %.1f ms avg %.3f | prims=%llu pal=%llu copies=%llu | by prims: 0:%llu/%.1fms <100:%llu/%.1fms <1k:%llu/%.1fms <5k:%llu/%.1fms >=5k:%llu/%.1fms\n",
++			        (unsigned long long)n, tot_ms, tot_ms / n, (unsigned long long)prims, (unsigned long long)pal, (unsigned long long)copies,
++			        (unsigned long long)bucket_n[0], bucket_ms[0], (unsigned long long)bucket_n[1], bucket_ms[1], (unsigned long long)bucket_n[2], bucket_ms[2],
++			        (unsigned long long)bucket_n[3], bucket_ms[3], (unsigned long long)bucket_n[4], bucket_ms[4]);
++			fprintf(stderr, "[syncprof] stages ms: xfer %.1f clear %.1f setup %.1f heur %.1f binning %.1f direct(shade) %.1f\n", stage_ms[0], stage_ms[1], stage_ms[2], stage_ms[3], stage_ms[4], stage_ms[5]);
++		}
++	}
++
+ 	log_timestamps();
+ 	check_bug_feedback();
+ 
+@@ -1307,8 +1366,10 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)
+ {
+ 	// Have to defer this until render pass is flushed, since an invalidate doesn't mean the texture is
+ 	// immune from reuse.
+-	if (Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
+-	    image->get_width() <= 1024 && image->get_height() <= 1024)
++	// PGS_NO_ODD_POOL=1: only power-of-two sizes, as upstream.
++	static const bool odd_sizes = getenv("PGS_NO_ODD_POOL") == nullptr;
++	if ((Util::is_pow2(image->get_width()) && Util::is_pow2(image->get_height()) &&
++	     image->get_width() <= 1024 && image->get_height() <= 1024) || odd_sizes)
+ 	{
+ 		recycled_image_handles.push_back(std::move(image));
+ 	}
+@@ -1383,6 +1444,21 @@ Vulkan::ImageHandle GSRenderer::create_cached_texture(const TextureDescriptor &d
+ 		stats.allocated_image_memory += info.width * info.height * info.layers * sizeof(uint32_t);
+ 
+ 		img = device->create_image(info);
++		static const bool img_log = getenv("PGS_IMG_LOG") != nullptr;
++		if (img_log)
++		{
++			static std::unordered_map<uint64_t, uint32_t> made;
++			static uint32_t total = 0;
++			made[uint64_t(info.width) << 32 | info.height << 8 | info.levels]++;
++			if (++total % 2000 == 0)
++			{
++				fprintf(stderr, "[img] %u created:", total);
++				for (auto &m : made)
++					if (m.second > 40)
++						fprintf(stderr, " %ux%u/%u:%u", uint32_t(m.first >> 32), uint32_t(m.first >> 8) & 0xffffff, uint32_t(m.first & 0xff), m.second);
++				fprintf(stderr, "\n");
++			}
++		}
+ 	}
+ 
+ 	if (device->consumes_debug_markers())
+@@ -1703,7 +1779,7 @@ void GSRenderer::bind_frame_resources(const RenderPass &rp)
+ 
+ 	cmd.set_storage_buffer(0, BINDING_CLUT, *buffers.clut);
+ 	cmd.set_sampler(0, BINDING_SAMPLER_NEAREST, Vulkan::StockSampler::NearestWrap);
+-	cmd.set_sampler(0, BINDING_SAMPLER_LINEAR, Vulkan::StockSampler::LinearWrap);
++	cmd.set_sampler(0, BINDING_SAMPLER_LINEAR, Vulkan::StockSampler::TrilinearWrap); // LODs are whole numbers except for new textures
+ 
+ 	cmd.set_storage_buffer(0, BINDING_VRAM, *buffers.gpu);
+ 
+@@ -1899,6 +1975,8 @@ void GSRenderer::allocate_scratch_buffers_instanced(Vulkan::CommandBuffer &cmd,
+ 
+ bool GSRenderer::render_pass_instance_is_deduced_blur(const RenderPass &rp, uint32_t instance) const
+ {
++	if (rp.reads_own_frame)
++		return true;
+ 	// Crude heuristic to figure out if a render pass instance attempts a blur kernel.
+ 	if (rp.num_primitives > 64)
+ 		return false;
+@@ -1948,6 +2026,7 @@ static bool render_pass_instance_might_field_render(const RenderPass &rp, uint32
+ 
+ void GSRenderer::dispatch_triangle_setup(Vulkan::CommandBuffer &cmd, const RenderPass &rp)
+ {
++	static const bool skip_setup = getenv("PGS_SKIP_SETUP") != nullptr; if (skip_setup) return;
+ 	struct Push
+ 	{
+ 		uint32_t num_primitives;
+@@ -2019,7 +2098,7 @@ void GSRenderer::dispatch_triangle_setup(Vulkan::CommandBuffer &cmd, const Rende
+ 	if (enable_timestamps)
+ 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	cmd.checkpoint("triangle-setup");
+-	cmd.dispatch((rp.num_primitives + 63) / 64, 1, 1);
++	{ g_pgs_sites[1]++; cmd.dispatch((rp.num_primitives + 63) / 64, 1, 1); }
+ 	if (enable_timestamps)
+ 	{
+ 		end_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+@@ -2085,7 +2164,7 @@ void GSRenderer::dispatch_single_sample_heuristic(Vulkan::CommandBuffer &cmd, co
+ 		}
+ 
+ 		cmd.push_constants(&push, 0, sizeof(push));
+-		cmd.dispatch_indirect(*indirect_single_sample_heuristic.buffer, indirect_single_sample_heuristic.offset);
++		{ g_pgs_sites[2]++; cmd.dispatch_indirect(*indirect_single_sample_heuristic.buffer, indirect_single_sample_heuristic.offset); }
+ 	}
+ 
+ 	cmd.set_specialization_constant_mask(0);
+@@ -2185,7 +2264,7 @@ void GSRenderer::dispatch_binning(Vulkan::CommandBuffer &cmd, const RenderPass &
+ 	uint32_t tiles_x = align_coarse_tiles(inst.coarse_tiles_width, hier_binning) / hier_binning;
+ 	uint32_t tiles_y = align_coarse_tiles(inst.coarse_tiles_height, hier_binning) / hier_binning;
+ 	cmd.checkpoint("binning");
+-	cmd.dispatch(tiles_x, tiles_y, 1);
++	{ g_pgs_sites[3]++; cmd.dispatch(tiles_x, tiles_y, 1); }
+ 
+ 	if (enable_timestamps)
+ 	{
+@@ -2447,7 +2526,7 @@ void GSRenderer::dispatch_shading_commands(
+ 			                       *work_list_super_sample.buffer, work_list_super_sample.offset + 256, VK_WHOLE_SIZE);
+ 			if (debug)
+ 				cmd.insert_label("super-sample");
+-			cmd.dispatch_indirect(*work_list_super_sample.buffer, work_list_super_sample.offset);
++			{ g_pgs_sites[4]++; cmd.dispatch_indirect(*work_list_super_sample.buffer, work_list_super_sample.offset); }
+ 		}
+ 
+ 		cmd.set_specialization_constant(0, 0);
+@@ -2457,7 +2536,7 @@ void GSRenderer::dispatch_shading_commands(
+ 		                       VK_WHOLE_SIZE);
+ 		if (debug)
+ 			cmd.insert_label("single-sample");
+-		cmd.dispatch_indirect(*work_list_single_sample.buffer, work_list_single_sample.offset);
++		{ g_pgs_sites[4]++; cmd.dispatch_indirect(*work_list_single_sample.buffer, work_list_single_sample.offset); }
+ 
+ 		if (post_barrier || debug)
+ 		{
+@@ -2647,6 +2726,48 @@ void GSRenderer::dispatch_shading(Vulkan::CommandBuffer &cmd, const RenderPass &
+ 	if (bound_texture_has_array)
+ 		variant_flags |= VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT;
+ 
++	{
++		static const bool allow_no_mip = getenv("PGS_NO_MIP_VARIANT_OFF") == nullptr;
++		bool uses_mips = !allow_no_mip;
++		const uint32_t mip_mask = ((1u << TEX_MAX_MIP_LEVEL_BITS) - 1u) << TEX_MAX_MIP_LEVEL_OFFSET;
++		for (uint32_t i = 0; i < num_primitives && !uses_mips; i++)
++		{
++			uint32_t tex = buffers.prim[base_primitive + i].tex;
++			if ((tex & (mip_mask | uint32_t(TEX_SAMPLER_MIPMAP_LINEAR_BIT))) != 0)
++				uses_mips = true;
++		}
++		if (!uses_mips)
++			variant_flags |= VARIANT_FLAG_NO_MIPMAP_BIT;
++	}
++
++	{
++		// Eager resolve keeps register pressure lower and wins on passes made of large (blended) primitives,
++		// e.g. light bursts and glows; classic deferred resolve wins on dense small geometry.
++		static const int eager_mode = getenv("PGS_EAGER") ? atoi(getenv("PGS_EAGER")) : -1;
++		static const double eager_area = getenv("PGS_EAGER_AREA") ? atof(getenv("PGS_EAGER_AREA")) : 2000.0;
++		static const bool eager_log = getenv("PGS_EAGER_LOG") != nullptr;
++		bool eager;
++		if (eager_mode >= 0)
++			eager = eager_mode != 0;
++		else
++		{
++			double area = 0.0;
++			for (uint32_t i = 0; i < num_primitives; i++)
++			{
++				// Scissor-clipped bounding box in pixels.
++				const auto &bb = buffers.prim[base_primitive + i].bb;
++				area += double(std::max(0, bb.z - bb.x + 1)) * double(std::max(0, bb.w - bb.y + 1));
++			}
++			double mean = num_primitives ? area / num_primitives : 0.0;
++			eager = mean >= eager_area;
++			if (eager_log && num_primitives > 200)
++				fprintf(stderr, "[eager] prims %u mean bbox %.0f px -> %d\n", num_primitives, mean, int(eager));
++		}
++		// Not with super-sampling: that loop loses primitives there (HUD gone, wrong blur, white squares).
++		if (eager && inst.sampling_rate_y_log2 == 0)
++			variant_flags |= VARIANT_FLAG_EAGER_RESOLVE_BIT;
++	}
++
+ 	cmd.set_specialization_constant(5, variant_flags);
+ 
+ 	assert(inst.sampling_rate_x_log2 <= 2);
+@@ -2774,6 +2895,7 @@ static uint32_t copy_pipeline_key(const CopyDescriptor &desc)
+ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
+ 								const uint32_t *dispatch_order, uint32_t num_dispatches, bool prepare_only)
+ {
++	static const bool skip_copy = getenv("PGS_SKIP_COPY") != nullptr; if (skip_copy) return;
+ 	cmd.set_program(shaders.vram_copy);
+ 	auto &base_desc = pending_copies[dispatch_order[0]].copy;
+ 
+@@ -2813,7 +2935,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
+ 		if (num_wgs == MaxWorkgroups)
+ 		{
+ 			cmd.checkpoint("copy-vram");
+-			cmd.dispatch(num_wgs, 1, 1);
++			{ g_pgs_sites[5]++; cmd.dispatch(num_wgs, 1, 1); }
+ 			max_wgs -= num_wgs;
+ 			work_items = cmd.allocate_typed_constant_data<uvec4>(1, 0, std::min<uint32_t>(MaxWorkgroups, max_wgs));
+ 			num_wgs = 0;
+@@ -2875,7 +2997,7 @@ void GSRenderer::emit_copy_vram(Vulkan::CommandBuffer &cmd,
+ 	if (num_wgs)
+ 	{
+ 		cmd.checkpoint("copy-vram");
+-		cmd.dispatch(num_wgs, 1, 1);
++		{ g_pgs_sites[5]++; cmd.dispatch(num_wgs, 1, 1); }
+ 	}
+ }
+ 
+@@ -2901,9 +3023,12 @@ void GSRenderer::copy_vram(const CopyDescriptor &desc, const PageRect &damage_re
+ 		// since the writes will be scattered all over the place.
+ 		for (auto &v : vram_copy_write_pages)
+ 			v = UINT32_MAX;
++		copy_batch_overlap = true;
+ 	}
+ 	else
+ 	{
++		uint32_t this_copy[32] = {};
++		const uint32_t page_words = std::min<uint32_t>(32, uint32_t((vram_size / PageSize + 31) / 32));
+ 		for (uint32_t y = 0; y < damage_rect.page_height; y++)
+ 		{
+ 			for (uint32_t x = 0; x < damage_rect.page_width; x++)
+@@ -2911,8 +3036,19 @@ void GSRenderer::copy_vram(const CopyDescriptor &desc, const PageRect &damage_re
+ 				uint32_t effective_page = damage_rect.base_page + y * damage_rect.page_stride + x;
+ 				effective_page &= vram_size / PageSize - 1;
+ 				vram_copy_write_pages[effective_page / 32] |= 1u << (effective_page & 31);
++				if (effective_page / 32 < 32)
++					this_copy[effective_page / 32] |= 1u << (effective_page & 31);
++				else
++					copy_batch_overlap = true;
+ 			}
+ 		}
++		// Copies in one batch that write disjoint pages cannot race on a VRAM word.
++		for (uint32_t i = 0; i < page_words; i++)
++		{
++			if (this_copy[i] & copy_batch_pages_seen[i])
++				copy_batch_overlap = true;
++			copy_batch_pages_seen[i] |= this_copy[i];
++		}
+ 	}
+ 
+ 	stats.num_copies++;
+@@ -2972,6 +3108,15 @@ static inline void sanitize_state_indices(const PrimitiveAttribute *prims, const
+ void GSRenderer::flush_rendering(const RenderPass &rp, uint32_t instance,
+                                  uint32_t base_primitive, uint32_t num_primitives)
+ {
++	static const bool skip_render = getenv("PGS_SKIP_RENDER") != nullptr; if (skip_render) return;
++	{
++		static const long skip_big = getenv("PGS_SKIP_BIG") ? atol(getenv("PGS_SKIP_BIG")) : -1;
++		static const long skip_small = getenv("PGS_SKIP_SMALL") ? atol(getenv("PGS_SKIP_SMALL")) : -1;
++		if (skip_big >= 0 && long(rp.num_primitives) > skip_big)
++			return;
++		if (skip_small >= 0 && long(rp.num_primitives) <= skip_small)
++			return;
++	}
+ 	Vulkan::QueryPoolHandle start_ts, end_ts;
+ 
+ 	if (enable_timestamps)
+@@ -3356,7 +3501,15 @@ Vulkan::ImageHandle GSRenderer::pull_image_handle_from_slab(
+ 	if (!Util::is_pow2(width) || !Util::is_pow2(height) || levels > 7 ||
+ 	    width > 1024 || height > 1024 || width == 0 || height == 0)
+ 	{
+-		return {};
++		const uint32_t layers = samples > 1 ? samples + 1 : 1;
++		auto itr = odd_recycled_image_pool.find(odd_image_key(width, height, levels, layers));
++		if (itr == odd_recycled_image_pool.end() || itr->second.empty())
++			return {};
++		auto odd = std::move(itr->second.back());
++		itr->second.pop_back();
++		odd_recycled_images--;
++		total_image_slab_size -= VkDeviceSize(width) * height * sizeof(uint32_t) * layers;
++		return odd;
+ 	}
+ 
+ 	assert(levels == 1 || samples == 1);
+@@ -3379,6 +3532,24 @@ void GSRenderer::move_image_handles_to_slab()
+ {
+ 	for (auto &handle : recycled_image_handles)
+ 	{
++		if (!Util::is_pow2(handle->get_width()) || !Util::is_pow2(handle->get_height()) ||
++		    handle->get_width() > 1024 || handle->get_height() > 1024 || handle->get_create_info().levels > 7)
++		{
++			const auto &info = handle->get_create_info();
++			// A game that keeps changing sizes must not fill memory with images nobody asks for again.
++			if (odd_recycled_images >= 256)
++			{
++				for (auto &p : odd_recycled_image_pool)
++					total_image_slab_size -= VkDeviceSize(p.second.size()) * (p.first & 0xffff) * ((p.first >> 16) & 0xffff) *
++					                         sizeof(uint32_t) * ((p.first >> 40) & 0xff);
++				odd_recycled_image_pool.clear();
++				odd_recycled_images = 0;
++			}
++			total_image_slab_size += VkDeviceSize(info.width) * info.height * sizeof(uint32_t) * info.layers;
++			odd_recycled_images++;
++			odd_recycled_image_pool[odd_image_key(info.width, info.height, info.levels, info.layers)].push_back(std::move(handle));
++			continue;
++		}
+ 		uint32_t W = Util::floor_log2(handle->get_width());
+ 		uint32_t H = Util::floor_log2(handle->get_height());
+ 		uint32_t levels = handle->get_create_info().levels;
+@@ -3423,6 +3594,8 @@ void GSRenderer::flush_slab_cache()
+ 		for (auto &w : h)
+ 			w.clear();
+ 
++	odd_recycled_image_pool.clear();
++	odd_recycled_images = 0;
+ 	total_image_slab_size = 0;
+ }
+ 
+@@ -3517,11 +3690,24 @@ void GSRenderer::dispatch_texture_analysis(Vulkan::CommandBuffer &cmd, const Ren
+ 	} push = { rp.num_primitives, uint32_t(texture_analysis.size()), ssaa_sample_offset };
+ 	cmd.push_constants(&push, 0, sizeof(push));
+ 	cmd.checkpoint("texture-analysis");
+-	cmd.dispatch((rp.num_primitives + 255) / 256, 1, 1);
++	{ g_pgs_sites[6]++; cmd.dispatch((rp.num_primitives + 255) / 256, 1, 1); }
+ }
+ 
+ void GSRenderer::upload_texture(const TextureUpload &upload)
+ {
++	static const bool skip_texup = getenv("PGS_SKIP_TEXUP") != nullptr; if (skip_texup) return;
++	{
++		static unsigned long up_seq = 0;
++		static const long log_from = getenv("PGS_UPLOAD_LOG") ? atol(getenv("PGS_UPLOAD_LOG")) : -1;
++		up_seq++;
++		if (log_from >= 0 && long(up_seq) >= log_from && long(up_seq) < log_from + 300)
++			fprintf(stderr, "[upload] %lu tbp %x tbw %u psm %x tw %u th %u cbp %x cpsm %x csa %u bank %u latest %u rect %u,%u %ux%u lv %u clamp %llx cpu %d\n",
++			        up_seq, uint32_t(upload.desc.tex0.desc.TBP0), uint32_t(upload.desc.tex0.desc.TBW), uint32_t(upload.desc.tex0.desc.PSM),
++			        1u << uint32_t(upload.desc.tex0.desc.TW), 1u << uint32_t(upload.desc.tex0.desc.TH), uint32_t(upload.desc.tex0.desc.CBP),
++			        uint32_t(upload.desc.tex0.desc.CPSM), uint32_t(upload.desc.tex0.desc.CSA), upload.desc.palette_bank, upload.desc.latest_palette_bank,
++			        upload.desc.rect.x, upload.desc.rect.y, upload.desc.rect.width, upload.desc.rect.height, upload.desc.rect.levels,
++			        (unsigned long long)upload.desc.clamp.bits, int(bool(upload.scratch.buffer)));
++	}
+ 	auto &desc = upload.desc;
+ 	auto &img = *upload.image;
+ 	auto &scratch = upload.scratch;
+@@ -3642,9 +3828,9 @@ void GSRenderer::upload_texture(const TextureUpload &upload)
+ 		cmd.checkpoint("upload-texture");
+ 
+ 		if (upload.indirection.buffer)
+-			cmd.dispatch_indirect(*upload.indirection.indirect, upload.indirection.indirect_offset);
++			{ g_pgs_sites[7]++; cmd.dispatch_indirect(*upload.indirection.indirect, upload.indirection.indirect_offset); }
+ 		else
+-			cmd.dispatch((info.width + 7) / 8, (info.height + 7) / 8, img.get_create_info().layers);
++			{ g_pgs_sites[7]++; cmd.dispatch((info.width + 7) / 8, (info.height + 7) / 8, img.get_create_info().layers); }
+ 
+ 		if (levels > 1)
+ 		{
+@@ -3732,9 +3918,11 @@ void GSRenderer::init_luts()
+ 
+ void GSRenderer::flush_palette_upload()
+ {
++	static const bool skip_clut = getenv("PGS_SKIP_CLUT") != nullptr; if (skip_clut) { palette_uploads.clear(); return; }
+ 	if (palette_uploads.empty())
+ 		return;
+ 
++	static const bool parallel_clut = getenv("PGS_CLUT_SERIAL") == nullptr;
+ 	auto &cmd = *direct_cmd;
+ 	cmd.set_program(shaders.clut_write);
+ 	cmd.set_specialization_constant_mask(1);
+@@ -3789,6 +3977,54 @@ void GSRenderer::flush_palette_upload()
+ 		uint32_t wg_offset;
+ 	};
+ 
++	if (parallel_clut && palette_uploads.size() <= 1024)
++	{
++		// One workgroup per CLUT instance; chain info is packed into the upper bits of instance.
++		auto *pdesc = desc - palette_uploads.size();
++		uint32_t first_instance = (base_clut_instance + 1) % CLUTInstances;
++		for (size_t i = 0, n = palette_uploads.size(); i < n; i++)
++		{
++			auto &clut = palette_uploads[i].tex0.desc;
++			uint32_t write_clut_index = (base_clut_instance + 1 + i) % CLUTInstances;
++			uint32_t incoming = palette_uploads[i].incoming_clut_instance;
++			bool full_replacement = clut.CSA == 0 && clut.CPSM == PSMCT32 && get_bits_per_pixel(clut.PSM) == 8;
++			bool out_of_order_read = (incoming + 1) % CLUTInstances != write_clut_index;
++			uint32_t kind, value = 0;
++			if (full_replacement)
++				kind = 3;
++			else if (i == 0 || out_of_order_read)
++			{
++				uint32_t m = (incoming + CLUTInstances - first_instance) % CLUTInstances;
++				if (i != 0 && m < i)
++				{
++					kind = 1;
++					value = m;
++				}
++				else
++				{
++					kind = 2;
++					value = incoming;
++				}
++			}
++			else
++				kind = 0;
++			pdesc[i].instance = write_clut_index | (kind << 10) | (value << 12);
++		}
++
++		Push push = {};
++		push.count = uint32_t(palette_uploads.size());
++		push.read_index = UINT32_MAX;
++		push.wg_offset = 0;
++		cmd.push_constants(&push, 0, sizeof(push));
++		{ g_pgs_sites[8]++; cmd.dispatch(push.count, 1, 1); }
++		cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++		cmd.set_specialization_constant_mask(0);
++		base_clut_instance = next_clut_instance;
++		palette_uploads.clear();
++		return;
++	}
++
+ 	cmd.begin_region("flush-palette-upload");
+ 
+ 	if (device->consumes_debug_markers())
+@@ -3841,7 +4077,7 @@ void GSRenderer::flush_palette_upload()
+ 					insert_label(cmd, "Split [%u, %u)", push.wg_offset, push.wg_offset + push.count);
+ 
+ 				cmd.checkpoint("flush-palette-upload");
+-				cmd.dispatch(1, 1, 1);
++				{ g_pgs_sites[8]++; cmd.dispatch(parallel_clut ? push.count : 1, 1, 1); }
+ 
+ 				if (out_of_order_read)
+ 				{
+@@ -3872,7 +4108,7 @@ void GSRenderer::flush_palette_upload()
+ 	if (device->consumes_debug_markers())
+ 		insert_label(cmd, "Split [%u, %u)", push.wg_offset, push.wg_offset + push.count);
+ 	cmd.checkpoint("flush-palette-upload");
+-	cmd.dispatch(1, 1, 1);
++	{ g_pgs_sites[8]++; cmd.dispatch(parallel_clut ? push.count : 1, 1, 1); }
+ 
+ 	if (enable_timestamps)
+ 	{
+@@ -3936,6 +4172,46 @@ void GSRenderer::mark_shadow_page_sync(uint32_t page_index)
+ 	sync_vram_shadow_pages[page_index / 32u] |= 1u << (page_index & 31u);
+ }
+ 
++void GSRenderer::compute_fill(Vulkan::CommandBuffer &cmd, const Vulkan::Buffer &buf, VkDeviceSize offset, VkDeviceSize size, uint32_t value)
++{
++	if (!compute_buffer_ops)
++	{
++		cmd.fill_buffer(buf, value, offset, size);
++		return;
++	}
++	struct { uint32_t dst_offset, src_offset, count, value, copy; } push = {};
++	push.dst_offset = uint32_t(offset / 4);
++	push.count = uint32_t(size / 4);
++	push.value = value;
++	cmd.set_program(buffer_ops_program);
++	cmd.set_storage_buffer(0, 0, buf);
++	cmd.set_storage_buffer(0, 1, buf);
++	cmd.push_constants(&push, 0, sizeof(push));
++	uint32_t wgs = (push.count + 255) / 256;
++	cmd.dispatch(std::min<uint32_t>(wgs, 65535), (wgs + 65534) / 65535, 1);
++}
++
++void GSRenderer::compute_copy(Vulkan::CommandBuffer &cmd, const Vulkan::Buffer &dst, VkDeviceSize dst_offset,
++                              const Vulkan::Buffer &src, VkDeviceSize src_offset, VkDeviceSize size)
++{
++	if (!compute_buffer_ops)
++	{
++		cmd.copy_buffer(dst, dst_offset, src, src_offset, size);
++		return;
++	}
++	struct { uint32_t dst_offset, src_offset, count, value, copy; } push = {};
++	push.dst_offset = uint32_t(dst_offset / 4);
++	push.src_offset = uint32_t(src_offset / 4);
++	push.count = uint32_t(size / 4);
++	push.copy = 1;
++	cmd.set_program(buffer_ops_program);
++	cmd.set_storage_buffer(0, 0, dst);
++	cmd.set_storage_buffer(0, 1, src);
++	cmd.push_constants(&push, 0, sizeof(push));
++	uint32_t wgs = (push.count + 255) / 256;
++	cmd.dispatch(std::min<uint32_t>(wgs, 65535), (wgs + 65534) / 65535, 1);
++}
++
+ void GSRenderer::flush_transfer()
+ {
+ 	tracker.clear_copy_pages();
+@@ -3955,22 +4231,62 @@ void GSRenderer::flush_transfer()
+ 		start_ts = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+-	            VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+-				VK_ACCESS_TRANSFER_WRITE_BIT);
+-
++	            VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++				VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++	// A batch with a single copy can never set the cross-copy hazard bits, so the linked-list
++	// prepare pass is redundant: the copy pass sees clear hazard bits and takes the exclusive path.
++	static const bool full_copy_prepare = getenv("PGS_FULL_COPY_PREP") != nullptr;
++	const bool single_copy = !full_copy_prepare && (pending_copies.size() == 1 || !copy_batch_overlap);
++	copy_batch_overlap = false;
++	memset(copy_batch_pages_seen, 0, sizeof(copy_batch_pages_seen));
++	{ g_pgs_sites[single_copy ? 10 : 11]++; }
++	if (single_copy)
++	{
++		if (copy_hazard_bits_dirty)
++		{
++			compute_fill(cmd, *buffers.vram_copy_atomics, PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET + vram_size, vram_size / 32, 0);
++			copy_hazard_bits_dirty = false;
++		}
++		for (auto &v : vram_copy_write_pages)
++			v = 0;
++	}
++	else
++	{
++	copy_hazard_bits_dirty = true;
+ 	// Prepare atomic buffer for a new linked list setup.
++	std::vector<uvec4> fill_ranges;
++	const auto atomics_fill = [&](VkDeviceSize offset, VkDeviceSize size, uint32_t value)
++	{
++		if (batched_copy_fills)
++		{
++			if (!fill_ranges.empty() && fill_ranges.back().z == value &&
++			    fill_ranges.back().x + fill_ranges.back().y == uint32_t(offset / 4))
++				fill_ranges.back().y += uint32_t(size / 4);
++			else
++				fill_ranges.push_back(uvec4(uint32_t(offset / 4), uint32_t(size / 4), value, 0));
++		}
++		else
++			compute_fill(cmd, *buffers.vram_copy_atomics, offset, size, value);
++	};
+ 	{
+ 		RangeMerger merger;
++		static const bool page_hazard_clear = getenv("PGS_PAGE_HAZARD_CLEAR") != nullptr;
+ 		const auto flush_range = [&](VkDeviceSize offset, VkDeviceSize range)
+ 		{
+-			cmd.fill_buffer(*buffers.vram_copy_atomics, UINT32_MAX, offset + PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET, range);
++			atomics_fill( offset + PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET, range, UINT32_MAX);
++			// Hazard bits (1 bit per VRAM word) are only ever set for words in written pages.
++			if (page_hazard_clear)
++				atomics_fill(
++				             PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET + vram_size + offset / 32, range / 32, 0);
+ 		};
+ 
+ 		cmd.begin_region("reset-vram-copy-state");
+ 		// Reset atomic counter.
+-		cmd.fill_buffer(*buffers.vram_copy_atomics, 0, 0, PGS_VALID_PAGE_COPY_WRITE_OFFSET);
++		atomics_fill( 0, PGS_VALID_PAGE_COPY_WRITE_OFFSET, 0);
+ 		// Reset hazard exist bitfield.
+-		cmd.fill_buffer(*buffers.vram_copy_atomics, 0, PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET + vram_size, vram_size / 32);
++		if (!page_hazard_clear)
++			atomics_fill( PGS_LINKED_VRAM_COPY_WRITE_LIST_OFFSET + vram_size, vram_size / 32, 0);
+ 
+ #if 0
+ 		// For safety reasons, make absolutely sure it's safe to traverse the linked list.
+@@ -3988,9 +4304,28 @@ void GSRenderer::flush_transfer()
+ 		}
+ 
+ 		merger.flush(flush_range);
++
++		if (!fill_ranges.empty())
++		{
++			uint32_t max_count = 0;
++			for (auto &r : fill_ranges)
++				max_count = std::max<uint32_t>(max_count, r.y);
++			cmd.set_program(multi_fill_program);
++			cmd.set_storage_buffer(0, 0, *buffers.vram_copy_atomics);
++			for (size_t base = 0; base < fill_ranges.size(); base += 1024)
++			{
++				uint32_t n = uint32_t(std::min<size_t>(1024, fill_ranges.size() - base));
++				auto *dst_ranges = cmd.allocate_typed_constant_data<uvec4>(0, 1, n);
++				memcpy(dst_ranges, fill_ranges.data() + base, n * sizeof(uvec4));
++				cmd.push_constants(&n, 0, sizeof(n));
++				cmd.dispatch(std::min<uint32_t>((max_count + 255) / 256, 1024), n, 1);
++			}
++		}
+ 		cmd.end_region();
+ 	}
+ 
++	}
++
+ 	// Upper half of VRAM is reserved for read-only caching.
+ 	{
+ 		VkDeviceSize read_only_offset = buffers.gpu->get_create_info().size / 2;
+@@ -3998,7 +4333,7 @@ void GSRenderer::flush_transfer()
+ 
+ 		const auto flush_range = [&](VkDeviceSize offset, VkDeviceSize range)
+ 		{
+-			cmd.copy_buffer(*buffers.gpu, offset + read_only_offset, *buffers.gpu, offset, range);
++			compute_copy(cmd, *buffers.gpu, offset + read_only_offset, *buffers.gpu, offset, range);
+ 		};
+ 
+ 		cmd.begin_region("shadow-vram-cache");
+@@ -4014,8 +4349,9 @@ void GSRenderer::flush_transfer()
+ 		cmd.end_region();
+ 	}
+ 
+-	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+-	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++	            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+ 
+ 	auto *ubo = cmd.allocate_typed_constant_data<TransferDescriptor>(0, 3, pending_copies.size());
+ 	uint32_t copy_index = 0;
+@@ -4090,13 +4426,16 @@ void GSRenderer::flush_transfer()
+ 
+ 	// Sort copies by pipeline key.
+ 
+-	cmd.begin_region("prepare-copy");
+-	for (uint32_t i = 0; i < num_dispatches; i++)
+-		emit_copy_vram(cmd, dispatch_order + dispatches[i].offset, dispatches[i].range, true);
+-	cmd.end_region();
++	if (!single_copy)
++	{
++		cmd.begin_region("prepare-copy");
++		for (uint32_t i = 0; i < num_dispatches; i++)
++			emit_copy_vram(cmd, dispatch_order + dispatches[i].offset, dispatches[i].range, true);
++		cmd.end_region();
+ 
+-	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+-	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	}
+ 
+ 	cmd.begin_region("actual-copy");
+ 	for (uint32_t i = 0; i < num_dispatches; i++)
+@@ -4175,7 +4514,7 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+ 	push.fbw = uint32_t(dispfb.FBW);
+ 	push.dbx = uint32_t(dispfb.DBX);
+ 	push.dby = uint32_t(dispfb.DBY);
+-	push.phase = rect.phase_offset;
++	push.phase = rect.phase_offset | rect.valid_extent.height << 16u;
+ 	push.phase_stride = rect.phase_stride;
+ 	cmd.push_constants(&push, 0, sizeof(push));
+ 
+@@ -4303,7 +4642,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 	// We have to scan out tightly packed fields or upscaling breaks.
+ 	if (!force_progressive || priv.extwrite.WRITE ||
+-	    !sampling_rate_x_log2 || !sampling_rate_y_log2 ||
++	    // 2x: a checkerboard of twice the size, see sample_circuit.frag
++	    (!(sampling_rate_x_log2 && sampling_rate_y_log2) && !(sampling_rate_x_log2 == 0 && sampling_rate_y_log2 == 1)) ||
+ 	    force_deinterlace)
+ 	{
+ 		high_resolution_scanout = false;
+@@ -5084,7 +5424,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 			// Is the write-back filtered at all? Probably not, but whatever.
+ 			cmd.set_texture(0, 1, *view, Vulkan::StockSampler::NearestClamp);
+ 			cmd.checkpoint("ext-feedback");
+-			cmd.dispatch((push.resolution.x + 7) / 8, (push.resolution.y + 7) / 8, 1);
++			{ g_pgs_sites[9]++; cmd.dispatch((push.resolution.x + 7) / 8, (push.resolution.y + 7) / 8, 1); }
+ 			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+ 			            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
+index d9acc50..a889433 100644
+--- a/gs/gs_renderer.hpp
++++ b/gs/gs_renderer.hpp
+@@ -4,6 +4,7 @@
+ // SPDX-License-Identifier: LGPL-3.0+
+ 
+ #pragma once
++#include <unordered_map>
+ 
+ #include "gs_registers.hpp"
+ #include "muglm/muglm.hpp"
+@@ -204,6 +205,7 @@ struct RenderPass
+ 	uint32_t label_key;
+ 	uint32_t debug_capture_stride;
+ 
++	bool reads_own_frame = false; // blur: every texture is the frame buffer itself
+ 	bool has_aa1;
+ 	bool has_scanmsk;
+ 	bool allow_blend_demote;
+@@ -299,6 +301,8 @@ public:
+ 	void wait_timeline(uint64_t value);
+ 	// Query current timeline value.
+ 	uint64_t query_timeline();
++	// GPU busy time since the last call (from submit to completion, without the gaps in between).
++	double consume_gpu_busy_ms() { return double(gpu_busy_ns.exchange(0, std::memory_order_relaxed)) * 1e-6; }
+ 
+ 	// Cache management mostly on GPUs that need it.
+ 	void *begin_host_vram_access();
+@@ -339,6 +343,8 @@ private:
+ 	std::thread timeline_thread;
+ 	uint64_t last_submitted_timeline = 0;
+ 	std::atomic<uint64_t> timeline_value;
++	std::atomic<int64_t> gpu_busy_ns{0};
++	std::atomic<int64_t> submit_time_ns[1024] = {}; // by timeline value
+ 	std::condition_variable timeline_cond;
+ 	std::mutex timeline_lock;
+ 
+@@ -537,6 +543,15 @@ private:
+ 
+ 	// Slangmosh
+ 	Shaders<> shaders;
++	Vulkan::Program *buffer_ops_program = nullptr;
++	Vulkan::Program *multi_fill_program = nullptr;
++	bool batched_copy_fills = false;
++	bool copy_hazard_bits_dirty = true;
++	bool copy_batch_overlap = false;
++	uint32_t copy_batch_pages_seen[32] = {};
++	bool compute_buffer_ops = false;
++	void compute_fill(Vulkan::CommandBuffer &cmd, const Vulkan::Buffer &buf, VkDeviceSize offset, VkDeviceSize size, uint32_t value);
++	void compute_copy(Vulkan::CommandBuffer &cmd, const Vulkan::Buffer &dst, VkDeviceSize dst_offset, const Vulkan::Buffer &src, VkDeviceSize src_offset, VkDeviceSize size);
+ 	Vulkan::Program *blit_quad = nullptr;
+ 	Vulkan::Program *sample_quad[2] = {};
+ 	Vulkan::Program *weave_quad = nullptr;
+@@ -554,6 +569,13 @@ private:
+ 	// Small slab allocator basically.
+ 	std::vector<Vulkan::ImageHandle> recycled_image_pool[7][11][11];
+ 	std::vector<Vulkan::ImageHandle> super_sampled_recycled_image_pool[11][11];
++	// Every other size (e.g. 512x448 frames read back as textures), by width, height, levels and layers.
++	std::unordered_map<uint64_t, std::vector<Vulkan::ImageHandle>> odd_recycled_image_pool;
++	size_t odd_recycled_images = 0;
++	static uint64_t odd_image_key(uint32_t width, uint32_t height, uint32_t levels, uint32_t layers)
++	{
++		return uint64_t(width) | uint64_t(height) << 16 | uint64_t(levels) << 32 | uint64_t(layers) << 40;
++	}
+ 	void move_image_handles_to_slab();
+ 	Vulkan::ImageHandle pull_image_handle_from_slab(uint32_t width, uint32_t height, uint32_t levels, uint32_t samples);
+ 	VkDeviceSize total_image_slab_size = 0;
+diff --git a/gs/gs_util.cpp b/gs/gs_util.cpp
+index 4feb3bd..3c55f1e 100644
+--- a/gs/gs_util.cpp
++++ b/gs/gs_util.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ // SPDX-FileCopyrightText: 2024 Arntzen Software AS
+ // SPDX-FileContributor: Hans-Kristian Arntzen
+ // SPDX-FileContributor: Runar Heyer
+@@ -182,7 +183,25 @@ PageRect compute_page_rect(uint32_t base_256, uint32_t x, uint32_t y,
+ 	// Also, do fine-grained tracking for single page rects.
+ 	const bool single_page_rect = rect.page_width == 1 && rect.page_height == 1;
+ 
+-	if (block_offset != 0 || single_page_rect)
++	// Fine-grained tracking for a single column of pages (e.g. strip based post-processing).
++	if (block_offset == 0 && rect.page_width == 1 && rect.page_height > 1)
++	{
++		uint32_t min_bx = x >> layout.block_width_log2;
++		uint32_t max_bx = (width - 1) >> layout.block_width_log2;
++		uint32_t rows = 1u << (layout.page_height_log2 - layout.block_height_log2);
++		uint64_t m = swizzle_block_mask_PS2(0, min_bx, 0, max_bx - min_bx + 1, rows, psm);
++		if ((m >> 32) == 0 && uint32_t(m) != 0)
++			rect.block_mask = uint32_t(m);
++	}
++
++	// max_block_x/y are taken modulo the page; for a rect over several pages they can end below min_block_x/y,
++	// and the unsigned count would underflow into a ~4-billion-block loop (the GS thread hung there on Musashi's
++	// enemy-death effect). Then it straddles: treat it as touching whole pages.
++	const bool block_range_ok = (max_block_x >= (x >> layout.block_width_log2)) &&
++	                            (max_block_y >= (y >> layout.block_height_log2));
++	if (!block_range_ok && block_offset != 0)
++		rect.page_width++;
++	if (block_range_ok && (block_offset != 0 || single_page_rect))
+ 	{
+ 		uint32_t min_block_x = x >> layout.block_width_log2;
+ 		uint32_t min_block_y = y >> layout.block_height_log2;
+@@ -229,6 +248,40 @@ PageRect compute_page_rect(uint32_t base_256, uint32_t x, uint32_t y,
+ 	return rect;
+ }
+ 
++uint32_t compute_page_rects_split(PageRect *out, uint32_t base_256, uint32_t x, uint32_t y,
++                                  uint32_t width, uint32_t height,
++                                  uint32_t row_length_64, uint32_t psm)
++{
++	if (!width || !height)
++		return 0;
++	constexpr uint32_t BlocksPerPage = PageSize / 256;
++	auto layout = get_data_structure(psm);
++	uint32_t pw = 1u << layout.page_width_log2;
++	if (base_256 % BlocksPerPage != 0)
++	{
++		out[0] = compute_page_rect(base_256, x, y, width, height, row_length_64, psm);
++		return 1;
++	}
++
++	uint32_t n = 0;
++	uint32_t x0 = x, x1 = x + width;
++	if ((x0 & (pw - 1)) != 0)
++	{
++		uint32_t end = std::min<uint32_t>(x1, (x0 & ~(pw - 1)) + pw);
++		out[n++] = compute_page_rect(base_256, x0, y, end - x0, height, row_length_64, psm);
++		x0 = end;
++	}
++	uint32_t mid_end = x1 & ~(pw - 1);
++	if (mid_end > x0)
++	{
++		out[n++] = compute_page_rect(base_256, x0, y, mid_end - x0, height, row_length_64, psm);
++		x0 = mid_end;
++	}
++	if (x0 < x1)
++		out[n++] = compute_page_rect(base_256, x0, y, x1 - x0, height, row_length_64, psm);
++	return n;
++}
++
+ using muglm::vec2;
+ using muglm::ivec2;
+ using muglm::ivec3;
+diff --git a/gs/gs_util.hpp b/gs/gs_util.hpp
+index bbab0d3..107aea5 100644
+--- a/gs/gs_util.hpp
++++ b/gs/gs_util.hpp
+@@ -23,6 +23,12 @@ PageRect compute_page_rect(uint32_t base_256, uint32_t x, uint32_t y,
+ 
+ uint32_t psm_word_write_mask(uint32_t psm);
+ 
++// Splits a rect at page-column boundaries so each piece can carry its own block mask.
++// Returns the number of rects written (0-3).
++uint32_t compute_page_rects_split(PageRect *out, uint32_t base_256, uint32_t x, uint32_t y,
++                                  uint32_t width, uint32_t height,
++                                  uint32_t row_length_64, uint32_t psm);
++
+ bool triangle_is_parallelogram_candidate(const VertexPosition *pos, const VertexAttribute *attr,
+                                          const muglm::ivec2 &lo, const muglm::ivec2 &hi, const PRIMBits &prim,
+                                          muglm::ivec3 &parallelogram_order);
+diff --git a/gs/page_tracker.cpp b/gs/page_tracker.cpp
+index 4119859..0f58d8c 100644
+--- a/gs/page_tracker.cpp
++++ b/gs/page_tracker.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ // SPDX-FileCopyrightText: 2024 Arntzen Software AS
+ // SPDX-FileContributor: Hans-Kristian Arntzen
+ // SPDX-FileContributor: Runar Heyer
+@@ -119,8 +121,26 @@ bool PageTracker::page_is_copy_cached_sensitive(const PageRect& rect) const
+ 	return false;
+ }
+ 
++void PageTracker::bump_write_gen(const PageRect &rect)
++{
++	cb.note_vram_write(rect);
++	for (unsigned y = 0; y < rect.page_height; y++)
++		for (unsigned x = 0; x < rect.page_width; x++)
++			page_state[(rect.base_page + y * rect.page_stride + x) & page_state_mask].write_gen++;
++}
++
++bool PageTracker::page_has_pending_fb_access(const PageRect &rect) const
++{
++	for (unsigned y = 0; y < rect.page_height; y++)
++		for (unsigned x = 0; x < rect.page_width; x++)
++			if (page_state[(rect.base_page + y * rect.page_stride + x) & page_state_mask].pending_fb_access_mask != 0)
++				return true;
++	return false;
++}
++
+ void PageTracker::mark_external_write(const PageRect &rect)
+ {
++	bump_write_gen(rect);
+ 	for (unsigned y = 0; y < rect.page_height; y++)
+ 	{
+ 		for (unsigned x = 0; x < rect.page_width; x++)
+@@ -154,6 +174,9 @@ bool PageTracker::texture_may_super_sample(const PageRect &rect) const
+ 
+ void PageTracker::mark_fb_write(const PageRect &rect)
+ {
++	if (cb.has_deferred_palettes())
++		cb.resolve_deferred_palettes(&rect, nullptr);
++	bump_write_gen(rect);
+ 	assert(rect.page_width <= 2048 / 64);
+ 	assert(rect.page_height <= 2048 / 32);
+ 
+@@ -196,6 +219,8 @@ void PageTracker::mark_fb_write(const PageRect &rect)
+ 
+ void PageTracker::mark_fb_read(const PageRect &rect)
+ {
++	if (cb.has_deferred_palettes())
++		cb.resolve_deferred_palettes(&rect, nullptr);
+ 	assert(rect.page_width <= 2048 / 64);
+ 	assert(rect.page_height <= 2048 / 64);
+ 
+@@ -220,6 +245,7 @@ void PageTracker::mark_fb_read(const PageRect &rect)
+ 
+ bool PageTracker::mark_transfer_copy(const PageRect &dst_rect, const PageRect &src_rect)
+ {
++	bump_write_gen(dst_rect);
+ 	auto dst_block = get_block_state(dst_rect);
+ 	auto src_block = get_block_state(src_rect);
+ 
+@@ -326,6 +352,8 @@ bool PageTracker::mark_transfer_copy(const PageRect &dst_rect, const PageRect &s
+ 
+ void PageTracker::mark_texture_read(const PageRect &rect)
+ {
++	if (cb.has_deferred_palettes())
++		cb.resolve_deferred_palettes(&rect, nullptr);
+ 	// Early-out if there cannot possibly be a hazard.
+ 	if ((rect.write_mask & pending_fb_write_mask) == 0)
+ 		return;
+@@ -341,7 +369,16 @@ void PageTracker::mark_texture_read(const PageRect &rect)
+ 	// Strict interpretation of minimal caching.
+ 	// Lots of content forgets TEXFLUSH, insert it automatically if we're trying to read after write.
+ 	if (page_has_fb_write(rect))
++	{
++		static unsigned long hz = 0; hz++;
++		if (getenv("PGS_RP_STATS") && hz >= 3000 && hz < 3040)
++		{
++			fprintf(stderr, "[hz] tex base %u w %u h %u stride %u bmask %08x |", rect.base_page, rect.page_width, rect.page_height, rect.page_stride, rect.block_mask);
++			for (unsigned p = 0; p < 16; p++) if (page_state[p].fb_write_mask) fprintf(stderr, " p%u:%08x", p, page_state[p].fb_write_mask);
++			fprintf(stderr, "\n");
++		}
+ 		flush_render_pass(FlushReason::TextureHazard);
++	}
+ }
+ 
+ void PageTracker::register_cached_clut_clobber(const PageRectCLUT &rect)
+@@ -547,6 +584,9 @@ void PageTracker::clear_fb_pages()
+ 	for (uint32_t page_index : accessed_fb_pages)
+ 	{
+ 		auto &page = page_state[page_index];
++		// Rendering into this page may have happened after the write generation was last bumped.
++		if (page.fb_write_mask != 0)
++			page.write_gen++;
+ 		page.fb_read_mask = 0;
+ 		page.fb_write_mask = 0;
+ 		page.pending_fb_access_mask = 0;
+@@ -620,6 +660,7 @@ void PageTracker::invalidate_fb_write_short_term_references()
+ 
+ void PageTracker::mark_transfer_write(const PageRect &rect)
+ {
++	bump_write_gen(rect);
+ 	bool need_tex_invalidate = false;
+ 
+ 	// There are hazards if there is pending work that is dispatched after or concurrently.
+@@ -700,6 +741,7 @@ bool PageTracker::acquire_host_write(const PageRect &rect, uint64_t max_timeline
+ 
+ void PageTracker::commit_host_write(const PageRect &rect)
+ {
++	bump_write_gen(rect);
+ 	for (unsigned y = 0; y < rect.page_height; y++)
+ 	{
+ 		for (unsigned x = 0; x < rect.page_width; x++)
+@@ -719,6 +761,7 @@ void PageTracker::commit_host_write(const PageRect &rect)
+ 
+ void PageTracker::commit_punchthrough_host_write(const ParallelGS::PageRect &rect)
+ {
++	bump_write_gen(rect);
+ 	for (unsigned y = 0; y < rect.page_height; y++)
+ 	{
+ 		for (unsigned x = 0; x < rect.page_width; x++)
+diff --git a/gs/page_tracker.hpp b/gs/page_tracker.hpp
+index c06fd1d..7fc8491 100644
+--- a/gs/page_tracker.hpp
++++ b/gs/page_tracker.hpp
+@@ -80,6 +80,9 @@ struct PageState
+ 
+ 	uint32_t pending_fb_access_mask = 0;
+ 
++	// Bumped on every write to the page (copies, host writes, FB writes); used to skip redundant uploads.
++	uint32_t write_gen = 0;
++
+ 	// If copy or rendering writes to a block, it might be a masked write. E.g. 24-bit FB and upper 8-bit is sampled from.
+ 	// If there is no overlap, we don't have to invalidate.
+ 	uint32_t texture_cache_needs_invalidate_write_mask = 0;
+@@ -136,6 +139,9 @@ class PageTracker
+ {
+ public:
+ 	explicit PageTracker(GSInterface &cb);
++	void bump_write_gen(const PageRect &rect);
++	uint32_t get_write_gen(uint32_t page) const { return page_state[page & page_state_mask].write_gen; }
++	bool page_has_pending_fb_access(const PageRect &rect) const;
+ 	void set_num_pages(unsigned num_pages);
+ 
+ 	// If renderer flushes itself due to external memory pressure,
+diff --git a/gs/shaders/data_structures.h b/gs/shaders/data_structures.h
+index 62882ab..b7b1972 100644
+--- a/gs/shaders/data_structures.h
++++ b/gs/shaders/data_structures.h
+@@ -106,6 +106,7 @@ struct TexInfo
+ 
+ CONSTEXPR int TEX_INFO_FORCE_SAMPLE_MAPPING = 0x1;
+ CONSTEXPR int TEX_INFO_LONG_TERM_REFERENCE = 0x2;
++CONSTEXPR int TEX_INFO_SWAPPED = 0x4; // a new, larger image; alpha mode in bits 8-15, fixed alpha in bits 16-23
+ 
+ CONSTEXPR int PGS_FB_SWIZZLE_WIDTH_LOG2 = 3;
+ CONSTEXPR int PGS_FB_SWIZZLE_HEIGHT_LOG2 = 3;
+@@ -401,6 +402,10 @@ CONSTEXPR int VARIANT_FLAG_HAS_PRIMITIVE_RANGE_BIT = 1 << 3;
+ CONSTEXPR int VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT = 1 << 4;
+ CONSTEXPR int VARIANT_FLAG_FEEDBACK_DEPTH_BIT = 1 << 5;
+ CONSTEXPR int VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT = 1 << 6;
++// Set when no primitive in the pass uses mipmapping (MXL == 0 and no trilinear); lets the ubershader drop LOD math.
++CONSTEXPR int VARIANT_FLAG_NO_MIPMAP_BIT = 1 << 7;
++// Resolve pending pixels before each primitive that may need it (lower register pressure; good for large blended primitives).
++CONSTEXPR int VARIANT_FLAG_EAGER_RESOLVE_BIT = 1 << 8;
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/gs/shaders/sample_circuit.frag b/gs/shaders/sample_circuit.frag
+index f8acb20..e43eea4 100644
+--- a/gs/shaders/sample_circuit.frag
++++ b/gs/shaders/sample_circuit.frag
+@@ -33,7 +33,7 @@ layout(push_constant) uniform Registers
+     uint fbw;
+     uint dbx;
+     uint dby;
+-    uint phase;
++    uint phase; // and the number of lines in the upper half
+     uint phase_stride;
+ } registers;
+ 
+@@ -95,8 +95,56 @@ bool super_sample_is_valid(uint addr)
+ }
+ #endif
+ 
++// 2x: the two samples of a pixel lie on a checkerboard of twice the width and height, at (0, 0) and (1, 1).
++vec3 checkerboard_sample(ivec2 c)
++{
++    ivec2 last = ivec2(int(registers.fbw) * 128 - 1, int(registers.phase >> 16u) * 2 - 1);
++    // Mirrored at the sides, so that the coordinate stays on the known half of the board.
++    c = mix(c, -c, lessThan(c, ivec2(0)));
++    c = mix(c, 2 * last - c, greaterThan(c, last));
++    uvec2 coord = uvec2(c >> 1) * uvec2(1u, registers.phase_stride) + uvec2(registers.dbx, registers.dby + (registers.phase & 0xffffu));
++#if PROMOTED
++    return sample_vram(coord, 1u + uint(c.x & 1)).rgb;
++#else
++    uint a = swizzle_PS2(coord.x, coord.y, registers.fbp * PGS_BLOCKS_PER_PAGE, registers.fbw, PSM, VRAM_MASK);
++    return sample_vram(a, super_sample_is_valid(a) ? 2u + uint(c.x & 1) : 0u).rgb;
++#endif
++}
++
++vec4 checkerboard(ivec2 c)
++{
++    if (((c.x ^ c.y) & 1) == 0)
++    {
++        // Seams between surfaces hit single samples here and there (dotted lines): nothing smaller than a pixel may
++        // stand out from all the samples around it.
++        const ivec2 around[8] = ivec2[](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1),
++                                        ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
++        vec3 lo = vec3(1.0), hi = vec3(0.0);
++        for (int i = 0; i < 8; i++)
++        {
++            vec3 n = checkerboard_sample(c + around[i]);
++            lo = min(lo, n);
++            hi = max(hi, n);
++        }
++        return vec4(clamp(checkerboard_sample(c), lo, hi), 1.0);
++    }
++    // The other half: between left and right or between up and down, whichever differ less (along an edge).
++    vec3 l = checkerboard_sample(c - ivec2(1, 0)), r = checkerboard_sample(c + ivec2(1, 0));
++    vec3 u = checkerboard_sample(c - ivec2(0, 1)), d = checkerboard_sample(c + ivec2(0, 1));
++    float h = dot(abs(l - r), vec3(1.0)), v = dot(abs(u - d), vec3(1.0));
++    h = h * h + 1e-4;
++    v = v * v + 1e-4;
++    return vec4(((l + r) * v + (u + d) * h) * 0.5 / (h + v), 1.0);
++}
++
+ void main()
+ {
++    if (SUPER_SAMPLES == 2)
++    {
++        FragColor = checkerboard(ivec2(gl_FragCoord.xy));
++        return;
++    }
++
+     uvec2 super_sampled_coord = uvec2(gl_FragCoord.xy);
+     uvec2 single_sampled_coord;
+     if (SUPER_SAMPLES >= 4)
+@@ -106,7 +154,7 @@ void main()
+ 
+     // Is this how full-height interlace is supposed to work? :|
+     uvec2 coord = single_sampled_coord * uvec2(1u, registers.phase_stride) +
+-        uvec2(registers.dbx, registers.dby + registers.phase);
++        uvec2(registers.dbx, registers.dby + (registers.phase & 0xffffu));
+ 
+ #if PROMOTED
+     #define addr coord
+@@ -118,7 +166,6 @@ void main()
+ 
+     if (SUPER_SAMPLES == 1)
+     {
+-        // SUPER_SAMPLES == 2 forces 1 path.
+         FragColor = sample_vram(addr, 0);
+     }
+     else if (SUPER_SAMPLES >= 4)
+diff --git a/gs/shaders/slangmosh.hpp b/gs/shaders/slangmosh.hpp
+index 2572b20..0c46a04 100644
+--- a/gs/shaders/slangmosh.hpp
++++ b/gs/shaders/slangmosh.hpp
+@@ -2,6 +2,10 @@
+ #ifndef SLANGMOSH_GENERATED_ParallelGSH
+ #define SLANGMOSH_GENERATED_ParallelGSH
+ #include <stdint.h>
++#include <vector>
++#include <cstdio>
++#include <cstdlib>
++#include "pgs_extra_spirv.hpp"
+ namespace Vulkan
+ {
+ class Program;
+@@ -19685,7 +19689,26 @@ Shaders<Program, Shader>::Shaders(Device &device, Layout &layout, const Resolver
+ 	layout.unserialize(reflection_bank + 696, 348);
+ 	this->upload[1] = device.request_program(spirv_bank + 10691, 23052, &layout);
+ 	layout.unserialize(reflection_bank + 1044, 348);
+-	this->clut_write = device.request_program(spirv_bank + 16454, 14660, &layout);
++	{
++		static std::vector<uint32_t> clut_override;
++		if (const char *ov_path = getenv("PGS_CLUT_SPV"))
++		{
++			if (FILE *fp = fopen(ov_path, "rb"))
++			{
++				fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
++				clut_override.resize(size_t(n) / 4);
++				if (fread(clut_override.data(), 4, clut_override.size(), fp) != clut_override.size()) clut_override.clear();
++				fclose(fp);
++				fprintf(stderr, "[pgs] clut_write override %s (%zu words)\n", ov_path, clut_override.size());
++			}
++		}
++		if (!clut_override.empty())
++			this->clut_write = device.request_program(clut_override.data(), clut_override.size() * 4, &layout);
++		else if (getenv("PGS_CLUT_SERIAL"))
++			this->clut_write = device.request_program(spirv_bank + 16454, 14660, &layout);
++		else
++			this->clut_write = device.request_program(pgs_spv_clut_write_par, pgs_spv_clut_write_par_size, &layout);
++	}
+ 	layout.unserialize(reflection_bank + 1392, 348);
+ 	this->vram_copy = device.request_program(spirv_bank + 20119, 65036, &layout);
+ 	layout.unserialize(reflection_bank + 1740, 348);
+@@ -19693,7 +19716,26 @@ Shaders<Program, Shader>::Shaders(Device &device, Layout &layout, const Resolver
+ 	layout.unserialize(reflection_bank + 2088, 348);
+ 	this->single_sample_heuristic = device.request_program(spirv_bank + 45268, 13492, &layout);
+ 	layout.unserialize(reflection_bank + 2436, 348);
+-	this->ubershader[0][0] = device.request_program(spirv_bank + 48641, 85380, &layout);
++	{
++		static std::vector<uint32_t> uber_override;
++		if (const char *ov_path = getenv("PGS_UBER_SPV"))
++		{
++			if (FILE *fp = fopen(ov_path, "rb"))
++			{
++				fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
++				uber_override.resize(size_t(n) / 4);
++				if (fread(uber_override.data(), 4, uber_override.size(), fp) != uber_override.size()) uber_override.clear();
++				fclose(fp);
++				fprintf(stderr, "[pgs] ubershader override %s (%zu words)\n", ov_path, uber_override.size());
++			}
++		}
++		if (!uber_override.empty())
++			this->ubershader[0][0] = device.request_program(uber_override.data(), uber_override.size() * 4, &layout);
++		else if (getenv("PGS_UBER_BUILTIN"))
++			this->ubershader[0][0] = device.request_program(spirv_bank + 48641, 85380, &layout);
++		else
++			this->ubershader[0][0] = device.request_program(pgs_spv_ubershader, pgs_spv_ubershader_size, &layout);
++	}
+ 	layout.unserialize(reflection_bank + 2784, 348);
+ 	this->ubershader[1][0] = device.request_program(spirv_bank + 69986, 90448, &layout);
+ 	layout.unserialize(reflection_bank + 3132, 348);
+diff --git a/sandbox/CMakeLists.txt b/sandbox/CMakeLists.txt
+index 9e1949c..75e3465 100644
+--- a/sandbox/CMakeLists.txt
++++ b/sandbox/CMakeLists.txt
+@@ -6,3 +6,6 @@
+ add_granite_offline_tool(parallel-gs-sandbox gs_test.cpp)
+ target_link_libraries(parallel-gs-sandbox PRIVATE parallel-gs parallel-gs-dump)
+ 
++
++add_granite_offline_tool(pgs-replay pgs_replay.cpp)
++target_link_libraries(pgs-replay PRIVATE parallel-gs)

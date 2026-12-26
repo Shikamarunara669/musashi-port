@@ -1,6 +1,14 @@
+#include "runtime/ps2_mtvu.h"
+#include <cstdio>
+#include <cstdlib>
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include "runtime/gs/gs_pgs_bridge.h"
 #include <cstring>
+#include <atomic>
+#include <deque>
+#include <utility>
+#include <vector>
 
 enum VIFCmd : uint8_t
 {
@@ -29,6 +37,12 @@ enum VIFCmd : uint8_t
 namespace
 {
     constexpr uint8_t kGifFmtImage = 2u;
+
+    // Quadwords still owed to a VIF1 DIRECT/DIRECTHL whose data ran past the end of the VIF packet that started it
+    // (one PS2Memory per process, so file scope is enough and keeps ps2_memory.h, and the whole runner, untouched).
+    uint32_t g_vif1PendingDirectQwc = 0u;
+    // Image quadwords owed by an IMAGE tag that ended a complete DIRECT; the following DIRECT payloads carry them.
+    uint32_t g_path2ImageContQwc = 0u;
 
     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
     {
@@ -295,15 +309,64 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
+// PS2X_GIF_TRAP: ring of the last 64 VIF1 inputs, dumped (vif1trap_NN.bin: u32 size, u32 pendingDirectQwc at
+// entry, data...) when the GS bridge's trap fired since the last call.
+extern std::atomic<uint32_t> g_pgsTrapHits, g_pgsBadTagHits;
+namespace
+{
+    void vif1TrapRecord(const uint8_t *data, uint32_t sizeBytes, uint32_t pendingQwc)
+    {
+        static const char *dir = std::getenv("PS2X_GIF_TRAP");
+        if (!dir)
+            return;
+        static std::deque<std::pair<uint32_t, std::vector<uint8_t>>> ring;
+        static uint32_t seenHits = 0, dumps = 0;
+        ring.emplace_back(pendingQwc, std::vector<uint8_t>(data, data + sizeBytes));
+        if (ring.size() > 64u)
+            ring.pop_front();
+        const uint32_t hits = g_pgsBadTagHits.load(std::memory_order_relaxed);
+        if (hits != seenHits && dumps < 6u)
+        {
+            seenHits = hits;
+            char path[600];
+            std::snprintf(path, sizeof(path), "%s/vif1trap_%02u.bin", dir, dumps++);
+            if (FILE *f = std::fopen(path, "wb"))
+            {
+                for (const auto &e : ring)
+                {
+                    const uint32_t hdr[2] = {static_cast<uint32_t>(e.second.size()), e.first};
+                    std::fwrite(hdr, 4, 2, f);
+                    std::fwrite(e.second.data(), 1, e.second.size(), f);
+                }
+                std::fclose(f);
+            }
+        }
+    }
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2MtvuSync();
     if (sizeBytes == 0u)
         return;
+    vif1TrapRecord(data, sizeBytes, g_vif1PendingDirectQwc);
 
     uint32_t pos = 0;
+    static const bool vifTrace = std::getenv("PS2X_UPLOAD_LOG") != nullptr;
+    static uint32_t s_traceCalls = 0u;
+    if (vifTrace && s_traceCalls > 0u)
+    {
+        --s_traceCalls;
+        uint32_t w[8] = {};
+        std::memcpy(w, data, std::min<uint32_t>(sizeBytes, 32u));
+        std::fprintf(stderr, "[viftrace] call size=%u pendImg=%u pendDirect=%u words=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+                     sizeBytes, m_vif1PendingPath2ImageQwc, g_vif1PendingDirectQwc, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
 
     while (pos + 4 <= sizeBytes)
     {
+        if (vifTrace && m_vif1PendingPath2ImageQwc >= 8192u)
+            s_traceCalls = 12u;
         if (m_vif1PendingPath2ImageQwc != 0u)
         {
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
@@ -324,10 +387,44 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             pos += chunkQw * 16u;
             m_vif1PendingPath2ImageQwc -= chunkQw;
-            if (m_vif1PendingPath2ImageQwc == 0u)
+            if (vifTrace && m_vif1PendingPath2ImageQwc == 0u)
+            {
+                uint32_t w[8] = {};
+                if (pos < sizeBytes)
+                    std::memcpy(w, data + pos, std::min<uint32_t>(sizeBytes - pos, 32u));
+                std::fprintf(stderr, "[viftrace] image done at pos=%u of %u, next words=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             pos, sizeBytes, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            }
+            g_vif1PendingDirectQwc -= std::min(g_vif1PendingDirectQwc, chunkQw);
+            if (m_vif1PendingPath2ImageQwc == 0u && g_vif1PendingDirectQwc == 0u)
             {
                 m_vif1PendingPath2DirectHl = false;
             }
+            continue;
+        }
+        if (g_vif1PendingDirectQwc != 0u)
+        {
+            // The rest of a DIRECT that ran past its packet: more GIF tags (e.g. the second IMAGE tag of a
+            // texture bigger than one tag's 32767 quadwords), not VIF codes.
+            const uint32_t availableQw = (sizeBytes - pos) / 16u;
+            if (availableQw == 0u)
+                break;
+            const uint32_t chunkQw = std::min<uint32_t>(g_vif1PendingDirectQwc, availableQw);
+            const bool directHl = m_vif1PendingPath2DirectHl;
+            submitGifPacket(GifPathId::Path2, data + pos, chunkQw * 16u, true, directHl);
+            // paraLLEl-GS keeps each path's GIF state between packets: no synthetic IMAGE tags for it.
+            const uint32_t pendingImageQw = GSPgs::Active() ? 0u : pendingGifImageQwc(data + pos, chunkQw * 16u);
+            g_vif1PendingDirectQwc -= chunkQw;
+            if (pendingImageQw != 0u)
+            {
+                m_vif1PendingPath2ImageQwc = pendingImageQw;
+                m_vif1PendingPath2DirectHl = directHl;
+            }
+            else if (g_vif1PendingDirectQwc == 0u)
+            {
+                m_vif1PendingPath2DirectHl = false;
+            }
+            pos += chunkQw * 16u;
             continue;
         }
 
@@ -492,19 +589,61 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 qwCount = 65536;
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             const bool truncated = qwCount > availableQw;
+            const uint32_t requestedQw = qwCount;
             if (qwCount > availableQw)
                 qwCount = availableQw;
+            g_vif1PendingDirectQwc = truncated ? requestedQw - qwCount : 0u;
+            if (truncated)
+                m_vif1PendingPath2DirectHl = (opcode == VIF_DIRECTHL);
 
             if (qwCount > 0)
             {
                 const bool directHl = (opcode == VIF_DIRECTHL);
-                submitGifPacket(GifPathId::Path2, data + pos, qwCount * 16, true, directHl);
-
-                const uint32_t pendingImageQw = pendingGifImageQwc(data + pos, qwCount * 16u);
-                if (pendingImageQw != 0u)
+                uint32_t usedQw = 0u;
+                if (g_path2ImageContQwc != 0u && !GSPgs::Active())
                 {
-                    m_vif1PendingPath2ImageQwc = pendingImageQw;
-                    m_vif1PendingPath2DirectHl = directHl;
+                    // An earlier complete DIRECT carried an IMAGE tag whose data comes in this and later DIRECTs
+                    // (Musashi's title texture: DIRECTHL 1 with the tag, then the pixels). Give the GS that data under
+                    // its own IMAGE tag; anything after it in this DIRECT starts a new GIF tag.
+                    const uint32_t chunkQw = std::min<uint32_t>(g_path2ImageContQwc, qwCount);
+                    std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
+                    const uint64_t imageTag = static_cast<uint64_t>(chunkQw & 0x7FFFu) |
+                                              ((g_path2ImageContQwc == chunkQw) ? (1ull << 15) : 0ull) |
+                                              (static_cast<uint64_t>(kGifFmtImage) << 58);
+                    std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
+                    std::memcpy(imagePacket.data() + 16u, data + pos, static_cast<size_t>(chunkQw) * 16u);
+                    submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, directHl);
+                    g_path2ImageContQwc -= chunkQw;
+                    usedQw = chunkQw;
+                    if (truncated && g_path2ImageContQwc != 0u)
+                    {
+                        // The rest of this DIRECT arrives in the next VIF packet: the old raw-data path takes it.
+                        m_vif1PendingPath2ImageQwc = g_path2ImageContQwc;
+                        m_vif1PendingPath2DirectHl = directHl;
+                        g_path2ImageContQwc = 0u;
+                    }
+                }
+                if (usedQw < qwCount)
+                {
+                    const uint8_t *rest = data + pos + usedQw * 16u;
+                    const uint32_t restBytes = (qwCount - usedQw) * 16u;
+                    submitGifPacket(GifPathId::Path2, rest, restBytes, true, directHl);
+                    // Under paraLLEl-GS an IMAGE tag left open continues in the next packet by itself; a synthetic
+                    // tag here would be read as one extra quadword of pixels and desynchronise PATH2 (the GIF
+                    // garbage after Musashi's enemy-death effect).
+                    const uint32_t pendingImageQw = GSPgs::Active() ? 0u : pendingGifImageQwc(rest, restBytes);
+                    if (pendingImageQw != 0u)
+                    {
+                        if (truncated)
+                        {
+                            m_vif1PendingPath2ImageQwc = pendingImageQw;
+                            m_vif1PendingPath2DirectHl = directHl;
+                        }
+                        else
+                        {
+                            g_path2ImageContQwc = pendingImageQw;
+                        }
+                    }
                 }
             }
 
@@ -572,7 +711,56 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            // Fast path for the common case (no write mask, no row add/accumulate, CL == WL so every write has a
+            // source vector and destinations are contiguous, 32/16/8-bit components): the same values as the
+            // general loop below, without its per-component mask bookkeeping (~9% of the game thread in 3D).
+            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && !maskEnable && (vif1_regs.mode & 3u) == 0u &&
+                cl == wl && vl <= 2u && components >= 1 && components <= 4)
+            {
+                const uint8_t *src = data + pos;
+                const uint32_t comps = static_cast<uint32_t>(components);
+                for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
+                {
+                    uint8_t *dst = m_vu1Data + ((vuAddr + i) & 0x3FFu) * 16u;
+                    uint32_t v[4];
+                    std::memcpy(v, dst, 16u);
+                    if (vl == 0u)
+                    {
+                        if (comps == 4u)
+                        {
+                            std::memcpy(dst, src, 16u);
+                            continue;
+                        }
+                        if (comps == 1u)
+                        {
+                            std::memcpy(&v[0], src, 4u);
+                            v[1] = v[2] = v[3] = v[0];
+                        }
+                        else
+                            std::memcpy(v, src, comps * 4u);
+                    }
+                    else if (vl == 1u)
+                    {
+                        for (uint32_t c = 0; c < comps; ++c)
+                        {
+                            uint16_t raw;
+                            std::memcpy(&raw, src + c * 2u, 2u);
+                            v[c] = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                        }
+                        if (comps == 1u)
+                            v[1] = v[2] = v[3] = v[0];
+                    }
+                    else
+                    {
+                        for (uint32_t c = 0; c < comps; ++c)
+                            v[c] = zeroExtend ? src[c] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(src[c])));
+                        if (comps == 1u)
+                            v[1] = v[2] = v[3] = v[0];
+                    }
+                    std::memcpy(dst, v, 16u);
+                }
+            }
+            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;

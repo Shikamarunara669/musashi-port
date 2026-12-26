@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_map>
 #include <variant>
+#include <string>
 #include <vector>
 
 // This exception is the EE equivalent of a longjmp to the dispatcher.  It is
@@ -226,6 +227,7 @@ struct EeKernelSnapshot
     std::vector<EeThreadSnapshot> threads;
     std::vector<EeSemaphoreSnapshot> semaphores;
     std::vector<EeEventFlagSnapshot> eventFlags;
+    std::string invocationDump;
 };
 
 enum class EeEventType : uint8_t
@@ -285,6 +287,8 @@ public:
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     // Advances EE time and runs the IOP up to it immediately.
     void accountCycles(uint32_t cycles) noexcept;
+    // Advances only EE time (timers, vblank deadlines): used after the IOP already ran those cycles itself.
+    void advanceEeCyclesOnly(uint64_t eeCycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -434,6 +438,8 @@ private:
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
     uint64_t m_iopPendingEeCycles = 0;
+    // EE cycles not yet handed to the EE timers/IPU: advanced in batches (each call costs divisions per timer).
+    uint64_t m_timerPendingEeCycles = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};

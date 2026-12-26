@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstdio>
 #include "Common.h"
 #include "System.h"
 
@@ -486,6 +488,7 @@ namespace ps2_syscalls
 
         uint32_t sp = currentSp;
         uint32_t initialStack = 0u;
+        uint32_t autoStackBase = 0u;
         const uint32_t stackSize = stackSizeSigned > 0
                                        ? static_cast<uint32_t>(stackSizeSigned)
                                        : 0u;
@@ -493,15 +496,16 @@ namespace ps2_syscalls
         {
             if (stackSizeSigned > 0)
             {
+                // stack = -1: the kernel carves the stack from the top of RAM, [RAM - size, RAM). Like an explicit
+                // stack (stack + size) the returned $sp is the TOP of that region, not its base. Musashi hard-codes
+                // its heap end to 0x1FC0000 (= RAM - 0x40000), so returning the base put the stack on top of the
+                // heap tail and a saved $ra got overwritten (thread exit at pc=0).
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
                 if (requestedSize < PS2_RAM_SIZE)
                 {
-                    sp = PS2_RAM_SIZE - requestedSize;
+                    autoStackBase = PS2_RAM_SIZE - requestedSize;
                 }
-                else
-                {
-                    sp = PS2_RAM_SIZE;
-                }
+                sp = PS2_RAM_SIZE;
             }
             else
             {
@@ -523,7 +527,7 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            initialStack = autoStackBase != 0u ? autoStackBase : sp;
         }
         else if (stack != 0u)
         {
@@ -540,6 +544,13 @@ namespace ps2_syscalls
         setReturnU32(ctx, sp);
     }
 
+    // The heap range the game itself may use (SetupHeap .. EndOfHeap). When the game asks for "the rest of RAM"
+    // (size -1), the top of that range is kept for the runtime's own guest allocations (GS packets, SIF packets,
+    // MPEG callback data, thread stacks...). Without this split those allocations land in the middle of the game's
+    // own heap (Musashi: a 32 KB GS packet zeroed live objects), because the game's allocator hands out memory from
+    // the same range.
+    static uint32_t g_gameHeapLimit = 0u;
+
     // 0x3D SetupHeap: returns heap base/start pointer
     void SetupHeap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -550,6 +561,7 @@ namespace ps2_syscalls
 
         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        static constexpr uint32_t kRuntimeReserve = 0x00600000u; // 6 MB at the top for the runtime's allocations
         uint32_t heapLimit = kDefaultGuestHeapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
@@ -563,21 +575,37 @@ namespace ps2_syscalls
             heapLimit = kDefaultGuestHeapEnd;
         }
 
+        uint32_t gameLimit = heapLimit;
+        uint32_t runtimeBase = heapBase;
+        const char *reserveEnv = std::getenv("PS2X_HEAP_RESERVE");
+        const bool reserveOff = (reserveEnv != nullptr && reserveEnv[0] == '0');
+        if (!reserveOff && (heapSize == 0u || heapSize == 0xFFFFFFFFu) &&
+            heapLimit > heapBase && (heapLimit - heapBase) > (2u * kRuntimeReserve))
+        {
+            gameLimit = (heapLimit - kRuntimeReserve) & ~0xFu;
+            runtimeBase = gameLimit;
+        }
+        g_gameHeapLimit = (gameLimit != heapLimit) ? gameLimit : 0u;
+
         if (runtime)
         {
-            runtime->configureGuestHeap(heapBase, heapLimit);
+            runtime->configureGuestHeap(runtimeBase, heapLimit);
 
             PS2_IF_AGRESSIVE_LOGS({
                 std::cerr << "[SetupHeap]"
                           << " base=0x" << std::hex << heapBaseRaw
                           << " alignedBase=0x" << heapBase
                           << " size=0x" << heapSize
+                          << " gameLimit=0x" << gameLimit
                           << " runtimeBase=0x" << runtime->guestHeapBase()
                           << " runtimeEnd=0x" << runtime->guestHeapEnd()
                           << std::dec << std::endl;
             });
+            if (std::getenv("PS2X_PERF_LOG") != nullptr)
+                std::fprintf(stderr, "[SetupHeap] game heap 0x%x..0x%x, runtime heap 0x%x..0x%x\n", heapBase, gameLimit,
+                             runtime->guestHeapBase(), runtime->guestHeapLimit());
 
-            setReturnU32(ctx, runtime->guestHeapBase());
+            setReturnU32(ctx, (runtimeBase == heapBase) ? runtime->guestHeapBase() : heapBase);
             return;
         }
 
@@ -591,9 +619,13 @@ namespace ps2_syscalls
 
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
 
-        const uint32_t ret = runtime
-                                 ? runtime->guestHeapLimit()
-                                 : kDefaultGuestHeapEnd;
+        uint32_t ret = runtime
+                           ? runtime->guestHeapLimit()
+                           : kDefaultGuestHeapEnd;
+        if (g_gameHeapLimit != 0u)
+        {
+            ret = g_gameHeapLimit;
+        }
 
         setReturnU32(ctx, ret);
     }

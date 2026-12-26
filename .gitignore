@@ -23,3 +23,26 @@ android/app/.cxx/
 android/local.properties
 android/.gradle/ 
 .idea/
+# Never commit anything that comes from the game: disc, program, saves, textures, generated code, recordings.
+*.iso
+*.irx
+*.pak
+*.dds
+SLUS_*
+!SLUS-*.toml
+/musashi/disc/
+/musashi/output/
+/musashi/bot/
+/musashi/backups/
+/musashi/saves/
+mc0/
+mc1/
+textures/
+ps2xRuntime/src/dlls/
+ps2xRuntime/src/lib/vu/vu0c_*.inc
+ps2xRuntime/src/lib/vu/vu1c_*.inc
+ps2xRuntime/third_party/parallel-gs/
+ps2x_settings.ini
+ps2x_vk_cache.bin
+*.bin
+*.raw

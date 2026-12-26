@@ -26,6 +26,9 @@ public:
     // Returns the frames produced.
     size_t pop(int16_t *out, size_t frames);
 
+    // Consumer side, no resampling or prebuffer logic: up to `maxFrames` queued frames, returns how many.
+    size_t popRaw(int16_t *out, size_t maxFrames);
+
     [[nodiscard]] size_t available() const noexcept;
     [[nodiscard]] uint64_t underruns() const noexcept { return m_underruns.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t latencyDroppedFrames() const noexcept { return m_latencyDroppedFrames.load(std::memory_order_relaxed); }

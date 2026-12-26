@@ -1,0 +1,593 @@
+#version 450
+// ---- GS rasterizer on the GPU (Vulkan compute): a port of GSCpuBackend's per-pixel pipeline ----
+// Source of gs_vk_shaders.inc (run make_vk_shaders.py after editing); keep in step with gs_vk_raster.cpp
+// and gs_gpu_pack.inc (struct GpuPrim).
+// One thread per pixel walks its tile's primitives in submission order, so every pixel sees the
+// same sequence of writes as the CPU rasterizer and no two threads touch the same target pixel.
+
+#define GS_TILE 8u
+
+struct GpuPrim
+{
+    uint kind;
+    uint flags;
+    int bx0, by0, bx1, by1;
+    int ux0, uy0;
+    float spriteW, spriteH;
+    float u0f, v0f, u1f, v1f;
+    float fx2, fy2, A0, B0, A1, B1, winding, invAbsDenom;
+    float vr[3], vg[3], vb[3], va[3], vfog[3];
+    float vs[3], vt[3], vq[3], vu[3], vv[3];
+    float zhi[3], zlo[3];
+    uint flatRGBA;
+    uint flatFog;
+    uint flatZ;
+    uint fbp, fbw, fpsm, zbp, zpsm, fbmsk;
+    int scx0, scx1, scy0, scy1;
+    uint test;
+    uint ztestMethod;
+    uint blend;
+    uint fogColor;
+    uint tfx;
+    uint tbp0, tbw, tpsm, texW, texH;
+    uint wrap;
+    uint minU, maxU, minV, maxV;
+    uint texa;
+    int clutOffset;
+    uint pad0, pad1;
+};
+
+const uint F_IIP = 1u, F_TME = 2u, F_FST = 4u, F_FGE = 8u, F_ABE = 16u, F_PABE = 32u, F_LINEAR = 64u,
+           F_ZMASK = 128u, F_FBA = 256u, F_TCC = 512u, F_DATE_READ = 1024u, F_FB16 = 2048u;
+
+// Descriptor set 0 (one layout for every pipeline, see gs_vk_raster.cpp).
+layout(std430, set = 0, binding = 0) buffer VramBuf { uint vram[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PrimBuf { GpuPrim prims[]; };
+// Per-batch words (tile starts, tile primitive lists, palettes, tile list; upload values), sections located by
+// the push constants.
+layout(std430, set = 0, binding = 2) readonly buffer WordBuf { uint words[]; };
+layout(std430, set = 0, binding = 6) readonly buffer TexBuf { uint texmem[]; };
+
+layout(push_constant) uniform Params
+{
+    uint tileX0, tileY0, tilesX, tilesY, mode;
+    uint offStart, offTilePrims, offCluts, offTileList;
+} params;
+#define CLUT(i) words[params.offCluts + (i)]
+
+const uint BlockTableC32[32] = uint[](0,1,4,5,16,17,20,21,2,3,6,7,18,19,22,23,8,9,12,13,24,25,28,29,10,11,14,15,26,27,30,31);
+const uint BlockTableZ32[32] = uint[](24,25,28,29,8,9,12,13,26,27,30,31,10,11,14,15,16,17,20,21,0,1,4,5,18,19,22,23,2,3,6,7);
+const uint BlockTableC16[32] = uint[](0,2,8,10,1,3,9,11,4,6,12,14,5,7,13,15,16,18,24,26,17,19,25,27,20,22,28,30,21,23,29,31);
+const uint BlockTableC16S[32] = uint[](0,2,16,18,1,3,17,19,8,10,24,26,9,11,25,27,4,6,20,22,5,7,21,23,12,14,28,30,13,15,29,31);
+const uint BlockTableZ16[32] = uint[](24,26,16,18,25,27,17,19,28,30,20,22,29,31,21,23,8,10,0,2,9,11,1,3,12,14,4,6,13,15,5,7);
+const uint BlockTableZ16S[32] = uint[](24,26,8,10,25,27,9,11,16,18,0,2,17,19,1,3,28,30,12,14,29,31,13,15,20,22,4,6,21,23,5,7);
+const uint BlockTableP8[32] = uint[](0,1,4,5,16,17,20,21,2,3,6,7,18,19,22,23,8,9,12,13,24,25,28,29,10,11,14,15,26,27,30,31);
+const uint BlockTableP4[32] = uint[](0,2,8,10,1,3,9,11,4,6,12,14,5,7,13,15,16,18,24,26,17,19,25,27,20,22,28,30,21,23,29,31);
+const uint ColumnTable32[64] = uint[](0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15,16,17,20,21,24,25,28,29,18,19,22,23,26,27,30,31,32,33,36,37,40,41,44,45,34,35,38,39,42,43,46,47,48,49,52,53,56,57,60,61,50,51,54,55,58,59,62,63);
+const uint ColumnTable16[128] = uint[](0,2,8,10,16,18,24,26,1,3,9,11,17,19,25,27,4,6,12,14,20,22,28,30,5,7,13,15,21,23,29,31,32,34,40,42,48,50,56,58,33,35,41,43,49,51,57,59,36,38,44,46,52,54,60,62,37,39,45,47,53,55,61,63,64,66,72,74,80,82,88,90,65,67,73,75,81,83,89,91,68,70,76,78,84,86,92,94,69,71,77,79,85,87,93,95,96,98,104,106,112,114,120,122,97,99,105,107,113,115,121,123,100,102,108,110,116,118,124,126,101,103,109,111,117,119,125,127);
+const uint ColumnTable8[256] = uint[](0,4,16,20,32,36,48,52,2,6,18,22,34,38,50,54,8,12,24,28,40,44,56,60,10,14,26,30,42,46,58,62,33,37,49,53,1,5,17,21,35,39,51,55,3,7,19,23,41,45,57,61,9,13,25,29,43,47,59,63,11,15,27,31,96,100,112,116,64,68,80,84,98,102,114,118,66,70,82,86,104,108,120,124,72,76,88,92,106,110,122,126,74,78,90,94,65,69,81,85,97,101,113,117,67,71,83,87,99,103,115,119,73,77,89,93,105,109,121,125,75,79,91,95,107,111,123,127,128,132,144,148,160,164,176,180,130,134,146,150,162,166,178,182,136,140,152,156,168,172,184,188,138,142,154,158,170,174,186,190,161,165,177,181,129,133,145,149,163,167,179,183,131,135,147,151,169,173,185,189,137,141,153,157,171,175,187,191,139,143,155,159,224,228,240,244,192,196,208,212,226,230,242,246,194,198,210,214,232,236,248,252,200,204,216,220,234,238,250,254,202,206,218,222,193,197,209,213,225,229,241,245,195,199,211,215,227,231,243,247,201,205,217,221,233,237,249,253,203,207,219,223,235,239,251,255);
+const uint ColumnTable4[512] = uint[](0,8,32,40,64,72,96,104,2,10,34,42,66,74,98,106,4,12,36,44,68,76,100,108,6,14,38,46,70,78,102,110,16,24,48,56,80,88,112,120,18,26,50,58,82,90,114,122,20,28,52,60,84,92,116,124,22,30,54,62,86,94,118,126,65,73,97,105,1,9,33,41,67,75,99,107,3,11,35,43,69,77,101,109,5,13,37,45,71,79,103,111,7,15,39,47,81,89,113,121,17,25,49,57,83,91,115,123,19,27,51,59,85,93,117,125,21,29,53,61,87,95,119,127,23,31,55,63,192,200,224,232,128,136,160,168,194,202,226,234,130,138,162,170,196,204,228,236,132,140,164,172,198,206,230,238,134,142,166,174,208,216,240,248,144,152,176,184,210,218,242,250,146,154,178,186,212,220,244,252,148,156,180,188,214,222,246,254,150,158,182,190,129,137,161,169,193,201,225,233,131,139,163,171,195,203,227,235,133,141,165,173,197,205,229,237,135,143,167,175,199,207,231,239,145,153,177,185,209,217,241,249,147,155,179,187,211,219,243,251,149,157,181,189,213,221,245,253,151,159,183,191,215,223,247,255,256,264,288,296,320,328,352,360,258,266,290,298,322,330,354,362,260,268,292,300,324,332,356,364,262,270,294,302,326,334,358,366,272,280,304,312,336,344,368,376,274,282,306,314,338,346,370,378,276,284,308,316,340,348,372,380,278,286,310,318,342,350,374,382,321,329,353,361,257,265,289,297,323,331,355,363,259,267,291,299,325,333,357,365,261,269,293,301,327,335,359,367,263,271,295,303,337,345,369,377,273,281,305,313,339,347,371,379,275,283,307,315,341,349,373,381,277,285,309,317,343,351,375,383,279,287,311,319,448,456,480,488,384,392,416,424,450,458,482,490,386,394,418,426,452,460,484,492,388,396,420,428,454,462,486,494,390,398,422,430,464,472,496,504,400,408,432,440,466,474,498,506,402,410,434,442,468,476,500,508,404,412,436,444,470,478,502,510,406,414,438,446,385,393,417,425,449,457,481,489,387,395,419,427,451,459,483,491,389,397,421,429,453,461,485,493,391,399,423,431,455,463,487,495,401,409,433,441,465,473,497,505,403,411,435,443,467,475,499,507,405,413,437,445,469,477,501,509,407,415,439,447,471,479,503,511);
+
+#define GS_ADDR(PW, PH, CW, CH, BW_, BH_, BT, CT, UB, BO, PB)                                          \
+    {                                                                                                \
+        uint page = bp / 32u + (y / PH) * ((bw * 64u) / PW) + x / PW;                                \
+        uint yy = y % PH, xx = x % PW;                                                               \
+        uint pix = page * (PW * PH) + ((bp % 32u) + BT[((yy / CH) % BH_) * BW_ + (xx / CW) % BW_]) * (CW * CH) + \
+                   CT[(yy % CH) * CW + xx % CW];                                                     \
+        uint bits = pix * UB + BO;                                                                   \
+        shift = bits % 8u;                                                                           \
+        return (bits / 8u) & (0x400000u - PB);                                                       \
+    }
+
+uint gsByteAddr(uint psm, uint bp, uint bw, uint x, uint y, out uint shift)
+{
+    switch (psm)
+    {
+    case 0x00u: GS_ADDR(64u, 32u, 8u, 8u, 8u, 4u, BlockTableC32, ColumnTable32, 32u, 0u, 4u)
+    case 0x01u: GS_ADDR(64u, 32u, 8u, 8u, 8u, 4u, BlockTableC32, ColumnTable32, 32u, 0u, 4u)
+    case 0x1Bu: GS_ADDR(64u, 32u, 8u, 8u, 8u, 4u, BlockTableC32, ColumnTable32, 32u, 24u, 1u)
+    case 0x24u: GS_ADDR(64u, 32u, 8u, 8u, 8u, 4u, BlockTableC32, ColumnTable32, 32u, 24u, 1u)
+    case 0x2Cu: GS_ADDR(64u, 32u, 8u, 8u, 8u, 4u, BlockTableC32, ColumnTable32, 32u, 28u, 1u)
+    case 0x30u: GS_ADDR(64u, 32u, 8u, 8u, 8u, 4u, BlockTableZ32, ColumnTable32, 32u, 0u, 4u)
+    case 0x31u: GS_ADDR(64u, 32u, 8u, 8u, 8u, 4u, BlockTableZ32, ColumnTable32, 32u, 0u, 4u)
+    case 0x02u: GS_ADDR(64u, 64u, 16u, 8u, 4u, 8u, BlockTableC16, ColumnTable16, 16u, 0u, 2u)
+    case 0x0Au: GS_ADDR(64u, 64u, 16u, 8u, 4u, 8u, BlockTableC16S, ColumnTable16, 16u, 0u, 2u)
+    case 0x32u: GS_ADDR(64u, 64u, 16u, 8u, 4u, 8u, BlockTableZ16, ColumnTable16, 16u, 0u, 2u)
+    case 0x3Au: GS_ADDR(64u, 64u, 16u, 8u, 4u, 8u, BlockTableZ16S, ColumnTable16, 16u, 0u, 2u)
+    case 0x13u: GS_ADDR(128u, 64u, 16u, 16u, 8u, 4u, BlockTableP8, ColumnTable8, 8u, 0u, 1u)
+    case 0x14u: GS_ADDR(128u, 128u, 32u, 16u, 4u, 8u, BlockTableP4, ColumnTable4, 4u, 0u, 1u)
+    default:
+        shift = 0u;
+        return 0xFFFFFFFFu;
+    }
+}
+
+// VRAM is addressed in bytes, stored as 32-bit words.
+uint rd32(uint off) { return vram[off >> 2u]; }
+uint rd16(uint off) { return (vram[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu; }
+uint tx32(uint off) { return texmem[off >> 2u]; }
+uint tx16(uint off) { return (texmem[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu; }
+uint tx8(uint off) { return (texmem[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
+
+// PixelStorageTraits::Read for a texture fetch (ReadTexture); textures come from binding 6.
+uint readTexel(uint psm, uint bp, uint bw, uint x, uint y)
+{
+    uint shift;
+    uint off = gsByteAddr(psm, bp, bw, x, y, shift);
+    switch (psm)
+    {
+    case 0x00u: case 0x30u: return tx32(off);
+    case 0x01u: case 0x31u: return tx32(off) & 0x00FFFFFFu;
+    case 0x02u: case 0x0Au: case 0x32u: case 0x3Au: return tx16(off);
+    case 0x13u: case 0x1Bu: return tx8(off);
+    case 0x14u: case 0x24u: case 0x2Cu: return (tx8(off) >> shift) & 0x0Fu;
+    default: return 0u;
+    }
+}
+
+uint readTarget(uint psm, uint off)
+{
+    switch (psm)
+    {
+    case 0x01u: case 0x31u: return rd32(off) & 0x00FFFFFFu;
+    case 0x02u: case 0x0Au: case 0x32u: case 0x3Au: return rd16(off);
+    default: return rd32(off);
+    }
+}
+
+// The other half of a 16-bit target's word can belong to a pixel another thread draws: merge atomically.
+void writeTarget(uint psm, uint off, uint value)
+{
+    switch (psm)
+    {
+    case 0x01u: case 0x31u:
+        vram[off >> 2u] = (vram[off >> 2u] & 0xFF000000u) | (value & 0x00FFFFFFu);
+        break;
+    case 0x02u: case 0x0Au: case 0x32u: case 0x3Au:
+    {
+        uint sh = (off & 2u) * 8u;
+        atomicAnd(vram[off >> 2u], ~(0xFFFFu << sh));
+        atomicOr(vram[off >> 2u], (value & 0xFFFFu) << sh);
+        break;
+    }
+    default:
+        vram[off >> 2u] = value;
+        break;
+    }
+}
+
+float roundAway(float v) { return v < 0.0 ? -floor(-v + 0.5) : floor(v + 0.5); }
+
+uint gPrim; // the primitive being drawn
+#define p prims[gPrim]
+
+// Specialization constants (gs_vk_raster.cpp): SC_ON = 1 when every primitive of the batch shares the
+// fields below, which then become compile-time constants of the pipeline.
+layout(constant_id = 0) const uint SC_ON = 0u;
+layout(constant_id = 1) const uint SC_KIND = 0u;
+layout(constant_id = 2) const uint SC_FLAGS = 0u;
+layout(constant_id = 3) const uint SC_FPSM = 0u;
+layout(constant_id = 4) const uint SC_ZPSM = 0u;
+layout(constant_id = 5) const uint SC_TPSM = 0u;
+layout(constant_id = 6) const uint SC_TFX = 0u;
+layout(constant_id = 7) const uint SC_ZTM = 0u;
+#define PF_KIND (SC_ON != 0u ? SC_KIND : p.kind)
+#define PF_FLAGS (SC_ON != 0u ? SC_FLAGS : p.flags)
+#define PF_FPSM (SC_ON != 0u ? SC_FPSM : p.fpsm)
+#define PF_ZPSM (SC_ON != 0u ? SC_ZPSM : p.zpsm)
+#define PF_TPSM (SC_ON != 0u ? SC_TPSM : p.tpsm)
+#define PF_TFX (SC_ON != 0u ? SC_TFX : p.tfx)
+#define PF_ZTM (SC_ON != 0u ? SC_ZTM : p.ztestMethod)
+
+// ---------------- helpers (gs_cpu_backend.cpp) ----------------
+
+int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+uint clampU8(int v) { return uint(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+float fabsQ(float q) { return (abs(q) > 1.0e-8f) ? q : 1.0f; }
+
+uint rgba5551To8888(uint c)
+{
+    return (((c >> 0) & 0x1Fu) << 3) | ((((c >> 5) & 0x1Fu) << 3) << 8) | ((((c >> 10) & 0x1Fu) << 3) << 16) |
+           ((((c >> 15) & 0x1u) << 7) << 24);
+}
+
+uint rgba8888To5551(uint c)
+{
+    return (((c >> 0) & 0xFFu) >> 3) | ((((c >> 8) & 0xFFu) >> 3) << 5) | ((((c >> 16) & 0xFFu) >> 3) << 10) |
+           ((((c >> 24) & 0xFFu) >> 7) << 15);
+}
+
+uint applyTexa(uint texa, uint psm, uint texel)
+{
+    if (psm == 0x00u)
+        return texel;
+    uint r = texel & 0xFFu, g = (texel >> 8) & 0xFFu, b = (texel >> 16) & 0xFFu;
+    bool rgbZero = r == 0u && g == 0u && b == 0u;
+    uint a = (texel >> 24) & 0xFFu;
+    uint ta0 = texa & 0xFFu, ta1 = (texa >> 8) & 0xFFu;
+    bool aem = ((texa >> 16) & 1u) != 0u;
+    if (psm == 0x01u)
+        a = (aem && rgbZero) ? 0u : ta0;
+    else if (psm == 0x02u || psm == 0x0Au)
+        a = (a & 0x80u) != 0u ? ta1 : ((aem && rgbZero) ? 0u : ta0);
+    return (texel & 0x00FFFFFFu) | (a << 24);
+}
+
+int wrapCoord(int c, int size, uint mode, uint rmin, uint rmax)
+{
+    switch (mode & 3u)
+    {
+    case 0u: return int(uint(c) & uint(size - 1));
+    case 1u: return clampInt(c, 0, size - 1);
+    case 2u: return min(max(c, int(rmin)), int(rmax));
+    default: return int((uint(c) & rmin) | rmax);
+    }
+}
+
+struct Axis
+{
+    int c0;
+    int c1;
+    float frac;
+};
+
+Axis prepareAxis(float coordinate, int size, uint mode, uint rmin, uint rmax, bool linear)
+{
+    Axis a;
+    a.c1 = 0;
+    a.frac = 0.0f;
+    if (!linear)
+    {
+        a.c0 = wrapCoord(int(coordinate), size, mode, rmin, rmax);
+        return a;
+    }
+    float smp = coordinate - 0.5f;
+    int c0 = int(floor(smp));
+    a.frac = smp - float(c0);
+    a.c0 = wrapCoord(c0, size, mode, rmin, rmax);
+    a.c1 = wrapCoord(c0 + 1, size, mode, rmin, rmax);
+    return a;
+}
+
+uint convertTexel(uint raw)
+{
+    if (p.clutOffset >= 0)
+        return CLUT(uint(p.clutOffset) + (raw & 0xFFu));
+    switch (PF_TPSM)
+    {
+    case 0x00u: case 0x30u: case 0x01u: case 0x31u:
+        return applyTexa(p.texa, PF_TPSM, raw);
+    case 0x02u: case 0x0Au: case 0x32u: case 0x3Au:
+        return applyTexa(p.texa, PF_TPSM, rgba5551To8888(raw));
+    default:
+        return 0xFFFF00FFu;
+    }
+}
+
+uint lerpTexels(uint c00, uint c10, uint c01, uint c11, float fx, float fy)
+{
+    uint res = 0u;
+    for (uint s = 0u; s < 32u; s += 8u)
+    {
+        float f00 = float((c00 >> s) & 0xFFu), f10 = float((c10 >> s) & 0xFFu);
+        float f01 = float((c01 >> s) & 0xFFu), f11 = float((c11 >> s) & 0xFFu);
+        float top = fma(f10 - f00, fx, f00);
+        float bottom = fma(f11 - f01, fx, f01);
+        int v = int(roundAway(fma(bottom - top, fy, top)));
+        res |= clampU8(v) << s;
+    }
+    return res;
+}
+
+uint sampleAxes(Axis u, Axis v)
+{
+    if ((PF_FLAGS & F_LINEAR) == 0u)
+        return convertTexel(readTexel(PF_TPSM, p.tbp0, p.tbw, uint(u.c0), uint(v.c0)));
+    uint c00 = convertTexel(readTexel(PF_TPSM, p.tbp0, p.tbw, uint(u.c0), uint(v.c0)));
+    uint c10 = convertTexel(readTexel(PF_TPSM, p.tbp0, p.tbw, uint(u.c1), uint(v.c0)));
+    uint c01 = convertTexel(readTexel(PF_TPSM, p.tbp0, p.tbw, uint(u.c0), uint(v.c1)));
+    uint c11 = convertTexel(readTexel(PF_TPSM, p.tbp0, p.tbw, uint(u.c1), uint(v.c1)));
+    return lerpTexels(c00, c10, c01, c11, u.frac, v.frac);
+}
+
+uvec4 combineTexture(uvec4 vc, uint texel)
+{
+    int tr = int(texel & 0xFFu), tg = int((texel >> 8) & 0xFFu), tb = int((texel >> 16) & 0xFFu), ta = int(texel >> 24);
+    int vr = int(vc.x), vg = int(vc.y), vb = int(vc.z), va = int(vc.w);
+    bool tcc = (PF_FLAGS & F_TCC) != 0u;
+    switch (PF_TFX)
+    {
+    case 0u:
+        return uvec4(clampU8((tr * vr) >> 7), clampU8((tg * vg) >> 7), clampU8((tb * vb) >> 7),
+                     tcc ? clampU8((ta * va) >> 7) : uint(va));
+    case 2u:
+        return uvec4(clampU8(((tr * vr) >> 7) + va), clampU8(((tg * vg) >> 7) + va), clampU8(((tb * vb) >> 7) + va),
+                     tcc ? clampU8(ta + va) : uint(va));
+    case 3u:
+        return uvec4(clampU8(((tr * vr) >> 7) + va), clampU8(((tg * vg) >> 7) + va), clampU8(((tb * vb) >> 7) + va),
+                     tcc ? uint(ta) : uint(va));
+    default:
+        return uvec4(uint(tr), uint(tg), uint(tb), tcc ? uint(ta) : uint(va));
+    }
+}
+
+bool passesAlphaTest(uint test, uint alpha)
+{
+    if ((test & 1u) == 0u)
+        return true;
+    uint aref = (test >> 4) & 0xFFu;
+    switch ((test >> 1) & 7u)
+    {
+    case 0u: return false;
+    case 1u: return true;
+    case 2u: return alpha < aref;
+    case 3u: return alpha <= aref;
+    case 4u: return alpha == aref;
+    case 5u: return alpha >= aref;
+    case 6u: return alpha > aref;
+    default: return alpha != aref;
+    }
+}
+
+// The pixel pipeline: WritePixelFor.
+void writePixel(int x, int y, uint z, uint r, uint g, uint b, uint a, uint fog)
+{
+    if (x < p.scx0 || x > p.scx1 || y < p.scy0 || y > p.scy1)
+        return;
+    if ((PF_FLAGS & F_FGE) != 0u)
+    {
+        uint inv = 255u - fog;
+        r = ((fog * r) >> 8) + ((inv * (p.fogColor & 0xFFu)) >> 8);
+        g = ((fog * g) >> 8) + ((inv * ((p.fogColor >> 8) & 0xFFu)) >> 8);
+        b = ((fog * b) >> 8) + ((inv * ((p.fogColor >> 16) & 0xFFu)) >> 8);
+        r &= 0xFFu; g &= 0xFFu; b &= 0xFFu;
+    }
+    bool writeRgb = true, writeAlpha = true, writeDepth = true;
+    if (!passesAlphaTest(p.test, a))
+    {
+        switch ((p.test >> 12) & 3u)
+        {
+        case 1u: writeRgb = true; writeAlpha = true; writeDepth = false; break;
+        case 2u: writeRgb = false; writeAlpha = false; writeDepth = true; break;
+        case 3u:
+            writeRgb = true; writeAlpha = PF_FPSM != 0x00u; writeDepth = false;
+            break;
+        default: return;
+        }
+    }
+    bool writesFb = writeRgb || writeAlpha;
+    if (!writesFb && !writeDepth)
+        return;
+    bool abe = (PF_FLAGS & F_ABE) != 0u;
+    bool preserveDA = writeRgb && !writeAlpha && PF_FPSM == 0x00u;
+    bool frmw = (PF_FLAGS & F_DATE_READ) != 0u || (writesFb && (p.fbmsk != 0u || abe || preserveDA));
+    uint shift;
+    uint fOff = gsByteAddr(PF_FPSM, p.fbp, p.fbw, uint(x), uint(y), shift);
+    uint raw = 0u, fbrgba = 0u;
+    if (frmw)
+    {
+        raw = readTarget(PF_FPSM, fOff);
+        fbrgba = raw;
+        if ((PF_FLAGS & F_FB16) != 0u)
+            fbrgba = rgba5551To8888(fbrgba);
+        else if (PF_FPSM == 0x01u)
+            fbrgba |= 0x80000000u;
+    }
+    if (((p.test >> 14) & 1u) != 0u)
+    {
+        bool datm = ((p.test >> 15) & 1u) != 0u;
+        if (PF_FPSM == 0x00u && (((raw >> 31) & 1u) != 0u) != datm)
+            return;
+        if ((PF_FPSM == 0x02u || PF_FPSM == 0x0Au) && (((raw >> 15) & 1u) != 0u) != datm)
+            return;
+    }
+    uint zOff = 0u;
+    switch (PF_ZTM)
+    {
+    case 0u: return;
+    case 1u: break;
+    case 2u:
+        zOff = gsByteAddr(PF_ZPSM, p.zbp, p.fbw, uint(x), uint(y), shift);
+        if (!(z >= readTarget(PF_ZPSM, zOff))) return;
+        break;
+    default:
+        zOff = gsByteAddr(PF_ZPSM, p.zbp, p.fbw, uint(x), uint(y), shift);
+        if (!(z > readTarget(PF_ZPSM, zOff))) return;
+        break;
+    }
+    if (writesFb)
+    {
+        if (abe)
+        {
+            int dr = int(fbrgba & 0xFFu), dg = int((fbrgba >> 8) & 0xFFu), db = int((fbrgba >> 16) & 0xFFu), da = int(fbrgba >> 24);
+            if (!((PF_FLAGS & F_PABE) != 0u && (a & 0x80u) == 0u))
+            {
+                uint asel = p.blend & 3u, bsel = (p.blend >> 2) & 3u, csel = (p.blend >> 4) & 3u, dsel = (p.blend >> 6) & 3u;
+                int fix = int((p.blend >> 8) & 0xFFu);
+                int cA = csel == 0u ? int(a) : (csel == 1u ? da : fix);
+                int sr = int(r), sg = int(g), sb = int(b);
+                int ar = asel == 0u ? sr : (asel == 1u ? dr : 0), br = bsel == 0u ? sr : (bsel == 1u ? dr : 0), dR = dsel == 0u ? sr : (dsel == 1u ? dr : 0);
+                int ag = asel == 0u ? sg : (asel == 1u ? dg : 0), bg = bsel == 0u ? sg : (bsel == 1u ? dg : 0), dG = dsel == 0u ? sg : (dsel == 1u ? dg : 0);
+                int ab = asel == 0u ? sb : (asel == 1u ? db : 0), bb = bsel == 0u ? sb : (bsel == 1u ? db : 0), dB = dsel == 0u ? sb : (dsel == 1u ? db : 0);
+                r = clampU8(((ar - br) * cA >> 7) + dR);
+                g = clampU8(((ag - bg) * cA >> 7) + dG);
+                b = clampU8(((ab - bb) * cA >> 7) + dB);
+            }
+        }
+        if (writeAlpha && (PF_FLAGS & F_FBA) != 0u)
+            a |= 0x80u;
+        uint pixel = r | (g << 8) | (b << 16) | ((a & 0xFFu) << 24);
+        if (p.fbmsk != 0u)
+            pixel = (pixel & ~p.fbmsk) | (fbrgba & p.fbmsk);
+        if (preserveDA)
+            pixel = (pixel & 0x00FFFFFFu) | (fbrgba & 0xFF000000u);
+        if ((PF_FLAGS & F_FB16) != 0u)
+            pixel = rgba8888To5551(pixel);
+        writeTarget(PF_FPSM, fOff, pixel);
+    }
+    if (writeDepth && (PF_FLAGS & F_ZMASK) == 0u)
+    {
+        if (PF_ZTM == 1u)
+            zOff = gsByteAddr(PF_ZPSM, p.zbp, p.fbw, uint(x), uint(y), shift);
+        writeTarget(PF_ZPSM, zOff, z);
+    }
+}
+
+// ---------------- double-float depth (the CPU interpolates z in double) ----------------
+
+struct DF { float hi; float lo; };
+DF quickTwoSum(float a, float b) { float s = a + b; return DF(s, b - (s - a)); }
+DF twoSum(float a, float b) { float s = a + b; float bb = s - a; return DF(s, (a - (s - bb)) + (b - bb)); }
+DF dfMul(float zhi, float zlo, float w)
+{
+    float pp = zhi * w;
+    float e = fma(zhi, w, -pp);
+    return quickTwoSum(pp, e + zlo * w);
+}
+DF dfAdd(DF a, DF b)
+{
+    DF s = twoSum(a.hi, b.hi);
+    return quickTwoSum(s.hi, s.lo + a.lo + b.lo);
+}
+uint dfToU32PlusHalf(DF z)
+{
+    DF t = dfAdd(z, DF(0.5f, 0.0f));
+    float f = floor(t.hi);
+    float rem = (t.hi - f) + t.lo;
+    // Metal: long(f) + long(floor(rem)) truncated to 32 bits (f >= 0, below 2^33).
+    float fw = f >= 4294967296.0 ? f - 4294967296.0 : f;
+    return uint(fw) + uint(int(floor(rem)));
+}
+
+// ---------------- primitives ----------------
+
+void drawSpritePixel(int x, int y)
+{
+    uvec4 vc = uvec4(p.flatRGBA & 0xFFu, (p.flatRGBA >> 8) & 0xFFu, (p.flatRGBA >> 16) & 0xFFu, p.flatRGBA >> 24);
+    if ((PF_FLAGS & F_TME) == 0u)
+    {
+        writePixel(x, y, p.flatZ, vc.x, vc.y, vc.z, vc.w, p.flatFog);
+        return;
+    }
+    bool fst = (PF_FLAGS & F_FST) != 0u;
+    bool linear = (PF_FLAGS & F_LINEAR) != 0u;
+    int texW = int(p.texW), texH = int(p.texH);
+    float tx = (float(x - p.ux0) + 0.5f) / p.spriteW;
+    float texUf = p.u0f + (p.u1f - p.u0f) * tx;
+    float ty = (float(y - p.uy0) + 0.5f) / p.spriteH;
+    float texVf = p.v0f + (p.v1f - p.v0f) * ty;
+    float cu, cv;
+    if (fst)
+    {
+        cu = float(uint(clampInt(int((texUf * 16.0f) + 0.5f), 0, 0xFFFF))) / 16.0f;
+        cv = float(uint(clampInt(int((texVf * 16.0f) + 0.5f), 0, 0xFFFF))) / 16.0f;
+    }
+    else
+    {
+        cu = (texUf / float(texW)) * 1.0f * float(texW);
+        cv = (texVf / float(texH)) * 1.0f * float(texH);
+    }
+    Axis au = prepareAxis(cu, texW, p.wrap & 3u, p.minU, p.maxU, linear);
+    Axis av = prepareAxis(cv, texH, (p.wrap >> 2) & 3u, p.minV, p.maxV, linear);
+    uint texel = sampleAxes(au, av);
+    uvec4 c = combineTexture(vc, texel);
+    writePixel(x, y, p.flatZ, c.x, c.y, c.z, c.w, p.flatFog);
+}
+
+void drawTrianglePixel(int x, int y)
+{
+    float px = float(x) + 0.5f;
+    float py = float(y) + 0.5f;
+    float w0 = ((p.A0 * (px - p.fx2) + p.B0 * (py - p.fy2)) * p.winding) * p.invAbsDenom;
+    float w1 = ((p.A1 * (px - p.fx2) + p.B1 * (py - p.fy2)) * p.winding) * p.invAbsDenom;
+    float w2 = 1.0f - w0 - w1;
+    float eps = 1.0e-4f;
+    if (w0 < -eps || w1 < -eps || w2 < -eps)
+        return;
+    DF z = dfAdd(dfAdd(dfMul(p.zhi[0], p.zlo[0], w0), dfMul(p.zhi[1], p.zlo[1], w1)), dfMul(p.zhi[2], p.zlo[2], w2));
+    uvec4 vc;
+    if ((PF_FLAGS & F_IIP) != 0u)
+    {
+        vc.x = clampU8(int(p.vr[0] * w0 + p.vr[1] * w1 + p.vr[2] * w2));
+        vc.y = clampU8(int(p.vg[0] * w0 + p.vg[1] * w1 + p.vg[2] * w2));
+        vc.z = clampU8(int(p.vb[0] * w0 + p.vb[1] * w1 + p.vb[2] * w2));
+        vc.w = clampU8(int(p.va[0] * w0 + p.va[1] * w1 + p.va[2] * w2));
+    }
+    else
+    {
+        vc = uvec4(p.flatRGBA & 0xFFu, (p.flatRGBA >> 8) & 0xFFu, (p.flatRGBA >> 16) & 0xFFu, p.flatRGBA >> 24);
+    }
+    if ((PF_FLAGS & F_TME) != 0u)
+    {
+        int texW = int(p.texW), texH = int(p.texH);
+        float texUf, texVf;
+        if ((PF_FLAGS & F_FST) != 0u)
+        {
+            uint iu = uint(int(p.vu[0] * w0 + p.vu[1] * w1 + p.vu[2] * w2)) & 0xFFFFu;
+            uint iv = uint(int(p.vv[0] * w0 + p.vv[1] * w1 + p.vv[2] * w2)) & 0xFFFFu;
+            texUf = float(iu) / 16.0f;
+            texVf = float(iv) / 16.0f;
+        }
+        else
+        {
+            float is = p.vs[0] * w0 + p.vs[1] * w1 + p.vs[2] * w2;
+            float it = p.vt[0] * w0 + p.vt[1] * w1 + p.vt[2] * w2;
+            float iq = p.vq[0] * w0 + p.vq[1] * w1 + p.vq[2] * w2;
+            float invQ = 1.0f / fabsQ(iq);
+            texUf = is * invQ * float(texW);
+            texVf = it * invQ * float(texH);
+        }
+        bool linear = (PF_FLAGS & F_LINEAR) != 0u;
+        Axis au = prepareAxis(texUf, texW, p.wrap & 3u, p.minU, p.maxU, linear);
+        Axis av = prepareAxis(texVf, texH, (p.wrap >> 2) & 3u, p.minV, p.maxV, linear);
+        vc = combineTexture(vc, sampleAxes(au, av));
+    }
+    uint fog = clampU8(int(p.vfog[0] * w0 + p.vfog[1] * w1 + p.vfog[2] * w2));
+    writePixel(x, y, dfToU32PlusHalf(z), vc.x, vc.y, vc.z, vc.w, fog);
+}
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+shared uint sIdx[64];
+shared ivec4 sBox[64];
+
+void main()
+{
+    // One workgroup per tile that has primitives (tileList), not per tile of the bounding box.
+    uint tile = words[params.offTileList + gl_WorkGroupID.x];
+    uint tx = tile % params.tilesX, ty = tile / params.tilesX;
+    int x = int((params.tileX0 + tx) * GS_TILE + gl_LocalInvocationID.x);
+    int y = int((params.tileY0 + ty) * GS_TILE + gl_LocalInvocationID.y);
+    uint begin = words[params.offStart + tile];
+    uint end = words[params.offStart + tile + 1u];
+    uint lid = gl_LocalInvocationIndex;
+    // Walked 64 at a time: indices and bounding boxes are loaded together into shared memory.
+    for (uint base = begin; base < end; base += 64u)
+    {
+        uint n = min(64u, end - base);
+        barrier();
+        if (lid < n)
+        {
+            uint idx = words[params.offTilePrims + base + lid];
+            sIdx[lid] = idx;
+            sBox[lid] = ivec4(prims[idx].bx0, prims[idx].by0, prims[idx].bx1, prims[idx].by1);
+        }
+        barrier();
+        for (uint j = 0u; j < n; ++j)
+        {
+            ivec4 bb = sBox[j];
+            if (x < bb.x || x > bb.z || y < bb.y || y > bb.w)
+                continue;
+            gPrim = sIdx[j];
+            if (params.mode == 1u || (params.mode == 2u && (PF_FLAGS & F_TME) != 0u))
+                continue;
+            if (PF_KIND == 2u)
+                drawTrianglePixel(x, y);
+            else if (PF_KIND == 1u)
+                drawSpritePixel(x, y);
+            else
+                writePixel(x, y, p.flatZ, p.flatRGBA & 0xFFu, (p.flatRGBA >> 8) & 0xFFu, (p.flatRGBA >> 16) & 0xFFu,
+                           p.flatRGBA >> 24, p.flatFog);
+        }
+    }
+}

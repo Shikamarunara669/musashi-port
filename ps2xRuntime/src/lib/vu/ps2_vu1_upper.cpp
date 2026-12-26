@@ -5,6 +5,11 @@
 #include <cstring>
 #include <limits>
 
+// The VU does not fuse multiply-add: keep the host compiler from contracting a*b+c into FMA.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 namespace
 {
     int32_t vuFloatToInt(float value, float scale)
@@ -504,3 +509,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     }
 }
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT DEFAULT
+#endif

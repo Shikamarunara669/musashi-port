@@ -31,6 +31,29 @@ namespace ps2_stubs
         uint32_t g_cdStReadTraceCount = 0u;
         CdStreamTimingState g_cdStreamTiming;
 
+        // Guest function registered with sceCdCallback. Reads complete synchronously here, but the SDK contract
+        // is that the callback runs afterwards, in interrupt context, with the finished command in $a0.
+        uint32_t g_cdCallbackFunction = 0u;
+        constexpr uint32_t kCdFuncRead = 1u; // SCECdFuncRead
+
+        void queueCdCompletionCallback(R5900Context *ctx, PS2Runtime *runtime, uint32_t reason)
+        {
+            if (g_cdCallbackFunction == 0u || ctx == nullptr || runtime == nullptr ||
+                !runtime->hasFunction(g_cdCallbackFunction))
+            {
+                return;
+            }
+
+            GuestInvocation invocation{};
+            invocation.kind = GuestInvocationKind::Interrupt;
+            invocation.context = *ctx;
+            invocation.context.pc = g_cdCallbackFunction;
+            SET_GPR_U32(&invocation.context, 4, reason);
+            SET_GPR_U32(&invocation.context, 29, 0u); // queueInvocation gives it an interrupt stack
+            SET_GPR_U32(&invocation.context, 31, 0u);
+            runtime->eeScheduler().queueInvocation(std::move(invocation));
+        }
+
         uint64_t currentCdStreamTick(PS2Runtime *runtime)
         {
             return runtime != nullptr ? runtime->eeScheduler().currentVSyncTick() : 0u;
@@ -316,6 +339,7 @@ namespace ps2_stubs
         if (ok)
         {
             g_cdStreamingLbn = selected.lbn + selected.sectors;
+            queueCdCompletionCallback(ctx, runtime, kCdFuncRead);
             setReturnS32(ctx, 1); // command accepted/success
             return;
         }
@@ -355,7 +379,10 @@ namespace ps2_stubs
 
     void sceCdCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0);
+        // Returns the previously registered callback, like the SDK.
+        const uint32_t previous = g_cdCallbackFunction;
+        g_cdCallbackFunction = getRegU32(ctx, 4);
+        setReturnU32(ctx, previous);
     }
 
     void sceCdChangeThreadPriority(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

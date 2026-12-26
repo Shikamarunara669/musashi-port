@@ -1,4 +1,9 @@
+#include <vector>
+#include <unordered_map>
+#include <cstdlib>
+#include <unordered_map>
 #include "runtime/ee_scheduler.h"
+#include <cstdio>
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -9,6 +14,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+void ps2xWatchCheck(uint8_t *rdram, uint32_t fnPc, uint32_t fromPc, unsigned long long tick);
 
 namespace
 {
@@ -154,6 +160,13 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     publishSnapshot();
 }
 
+namespace
+{
+    // pc=0 crash hunt: per (thread, invocation depth) sp at the end of its last slice ([spjump]).
+    uint64_t m_spCheckKey = 0;
+    std::unordered_map<uint64_t, uint32_t> *m_spCheckMap = nullptr;
+}
+
 void EeScheduler::run()
 {
     assertExecutor();
@@ -217,6 +230,24 @@ void EeScheduler::run()
             }
         }
         R5900Context &context = running->activeContext();
+        // Stack-consistency check (pc=0 crash hunt): a thread's sp must be what it was when its last slice
+        // ended at the same invocation depth; a different sp means its context was replaced by a stale one.
+        {
+            static std::unordered_map<uint64_t, uint32_t> lastSp;
+            static int reports = 0;
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(running->id)) << 8) | running->invocations.size();
+            const uint32_t sp = getRegU32(&context, 29);
+            auto it = lastSp.find(key);
+            if (it != lastSp.end() && it->second != sp && reports < 40)
+            {
+                ++reports;
+                std::fprintf(stderr, "[spjump] thread %d depth %zu: sp 0x%x -> 0x%x pc=0x%x ra=0x%x tick=%llu\n", running->id,
+                             running->invocations.size(), it->second, sp, context.pc, getRegU32(&context, 31),
+                             static_cast<unsigned long long>(currentVSyncTick()));
+            }
+            m_spCheckKey = key;
+            m_spCheckMap = &lastSp;
+        }
         if (m_debugPublishCountdown == 0u)
         {
             copyMainContextToRuntime();
@@ -253,6 +284,31 @@ void EeScheduler::run()
                 std::cerr << "[EeScheduler] thread " << running->id << " reached pc=0 from branch_pc=0x" << std::hex
                       << context.branch_pc << " ra=0x" << getRegU32(&context, 31) << std::dec
                       << "; treating as thread exit" << std::endl;
+            if (running->id > 0 && m_rdram)
+            {
+                // PS2X_RAMDUMP_PC0=<file>: all of EE RAM at the first unexpected exit, plus the stack around $sp.
+                static bool dumped = false;
+                const uint32_t sp = getRegU32(&context, 29) & 0x1FFFFF0u;
+                std::fprintf(stderr, "[pc0] sp=0x%x s0=0x%x s1=0x%x s2=0x%x a0=0x%x v0=0x%x v1=0x%x\n", sp, getRegU32(&context, 16),
+                             getRegU32(&context, 17), getRegU32(&context, 18), getRegU32(&context, 4), getRegU32(&context, 2),
+                             getRegU32(&context, 3));
+                for (uint32_t off = 0; off < 0x80u && sp >= 0x40u; off += 16u)
+                {
+                    const uint32_t a = sp - 0x40u + off;
+                    uint32_t w[4];
+                    std::memcpy(w, m_rdram + (a & 0x1FFFFF0u), 16);
+                    std::fprintf(stderr, "[pc0]   %08x: %08x %08x %08x %08x\n", a, w[0], w[1], w[2], w[3]);
+                }
+                if (!dumped)
+                    if (const char *path = std::getenv("PS2X_RAMDUMP_PC0"))
+                        if (FILE *f = std::fopen(path, "wb"))
+                        {
+                            std::fwrite(m_rdram, 1, 32u * 1024u * 1024u, f);
+                            std::fclose(f);
+                            dumped = true;
+                            std::fprintf(stderr, "[pc0] RAM dumped to %s\n", path);
+                        }
+            }
             makeDormant(*running);
             m_currentThreadId = 0;
             copyMainContextToRuntime();
@@ -261,10 +317,27 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        // A queued RPC end function must be able to start even while the running thread is already inside
+        // an invocation (a callback or handler that sent the RPC and now waits for it to stop being busy,
+        // as Musashi's sound command sender does from inside the MPEG stream callbacks): on a real console the
+        // SIF interrupt nests over it. Waiting for the invocation stack to empty first deadlocks the guest.
+        // Nested stacks are safe, invocationStackTop() hands out one stack per (thread, depth).
+        constexpr size_t kMaxNestedRpcCallbackDepth = 4u;
+        auto nestedRpcCallback = m_pendingInvocations.end();
+        if (!m_pendingInvocations.empty() && !running->invocations.empty() &&
+            running->invocations.size() < kMaxNestedRpcCallbackDepth)
         {
-            GuestInvocation invocation = std::move(m_pendingInvocations.front());
-            m_pendingInvocations.pop_front();
+            // The first queued RPC end function, even behind an interrupt that cannot nest.
+            nestedRpcCallback = std::find_if(m_pendingInvocations.begin(), m_pendingInvocations.end(),
+                                             [](const GuestInvocation &queued)
+                                             { return queued.kind == GuestInvocationKind::RpcCallback; });
+        }
+        if (!m_pendingInvocations.empty() &&
+            (running->invocations.empty() || nestedRpcCallback != m_pendingInvocations.end()))
+        {
+            auto picked = running->invocations.empty() ? m_pendingInvocations.begin() : nestedRpcCallback;
+            GuestInvocation invocation = std::move(*picked);
+            m_pendingInvocations.erase(picked);
             if (getRegU32(&invocation.context, 29) == 0u)
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
@@ -303,14 +376,24 @@ void EeScheduler::run()
         {
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
+            const uint32_t watchFnPc = context.pc;
             function(m_rdram, &context, &m_runtime);
             m_guestExecuting.store(false, std::memory_order_release);
+            static const bool s_watchOn = std::getenv("PS2X_WATCH") || std::getenv("PS2X_WATCH_CLOBBER");
+            if (s_watchOn)
+                ps2xWatchCheck(m_rdram, watchFnPc, 0u, currentVSyncTick());
+            (*m_spCheckMap)[m_spCheckKey] = getRegU32(&context, 29);
             m_insideInterrupt = false;
         }
         catch (const EeDispatcherTransfer &)
         {
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
+            // The slice ended inside a syscall/handoff: the thread's context (at the same depth, if it still
+            // exists) holds the sp it stopped at.
+            if (GuestThread *t = thread(static_cast<int>(m_spCheckKey >> 8)))
+                if (t->invocations.size() == (m_spCheckKey & 0xFFu))
+                    (*m_spCheckMap)[m_spCheckKey] = getRegU32(&t->activeContext(), 29);
         }
         catch (...)
         {
@@ -405,11 +488,31 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     flushIopCycles();
 }
 
+void EeScheduler::advanceEeCyclesOnly(uint64_t eeCycles) noexcept
+{
+    if (eeCycles == 0u)
+    {
+        return;
+    }
+    m_eeCycle += eeCycles;
+    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(eeCycles);
+    if (m_pendingEeTimerInterrupts != 0u)
+    {
+        m_checkpointPending.store(true, std::memory_order_release);
+    }
+}
+
 void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
 {
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+    // Timers/IPU tolerate ~256 cycles of lag (under a microsecond); the per-call cost does not.
+    m_timerPendingEeCycles += elapsed;
+    if (m_timerPendingEeCycles >= 256u)
+    {
+        m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(m_timerPendingEeCycles);
+        m_timerPendingEeCycles = 0u;
+    }
     m_iopPendingEeCycles += elapsed;
     if (m_pendingEeTimerInterrupts != 0u)
     {
@@ -478,6 +581,28 @@ int EeScheduler::createThread(const EeThreadCreateParams &params)
     return id;
 }
 
+namespace
+{
+    // Invocation stacks are keyed by (thread id, depth) and were never returned, so a game that keeps
+    // creating and deleting threads (Musashi does, during fights) used up the reserve after a while and
+    // stopped with "EE invocation stack space exhausted". A deleted thread runs no invocation, so its
+    // stacks go to this pool and are handed out again.
+    std::vector<uint32_t> g_freeInvocationStacks;
+    void releaseInvocationStacks(std::unordered_map<uint64_t, uint32_t> &tops, int id)
+    {
+        for (auto it = tops.begin(); it != tops.end();)
+        {
+            if (static_cast<uint32_t>(it->first >> 32u) == static_cast<uint32_t>(id))
+            {
+                g_freeInvocationStacks.push_back(it->second);
+                it = tops.erase(it);
+            }
+            else
+                ++it;
+        }
+    }
+}
+
 int EeScheduler::deleteThread(int id, uint32_t &ownedStack)
 {
     assertExecutor();
@@ -499,6 +624,7 @@ int EeScheduler::deleteThread(int id, uint32_t &ownedStack)
     {
         ownedStack = it->second.stack;
     }
+    releaseInvocationStacks(m_invocationStackTops, id);
     m_threads.erase(it);
     publishSnapshot();
     return KE_OK;
@@ -547,6 +673,7 @@ int EeScheduler::startThread(int id, uint32_t arg, const R5900Context &caller, b
     m_currentThreadId = 0;
     if (deleteThreadRecord && id != kMainThreadId)
     {
+        releaseInvocationStacks(m_invocationStackTops, id);
         m_threads.erase(id);
     }
     if (ownedStack != 0u)
@@ -1199,7 +1326,14 @@ uint32_t EeScheduler::invocationStackTop()
         return existing->second;
     }
     constexpr uint32_t kInvocationStackSize = 0x4000u;
-    const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
+    uint32_t top = 0u;
+    if (!g_freeInvocationStacks.empty())
+    {
+        top = g_freeInvocationStacks.back();
+        g_freeInvocationStacks.pop_back();
+    }
+    else
+        top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
     if (top == 0u)
     {
         throw std::runtime_error("EE invocation stack space exhausted");
@@ -1548,6 +1682,32 @@ void EeScheduler::publishSnapshot()
     }
     std::sort(next.threads.begin(), next.threads.end(), [](const auto &left, const auto &right)
               { return left.id < right.id; });
+    {
+        char buf[200];
+        for (const auto &[id, item] : m_threads)
+        {
+            if (id < 0)
+            {
+                continue;
+            }
+            size_t index = 0u;
+            for (const GuestInvocation &inv : item.invocations)
+            {
+                std::snprintf(buf, sizeof(buf), "T%d inv[%zu] kind=%d pc=0x%x ra=0x%x sp=0x%x a0=0x%x seq=%llu\n", id, index++,
+                              static_cast<int>(inv.kind), inv.context.pc, getRegU32(&inv.context, 31),
+                              getRegU32(&inv.context, 29), getRegU32(&inv.context, 4),
+                              static_cast<unsigned long long>(inv.sequence));
+                next.invocationDump += buf;
+            }
+        }
+        size_t pendingIndex = 0u;
+        for (const GuestInvocation &inv : m_pendingInvocations)
+        {
+            std::snprintf(buf, sizeof(buf), "pending[%zu] kind=%d pc=0x%x seq=%llu\n", pendingIndex++, static_cast<int>(inv.kind),
+                          inv.context.pc, static_cast<unsigned long long>(inv.sequence));
+            next.invocationDump += buf;
+        }
+    }
     next.semaphores.reserve(m_semaphores.size());
     for (const auto &[id, item] : m_semaphores)
     {

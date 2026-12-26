@@ -312,9 +312,10 @@ namespace ps2recomp
                         "__m128 lt = _mm_cmplt_ps(fs, neg_ft); "
                         "uint32_t gt_mask = (uint32_t)_mm_movemask_ps(gt); "
                         "uint32_t lt_mask = (uint32_t)_mm_movemask_ps(lt); "
-                        "uint32_t flags = ((lt_mask & 0x1) << 0) | ((gt_mask & 0x1) << 1) | "
-                        "((lt_mask & 0x2) << 1) | ((gt_mask & 0x2) << 2) | "
-                        "((lt_mask & 0x4) << 2) | ((gt_mask & 0x4) << 3); "
+                        // CF bits: +x, -x, +y, -y, +z, -z (the positive side first)
+                        "uint32_t flags = ((gt_mask & 0x1) << 0) | ((lt_mask & 0x1) << 1) | "
+                        "((gt_mask & 0x2) << 1) | ((lt_mask & 0x2) << 2) | "
+                        "((gt_mask & 0x4) << 2) | ((lt_mask & 0x4) << 3); "
                         "ctx->vu0_clip_flags = ((ctx->vu0_clip_flags << 6) | (flags & 0x3F)) & 0xFFFFFF; }}",
                         inst.rd, inst.rt, inst.rt, shuffle_pattern);
                 }

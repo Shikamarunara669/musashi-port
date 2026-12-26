@@ -1972,7 +1972,7 @@ index ea00016..cbfe249 100644
  	// Somewhat of a hack to avoid having to turn off force_progressive manually.
  	if (state_tracker.has_complex_scanmsk_timeout)
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..9dba895 100644
+index 9f05da8..46801db 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -4,17 +4,39 @@
@@ -2015,7 +2015,17 @@ index 9f05da8..9dba895 100644
  namespace ParallelGS
  {
  struct ContextState
-@@ -264,6 +286,11 @@ public:
+@@ -192,6 +214,9 @@ struct VSyncInfo
+ 	// For best results, force_progressive must also be used.
+ 	bool high_resolution_scanout;
+ 
++	// With high_resolution_scanout and 16x: every sample becomes a pixel (four times the width and height).
++	bool quad_resolution_scanout;
++
+ 	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
+ 	// User is responsible for deinterlacing in whatever way is appropriate.
+ 	bool skip_deinterlace;
+@@ -264,6 +289,11 @@ public:
  
  	// GIF payload format.
  	void gif_transfer(uint32_t path, const void *data, size_t size);
@@ -2027,7 +2037,7 @@ index 9f05da8..9dba895 100644
  
  	// Manually tickle register state and perform any work associated with accessing said register.
  	void write_register(RegisterAddr addr, uint64_t payload);
-@@ -300,6 +327,7 @@ public:
+@@ -300,6 +330,7 @@ public:
  
  	FlushStats consume_flush_stats();
  	double get_accumulated_timestamps(TimestampType type) const;
@@ -2035,7 +2045,7 @@ index 9f05da8..9dba895 100644
  
  	void read_transfer_fifo(void *data, uint32_t num_128b_words);
  
-@@ -313,7 +341,14 @@ private:
+@@ -313,7 +344,14 @@ private:
  	void forget_in_render_pass_memoization();
  	void recycle_image_handle(Vulkan::ImageHandle image);
  	void flush_render_pass(FlushReason reason);
@@ -2050,7 +2060,7 @@ index 9f05da8..9dba895 100644
  
  	void mark_texture_state_dirty();
  	void mark_texture_state_dirty_with_flush();
-@@ -340,6 +375,138 @@ private:
+@@ -340,6 +378,138 @@ private:
  		uint32_t fifo_readback_128b_size = 0;
  	} transfer_state;
  
@@ -2189,7 +2199,7 @@ index 9f05da8..9dba895 100644
  	void flush_pending_transfer(bool keep_alive);
  	void check_pending_transfer();
  	void init_transfer();
-@@ -362,6 +529,7 @@ private:
+@@ -362,6 +532,7 @@ private:
  		std::vector<TEX0Bits> tex0_infos;
  
  		bool tex_infos_has_super_samples = false;
@@ -2197,7 +2207,7 @@ index 9f05da8..9dba895 100644
  
  		uint32_t clut_instance = 0;
  		uint32_t latest_clut_instance = 0;
-@@ -386,6 +554,7 @@ private:
+@@ -386,6 +557,7 @@ private:
  			uint32_t clut_instance;
  			uint32_t csa_mask;
  			PaletteUploadDescriptor upload;
@@ -2206,7 +2216,7 @@ index 9f05da8..9dba895 100644
  		MemoizedPaletteState memoized_palettes[NumMemoizedPalettes];
  		uint32_t num_memoized_palettes = 0;
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index dbe032d..d2fc7df 100644
+index dbe032d..7136211 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -4,6 +4,9 @@
@@ -2956,6 +2966,17 @@ index dbe032d..d2fc7df 100644
  
  	cmd.begin_region("actual-copy");
  	for (uint32_t i = 0; i < num_dispatches; i++)
+@@ -4151,8 +4490,8 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
+ 	auto valid_extent = rect.valid_extent;
+ 	if (super_samples > 1)
+ 	{
+-		valid_extent.width *= 2;
+-		valid_extent.height *= 2;
++		valid_extent.width <<= super_samples == 17 ? 2 : 1;
++		valid_extent.height <<= super_samples == 17 ? 2 : 1;
+ 	}
+ 	cmd.set_scissor({{ 0, 0 }, valid_extent });
+ 
 @@ -4175,7 +4514,7 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
  	push.fbw = uint32_t(dispfb.FBW);
  	push.dbx = uint32_t(dispfb.DBX);
@@ -2975,7 +2996,126 @@ index dbe032d..d2fc7df 100644
  	    force_deinterlace)
  	{
  		high_resolution_scanout = false;
-@@ -5084,7 +5424,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+@@ -4315,9 +4655,13 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 	                             priv.smode2.INT &&
+ 	                             priv.smode1.CMOD != SMODE1Bits::CMOD_PROGRESSIVE;
+ 
++	// Four times the width and height: every sample of 16x is a pixel (17 in sample_circuit.frag).
++	const bool quad_scanout = high_resolution_scanout && info.quad_resolution_scanout &&
++	                          sampling_rate_x_log2 == 2 && sampling_rate_y_log2 == 2 && !field_aware_rendering;
++
+ 	uint32_t super_samples = 1;
+ 	if (high_resolution_scanout)
+-		super_samples = 1 << (sampling_rate_x_log2 + sampling_rate_y_log2);
++		super_samples = quad_scanout ? 17 : 1 << (sampling_rate_x_log2 + sampling_rate_y_log2);
+ 
+ 	if (promoted1 && promoted1->get_create_info().layers < super_samples)
+ 		promoted1 = nullptr;
+@@ -4645,8 +4989,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		{
+ 			if (high_resolution_scanout)
+ 			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
++				image_info.width <<= quad_scanout ? 2 : 1;
++				image_info.height <<= quad_scanout ? 2 : 1;
+ 			}
+ 			circuit1 = device->create_image(image_info);
+ 			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
+@@ -4703,8 +5047,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		{
+ 			if (high_resolution_scanout)
+ 			{
+-				image_info.width *= 2;
+-				image_info.height *= 2;
++				image_info.width <<= quad_scanout ? 2 : 1;
++				image_info.height <<= quad_scanout ? 2 : 1;
+ 			}
+ 			circuit2 = device->create_image(image_info);
+ 			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
+@@ -4765,8 +5109,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		// Need to do all the CRTC offset math in single sampled domain to avoid lots of confusing cases later.
+ 		if (high_resolution_scanout)
+ 		{
+-			horiz_resolution0 >>= 1;
+-			horiz_resolution1 >>= 1;
++			horiz_resolution0 >>= quad_scanout ? 2 : 1;
++			horiz_resolution1 >>= quad_scanout ? 2 : 1;
+ 		}
+ 
+ 		uint32_t magh1 = priv.display1.MAGH + 1;
+@@ -4797,6 +5141,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		}
+ 	}
+ 
++	const int scanout_shift = !high_resolution_scanout ? 0 : quad_scanout ? 2 : 1;
+ 	ScanoutResult result = {};
+ 	result.mode_width = mode_width;
+ 	result.mode_height = mode_height;
+@@ -4813,8 +5158,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 		if (high_resolution_scanout)
+ 		{
+-			effective_mode_width *= 2;
+-			effective_mode_height *= 2;
++			effective_mode_width <<= quad_scanout ? 2 : 1;
++			effective_mode_height <<= quad_scanout ? 2 : 1;
+ 		}
+ 
+ 		bool is_raw_circuit1 =
+@@ -4837,8 +5182,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 			                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+ 			                  info.dst_stage, info.dst_access);
+ 
+-			result.internal_width = result.image->get_width() >> int(high_resolution_scanout);
+-			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
++			result.internal_width = result.image->get_width() >> scanout_shift;
++			result.internal_height = result.image->get_height() >> scanout_shift;
+ 			result.double_strike = double_strike;
+ 
+ 			flush_submit(0);
+@@ -4848,8 +5193,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 	result.internal_width = mode_width;
+ 	result.internal_height = mode_height;
+-	image_info.width = mode_width << int(high_resolution_scanout);
+-	image_info.height = mode_height << int(high_resolution_scanout);
++	image_info.width = mode_width << scanout_shift;
++	image_info.height = mode_height << scanout_shift;
+ 
+ 	if (field_aware_rendering)
+ 	{
+@@ -4920,10 +5265,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				vp.x *= float(1 << scanout_shift);
++				vp.y *= float(1 << scanout_shift);
++				vp.width *= float(1 << scanout_shift);
++				vp.height *= float(1 << scanout_shift);
+ 
+ 				if (field_aware_rendering && !info.phase)
+ 					vp.y -= 1.0f;
+@@ -4953,10 +5298,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 
+ 			if (high_resolution_scanout)
+ 			{
+-				vp.x *= 2.0f;
+-				vp.y *= 2.0f;
+-				vp.width *= 2.0f;
+-				vp.height *= 2.0f;
++				vp.x *= float(1 << scanout_shift);
++				vp.y *= float(1 << scanout_shift);
++				vp.width *= float(1 << scanout_shift);
++				vp.height *= float(1 << scanout_shift);
+ 
+ 				if (field_aware_rendering && !info.phase)
+ 					vp.y -= 1.0f;
+@@ -5084,7 +5429,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
  			// Is the write-back filtered at all? Probably not, but whatever.
  			cmd.set_texture(0, 1, *view, Vulkan::StockSampler::NearestClamp);
  			cmd.checkpoint("ext-feedback");
@@ -3318,7 +3458,7 @@ index 62882ab..b7b1972 100644
  #ifdef __cplusplus
  }
 diff --git a/gs/shaders/sample_circuit.frag b/gs/shaders/sample_circuit.frag
-index f8acb20..e43eea4 100644
+index f8acb20..881f13c 100644
 --- a/gs/shaders/sample_circuit.frag
 +++ b/gs/shaders/sample_circuit.frag
 @@ -33,7 +33,7 @@ layout(push_constant) uniform Registers
@@ -3330,7 +3470,7 @@ index f8acb20..e43eea4 100644
      uint phase_stride;
  } registers;
  
-@@ -95,8 +95,56 @@ bool super_sample_is_valid(uint addr)
+@@ -95,8 +95,71 @@ bool super_sample_is_valid(uint addr)
  }
  #endif
  
@@ -3378,6 +3518,21 @@ index f8acb20..e43eea4 100644
 +
  void main()
  {
++    // 17: every sample of 16x is a pixel of its own, four times the width and height.
++    if (SUPER_SAMPLES == 17)
++    {
++        uvec2 at = uvec2(gl_FragCoord.xy);
++        uvec2 c = (at >> 2) * uvec2(1u, registers.phase_stride) + uvec2(registers.dbx, registers.dby + (registers.phase & 0xffffu));
++        uint slice = (at.y & 1u) | ((at.x & 1u) << 1u) | ((at.y & 2u) << 1u) | ((at.x & 2u) << 2u);
++#if PROMOTED
++        FragColor = sample_vram(c, 1u + slice);
++#else
++        uint a = swizzle_PS2(c.x, c.y, registers.fbp * PGS_BLOCKS_PER_PAGE, registers.fbw, PSM, VRAM_MASK);
++        FragColor = sample_vram(a, super_sample_is_valid(a) ? 2u + slice : 0u);
++#endif
++        return;
++    }
++
 +    if (SUPER_SAMPLES == 2)
 +    {
 +        FragColor = checkerboard(ivec2(gl_FragCoord.xy));
@@ -3387,7 +3542,7 @@ index f8acb20..e43eea4 100644
      uvec2 super_sampled_coord = uvec2(gl_FragCoord.xy);
      uvec2 single_sampled_coord;
      if (SUPER_SAMPLES >= 4)
-@@ -106,7 +154,7 @@ void main()
+@@ -106,7 +169,7 @@ void main()
  
      // Is this how full-height interlace is supposed to work? :|
      uvec2 coord = single_sampled_coord * uvec2(1u, registers.phase_stride) +
@@ -3396,7 +3551,7 @@ index f8acb20..e43eea4 100644
  
  #if PROMOTED
      #define addr coord
-@@ -118,7 +166,6 @@ void main()
+@@ -118,7 +181,6 @@ void main()
  
      if (SUPER_SAMPLES == 1)
      {

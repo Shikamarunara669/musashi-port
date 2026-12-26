@@ -284,7 +284,7 @@ int main(int argc, char **argv)
 			info.force_progressive = true;
 			info.anti_blur = true;
 			info.adapt_to_internal_horizontal_resolution = true;
-			info.high_resolution_scanout = getenv("PGS_HI") != nullptr;
+			info.high_resolution_scanout = getenv("PGS_HI") != nullptr; info.quad_resolution_scanout = getenv("PGS_HI4") != nullptr;
 			iface.flush();
 			ScanoutResult res = iface.vsync(info);
 			uint64_t sum = 0;

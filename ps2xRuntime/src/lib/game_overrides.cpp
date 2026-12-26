@@ -572,7 +572,7 @@ namespace
         }
         if (!onFrame && g_musashiMode.load(std::memory_order_relaxed) == 0x65u)
         {
-            if (s.x1 <= 340.0f && s.y1 <= 145.0f) // dials, HP / MP bars
+            if ((s.x1 <= 340.0f && s.y1 <= 145.0f) || (s.x1 <= 110.0f && s.y1 <= 260.0f)) // dials, HP / MP bars; the focus gauge slides out below
                 r = {0.0f, 0.0f, squeeze * hud, hud};
             else if (s.x0 >= 380.0f && s.y0 >= 315.0f) // radar
                 r = {512.0f, 448.0f, squeeze * hud, hud};

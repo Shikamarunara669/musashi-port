@@ -33,10 +33,12 @@ std::atomic<bool> g_ps2xOverlayPromptVisible{false};
 std::atomic<bool (*)(const uint8_t *)> g_ps2xOverlayAllowedFn{nullptr};
 std::atomic<int> g_ps2xPgsSuperSampling{1};
 std::atomic<bool> g_ps2xPgsHiResScanout{false};
+std::atomic<bool> g_ps2xPgsQuadScanout{false}; // 2048x1792: every sample of 16x is a pixel
 std::atomic<bool> g_ps2xPgsNewTextures{false};
 std::atomic<bool> g_ps2xGameBlur{false}; // the game's own background blur (it leaves copies of the characters beside them)
 std::string g_ps2xPgsTexturePack; // textures/new.pak beside the settings file; empty: there is none. Set before the GS starts.
 std::atomic<int> g_ps2xPgsMaxSuperSampling{16};
+std::atomic<bool> g_ps2xPgsStrong{false}; // a graphics card of its own (gs_pgs_bridge.cpp)
 std::atomic<bool> g_ps2xPgsDynamicSuperSampling{false};
 // Cheats a game override offers in the menu (game_overrides.cpp sets them): name, one-line hint, and a function
 // called every frame on the host thread with guest RAM while the cheat is on.
@@ -71,7 +73,7 @@ namespace ps2xov
     {
         int winMode = 0;      // 0 windowed, 1 fullscreen, 2 borderless
         int resW = 960, resH = 720;
-        int internalRes = 1;  // 1 or 2 (from the samples of 2x anti-aliasing and up); ssaa automatic chooses by itself
+        int internalRes = 1;  // 1, 2 (from the samples of 2x anti-aliasing and up) or 4 (from 16x); ssaa automatic chooses by itself
         int ssaa = 0;         // 0 automatic, 1, 2, 4, 8, 16
         int aspect = 0;       // 0 4:3, 1 16:9 stretched, 2 fill window, 3 16:9 wide (the camera sees more)
         int hud = 100;        // HUD size in percent
@@ -124,7 +126,7 @@ namespace ps2xov
                     const int n = std::atoi(v.c_str());
                     if (k == "display_mode") g_set.winMode = (v == "fullscreen") ? 1 : (v == "borderless") ? 2 : 0;
                     else if (k == "resolution") { int w = 0, h = 0; if (std::sscanf(v.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240) { g_set.resW = w; g_set.resH = h; } }
-                    else if (k == "internal_resolution") g_set.internalRes = std::max(1, std::min(2, n));
+                    else if (k == "internal_resolution") g_set.internalRes = n >= 4 ? 4 : std::max(1, std::min(2, n));
                     else if (k == "ssaa") g_set.ssaa = (v == "auto") ? 0 : (n == 2 || n == 4 || n == 8 || n == 16) ? n : 1;
                     else if (k == "aspect") g_set.aspect = (v == "16:9") ? 1 : (v == "fill") ? 2 : (v == "wide") ? 3 : 0;
                     else if (k == "hud_size") g_set.hud = std::max(50, std::min(150, n));
@@ -152,7 +154,8 @@ namespace ps2xov
                 g_ps2xGameBlur.store(g_set.blur);
             }
             g_ps2xPgsSuperSampling.store(g_set.ssaa);
-            g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2); });
+            g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
+        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4); });
     }
 
     // For the paraLLEl-GS bridge: the SSAA rate wanted at start (decides whether SSAA can change live).
@@ -767,7 +770,7 @@ void main()
     // What the GPU renders itself for a requested internal resolution (the rest is FSR-upscaled).
     static int realInternal(int requested, int ssaa)
     {
-        return (requested >= 2 && ssaa >= 2) ? 2 : 1;
+        return requested >= 4 && ssaa == 16 ? 4 : requested >= 2 && ssaa >= 2 ? 2 : 1;
     }
 
     static const char *ssaaName(int n)
@@ -829,6 +832,7 @@ void main()
             applyVsync(g_set.vsync);
         g_ps2xPgsSuperSampling.store(g_set.ssaa);
         g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
+        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4);
         g_ps2xPgsNewTextures.store(g_set.newTex);
         g_ps2xGameBlur.store(g_set.blur);
         save();
@@ -864,7 +868,9 @@ void main()
         case I_INTERNAL:
             if (p.ssaa == 0) // automatic: chosen while playing
                 break;
-            p.internalRes = std::max(1, std::min(2, p.internalRes + dir));
+            p.internalRes = dir > 0 ? std::min(p.internalRes * 2, maxSS >= 16 ? 4 : 2) : std::max(1, p.internalRes / 2);
+            if (p.internalRes == 4)
+                p.ssaa = 16;
             // The picture of twice the size is made from the samples of anti-aliasing.
             if (p.internalRes >= 2 && p.ssaa < 2 && maxSS >= 2)
                 p.ssaa = 2;
@@ -881,6 +887,8 @@ void main()
             p.ssaa = kRates[i];
             if (p.ssaa == 1)
                 p.internalRes = 1;
+            else if (p.ssaa != 16)
+                p.internalRes = std::min(p.internalRes, 2);
             break;
         }
         case I_FILTER:
@@ -1067,7 +1075,7 @@ void main()
                 static char ib[64];
                 if (p.ssaa == 0)
                 {
-                    std::snprintf(ib, sizeof(ib), "Auto  (up to 1024 x 896)");
+                    std::snprintf(ib, sizeof(ib), "Auto  (up to %s)", g_ps2xPgsStrong.load() ? "2048 x 1792" : "1024 x 896");
                     enabled = false;
                 }
                 else
@@ -1137,7 +1145,7 @@ void main()
         {
         case I_MODE: hint = "Window, fullscreen or borderless"; break;
         case I_RES: hint = p.winMode == 1 ? "Screen mode used in fullscreen" : "Window size"; break;
-        case I_INTERNAL: hint = p.ssaa == 0 ? "Double where 60 fps allow it" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
+        case I_INTERNAL: hint = p.ssaa == 0 ? "The highest that keeps 60 fps" : p.internalRes == 4 ? "Four times the width and height: the sharpest" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
         case I_SSAA: hint = p.ssaa == 0 ? "The best that keeps 60 fps in each place" : p.ssaa > 1 ? "Smoother edges; each step costs GPU time" : "No anti-aliasing (fastest)"; break;
         case I_FILTER: hint = p.filter == 2 ? "AMD FSR 1.0: edge-aware upscale + sharpening" : p.filter == 1 ? "Bilinear blending" : "Crisp pixels, no blending"; break;
         case I_ASPECT: hint = p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
@@ -1856,7 +1864,7 @@ void main()
                 const int n = std::atoi(v);
                 if (key == "display_mode") p.winMode = val == "fullscreen" ? 1 : val == "borderless" ? 2 : 0;
                 else if (key == "resolution") std::sscanf(v, "%dx%d", &p.resW, &p.resH);
-                else if (key == "internal_resolution") p.internalRes = std::max(1, std::min(2, n));
+                else if (key == "internal_resolution") p.internalRes = n >= 4 ? 4 : std::max(1, std::min(2, n));
                 else if (key == "ssaa") p.ssaa = val == "auto" ? 0 : n;
                 else if (key == "aspect") p.aspect = val == "16:9" ? 1 : val == "fill" ? 2 : val == "wide" ? 3 : 0;
                 else if (key == "filter") p.filter = val == "sharp" ? 0 : val == "smooth" ? 1 : 2;

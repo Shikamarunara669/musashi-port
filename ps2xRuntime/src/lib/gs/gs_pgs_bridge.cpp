@@ -34,7 +34,7 @@
 // Display settings (ps2x_overlay_menu.inl in ps2_runtime.cpp): SSAA rate and 2x high-resolution scanout.
 int ps2xSettingsStartupSuperSampling();
 extern std::atomic<int> g_ps2xPgsSuperSampling;
-extern std::atomic<bool> g_ps2xPgsHiResScanout;
+extern std::atomic<bool> g_ps2xPgsHiResScanout, g_ps2xPgsQuadScanout, g_ps2xPgsStrong;
 extern std::atomic<bool> g_ps2xPgsNewTextures;
 extern std::string g_ps2xPgsTexturePack;
 extern std::atomic<int> g_ps2xPgsMaxSuperSampling;
@@ -308,6 +308,8 @@ namespace
                 opts.dynamic_super_sampling = ss0 != 1; // 0 = automatic
                 opts.super_sampling = ParallelGS::SuperSampling(ss0 > 1 ? ss0 : 1);
                 m_curHiRes = ss0 >= 2 && g_ps2xPgsHiResScanout.load();
+                m_curQuad = ss0 == 16 && g_ps2xPgsQuadScanout.load();
+                g_ps2xPgsStrong.store(m_device.get_gpu_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
                 opts.super_sampled_textures = m_curHiRes; // the game copies its finished frame as a texture
                 g_ps2xPgsDynamicSuperSampling.store(opts.dynamic_super_sampling);
                 m_curSuperSampling = ss0 > 1 ? ss0 : 1;
@@ -568,6 +570,7 @@ namespace
             info.anti_blur = true;
             info.adapt_to_internal_horizontal_resolution = true;
             info.high_resolution_scanout = m_curHiRes && m_curSuperSampling >= 2;
+            info.quad_resolution_scanout = m_curQuad && m_curSuperSampling == 16;
             m_iface.flush();
             ParallelGS::ScanoutResult res = m_iface.vsync(info);
             // New textures switched on or off in the settings menu.
@@ -590,6 +593,7 @@ namespace
                 }
                 const int want = asked == 0 ? (step == 7 ? 16 : step == 6 ? 8 : step == 3 ? 2 : std::min(step, 4)) : std::max(1, std::min(asked, g_ps2xPgsMaxSuperSampling.load()));
                 const bool hiRes = asked == 0 ? step == 3 || step >= 5 : want >= 2 && g_ps2xPgsHiResScanout.load(std::memory_order_relaxed);
+                m_curQuad = asked == 0 ? step == 7 : hiRes && want == 16 && g_ps2xPgsQuadScanout.load(std::memory_order_relaxed);
                 if (want != m_curSuperSampling || hiRes != m_curHiRes)
                 {
                     m_iface.set_super_sampling_rate(ParallelGS::SuperSampling(want), true, hiRes);
@@ -668,7 +672,7 @@ namespace
             auto &a = m_auto;
             const int curStep = !m_curHiRes ? m_curSuperSampling : m_curSuperSampling == 2 ? 3 : m_curSuperSampling <= 4 ? 5 : m_curSuperSampling <= 8 ? 6 : 7;
             // A graphics card of its own: 8x and 16x too (steps 6 and 7), and no step back in loading screens.
-            const bool strong = m_device.get_gpu_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            const bool strong = g_ps2xPgsStrong.load(std::memory_order_relaxed);
             a.busy += m_iface.consume_gpu_busy_ms();
             if (++a.frames < 8)
                 return curStep;
@@ -810,6 +814,7 @@ namespace
         bool m_initDone = false, m_initOk = false;
 
         int m_curSuperSampling = 1;
+        bool m_curQuad = false; // 2048x1792 from the samples of 16x
         bool m_curHiRes = false; // 1024x896 from the samples of 4x and up
         struct
         {

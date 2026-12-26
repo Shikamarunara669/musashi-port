@@ -23,6 +23,12 @@ if not exist "%SRC%\ps2xRuntime\src\dlls\dll_MenuDLL.cpp" (
   echo unpacking the game code
   tar -xf "%ROOT%\source\game-code.tar.gz" -C "%SRC%\ps2xRuntime"
 )
+rem Changed files sent as one archive: unpacked over the source once.
+if exist "%ROOT%\source\update.tar.gz" (
+  echo unpacking the update
+  tar -xf "%ROOT%\source\update.tar.gz" -C "%SRC%\ps2xRuntime"
+  move /y "%ROOT%\source\update.tar.gz" "%ROOT%\source\update_done.tar.gz"
+)
 echo step: configure
 if not exist "%ROOT%\build\build.ninja" (
   cmake -S "%SRC%" -B "%ROOT%\build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DPS2X_ENABLE_LTO=OFF -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF -DPS2X_ENABLE_SCCACHE=OFF -DPS2X_BUILD_RECOMP=OFF -DPS2X_BUILD_ANALYZER=OFF -DPS2X_BUILD_TEST=OFF -DPS2X_BUILD_STUDIO=OFF
@@ -31,8 +37,16 @@ if not exist "%ROOT%\build\build.ninja" (
 echo step: compile %time%
 ninja -C "%ROOT%\build" -k 20 ps2EntryRunner
 if errorlevel 1 exit 92
-copy /y "%ROOT%\build\ps2xRuntime\ps2EntryRunner.exe" "%ROOT%\game\Musashi.exe"
-if errorlevel 1 (echo Musashi.exe is in use: close the game and run build again & exit 93)
+echo waiting until the game is closed, then replacing it %time%
+set TRIES=0
+:replace
+copy /y "%ROOT%\build\ps2xRuntime\ps2EntryRunner.exe" "%ROOT%\game\Musashi.exe" > nul 2>&1
+if not errorlevel 1 goto replaced
+set /a TRIES+=1
+if %TRIES% geq 900 (echo Musashi.exe is still in use & exit 93)
+ping -n 3 127.0.0.1 > nul
+goto replace
+:replaced
 copy /y "%ROOT%\build\ps2xRuntime\*.dll" "%ROOT%\game\"
 echo step: done %time%
 exit 0

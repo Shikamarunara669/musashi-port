@@ -83,5 +83,60 @@
   "no": 561,
   "why": "plain concrete: pebbles drawn in (half strength now)",
   "state": "half"
+ },
+ "d27c3ab972af8067": {
+  "no": 869,
+  "why": "camouflage cloth: stitched border lost, spots washed out",
+  "state": "present version"
+ },
+ "6cee96a5a6148574": {
+  "no": 769,
+  "why": "blurry fire scene: light balls and blocks drawn in",
+  "state": "present version"
+ },
+ "7325338451cdaa6b": {
+  "no": 904,
+  "why": "flower petals: pixel steps kept instead of smooth edges",
+  "state": "present version"
+ },
+ "0fc142d454966ce1": {
+  "no": 909,
+  "why": "red fern and twig: pixel steps kept",
+  "state": "present version"
+ },
+ "ffc1c45464fddbcc": {
+  "no": 910,
+  "why": "braided wood band: turned into square blocks",
+  "state": "present version"
+ },
+ "6c2e998a50012f5c": {
+  "no": 972,
+  "why": "braided wood band (second colour): turned into square blocks",
+  "state": "present version"
+ },
+ "085019a63f3c7de0": {
+  "no": 971,
+  "why": "mossy brown ground: turned into small tiles",
+  "state": "present version"
+ },
+ "1c768e69a8b477af": {
+  "no": 682,
+  "why": "switch panel: blue arrow with stepped edge, small lettering changed",
+  "state": "present version"
+ },
+ "16209f674c9c4360": {
+  "no": 883,
+  "why": "plain pale wall: too many cracks (half strength now)",
+  "state": "half"
+ },
+ "17eff1fc156664db": {
+  "no": 937,
+  "why": "plain pale wall: too many cracks (half strength now)",
+  "state": "half"
+ },
+ "5cc52a35e46642a7": {
+  "no": 995,
+  "why": "plain pale wall: too many cracks (half strength now)",
+  "state": "half"
  }
 }

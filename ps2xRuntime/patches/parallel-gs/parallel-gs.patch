@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..5c70215 100644
+index ea00016..cbfe249 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -1,3 +1,13 @@
@@ -39,7 +39,7 @@ index ea00016..5c70215 100644
  	return false;
  }
  
-+namespace { struct RpStats { unsigned long n[16]={}, prims[16]={}, inst=0, small=0, ct[8]={}; ~RpStats(){ if(!getenv("PGS_RP_STATS")) return; const char *nm[]={"FBPointer","Overflow","TexHazard","CopyHazard","Submission","Pressure","HostAccess","?","FeedbackMode","FeedbackPSM"}; for(int i=0;i<10;i++) if(n[i]) fprintf(stderr,"[rpstat] %-10s passes %lu prims %lu\n",nm[i],n[i],prims[i]); fprintf(stderr,"[rpstat] instances %lu passes<64prims %lu coarse3..6 %lu %lu %lu %lu\n",inst,small,ct[3],ct[4],ct[5],ct[6]); } } g_rpstats; }
++namespace { struct RpStats { unsigned long n[16]={}, prims[16]={}, inst=0, fewPrims=0, ct[8]={}; ~RpStats(){ if(!getenv("PGS_RP_STATS")) return; const char *nm[]={"FBPointer","Overflow","TexHazard","CopyHazard","Submission","Pressure","HostAccess","?","FeedbackMode","FeedbackPSM"}; for(int i=0;i<10;i++) if(n[i]) fprintf(stderr,"[rpstat] %-10s passes %lu prims %lu\n",nm[i],n[i],prims[i]); fprintf(stderr,"[rpstat] instances %lu passes<64prims %lu coarse3..6 %lu %lu %lu %lu\n",inst,fewPrims,ct[3],ct[4],ct[5],ct[6]); } } g_rpstats; }
  void GSInterface::flush_render_pass(FlushReason reason)
  {
  	ParallelGS::RenderPass rp = {};
@@ -55,7 +55,7 @@ index ea00016..5c70215 100644
  		}
  
  		rp.num_instances = render_pass.num_instances;
-+		{ unsigned r = unsigned(reason) & 15; g_rpstats.n[r]++; g_rpstats.prims[r] += rp.num_primitives; g_rpstats.inst += rp.num_instances; if (rp.num_primitives < 64) g_rpstats.small++; g_rpstats.ct[rp.coarse_tile_size_log2 & 7]++;
++		{ unsigned r = unsigned(reason) & 15; g_rpstats.n[r]++; g_rpstats.prims[r] += rp.num_primitives; g_rpstats.inst += rp.num_instances; if (rp.num_primitives < 64) g_rpstats.fewPrims++; g_rpstats.ct[rp.coarse_tile_size_log2 & 7]++;
 +		  static unsigned long seq = 0; seq++; if (getenv("PGS_RP_STATS") && seq >= (getenv("PGS_RP_FROM") ? strtoul(getenv("PGS_RP_FROM"), nullptr, 10) : 3000ul) && seq < (getenv("PGS_RP_FROM") ? strtoul(getenv("PGS_RP_FROM"), nullptr, 10) : 3000ul) + 50) { auto &i0 = render_pass.instances[0]; fprintf(stderr, "[rp] %lu r%u prims %u inst %u fbp %x fbw %u psm %x bb %d,%d-%d,%d zbp %x tex %zu ctx%u\n", seq, r, rp.num_primitives, rp.num_instances, unsigned(i0.frame.desc.FBP), unsigned(i0.frame.desc.FBW), unsigned(i0.frame.desc.PSM), i0.bb.x, i0.bb.y, i0.bb.z, i0.bb.w, unsigned(i0.zbuf.desc.ZBP), render_pass.tex_infos.size(), 0u); } }
  
  		// It's possible the last RP instance was added, but there are no primitives yet, since

@@ -62,9 +62,10 @@ std::atomic<bool (*)(uint8_t *, int, int)> g_ps2xWarpFn{nullptr};
 // Level row: level reached now (0: no game loaded) and raising it. 30 is the top.
 std::atomic<int (*)(const uint8_t *)> g_ps2xLevelGet{nullptr};
 std::atomic<bool (*)(uint8_t *, int)> g_ps2xLevelSet{nullptr};
-// Widescreen: the game's function gets the setting each frame, sets its camera and says whether the picture is 16:9 now
+// Widescreen: the game's function gets the wanted shape each frame (width / height, 0: 4:3), sets its camera and says
+// whether the picture has that shape now
 // (movies and title screens stay 4:3). HUD size in percent, for the game's own scaling of its 2D parts.
-std::atomic<bool (*)(uint8_t *, bool, int)> g_ps2xWideFn{nullptr};
+std::atomic<bool (*)(uint8_t *, float, int)> g_ps2xWideFn{nullptr};
 std::atomic<int> g_ps2xCheatCount{0}; // set by the bridge at init: SSAA can change live
 
 namespace ps2xov
@@ -75,7 +76,7 @@ namespace ps2xov
         int resW = 960, resH = 720;
         int internalRes = 1;  // 1, 2 (from the samples of 2x anti-aliasing and up) or 4 (from 16x); ssaa automatic chooses by itself
         int ssaa = 0;         // 0 automatic, 1, 2, 4, 8, 16
-        int aspect = 0;       // 0 4:3, 1 16:9 stretched, 2 fill window, 3 16:9 wide (the camera sees more)
+        int aspect = 0;       // 0 4:3, 1 16:9 stretched, 2 fill window, 3 16:9 wide (the camera sees more), 4 16:10 wide
         int hud = 100;        // HUD size in percent
         bool blur = false;    // the game's own background blur
         bool newTex = true;   // the textures of the pack, if there is one
@@ -94,7 +95,7 @@ namespace ps2xov
         {640, 480}, {800, 600}, {960, 720}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800}, {1280, 960},
         {1280, 1024}, {1360, 768}, {1366, 768}, {1440, 900}, {1440, 1080}, {1600, 900}, {1600, 1200}, {1680, 1050},
         {1920, 1080}, {1920, 1200}, {1920, 1440}, {2048, 1536}, {2560, 1080}, {2560, 1440}, {2560, 1600},
-        {2880, 2160}, {3200, 1800}, {3440, 1440}, {3840, 1600}, {3840, 2160}};
+        {2880, 1800}, {2880, 2160}, {3024, 1890}, {3200, 1800}, {3440, 1440}, {3456, 2160}, {3840, 1600}, {3840, 2160}};
 
     static Settings g_set;          // applied
     static bool g_wideNow = false;  // 16:9 wide: the game draws a wide picture now
@@ -128,7 +129,7 @@ namespace ps2xov
                     else if (k == "resolution") { int w = 0, h = 0; if (std::sscanf(v.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240) { g_set.resW = w; g_set.resH = h; } }
                     else if (k == "internal_resolution") g_set.internalRes = n >= 4 ? 4 : std::max(1, std::min(2, n));
                     else if (k == "ssaa") g_set.ssaa = (v == "auto") ? 0 : (n == 2 || n == 4 || n == 8 || n == 16) ? n : 1;
-                    else if (k == "aspect") g_set.aspect = (v == "16:9") ? 1 : (v == "fill") ? 2 : (v == "wide") ? 3 : 0;
+                    else if (k == "aspect") g_set.aspect = (v == "16:9") ? 1 : (v == "fill") ? 2 : (v == "wide") ? 3 : (v == "wide16:10") ? 4 : 0;
                     else if (k == "hud_size") g_set.hud = std::max(50, std::min(150, n));
                     else if (k == "background_blur") g_set.blur = (v == "original");
                     else if (k == "textures") g_set.newTex = (v != "original");
@@ -179,7 +180,7 @@ namespace ps2xov
                 std::fprintf(f, "ssaa = auto\n");
             else
                 std::fprintf(f, "ssaa = %d\n", g_set.ssaa);
-            std::fprintf(f, "aspect = %s\n", g_set.aspect == 1 ? "16:9" : g_set.aspect == 2 ? "fill" : g_set.aspect == 3 ? "wide" : "4:3");
+            std::fprintf(f, "aspect = %s\n", g_set.aspect == 1 ? "16:9" : g_set.aspect == 2 ? "fill" : g_set.aspect == 3 ? "wide" : g_set.aspect == 4 ? "wide16:10" : "4:3");
             std::fprintf(f, "hud_size = %d\n", g_set.hud);
             std::fprintf(f, "background_blur = %s\n", g_set.blur ? "original" : "off");
             std::fprintf(f, "textures = %s\n", g_set.newTex ? "new" : "original");
@@ -896,14 +897,14 @@ void main()
             break;
         case I_ASPECT:
         {
-            // 4:3, 16:9 wide (when the game has it), 16:9 stretched, fill
-            static const int kOrder[4] = {0, 3, 1, 2};
+            // 4:3, 16:9 and 16:10 wide (when the game has it), 16:9 stretched, fill
+            static const int kOrder[5] = {0, 3, 4, 1, 2};
             int i = 0;
-            while (i < 3 && kOrder[i] != p.aspect)
+            while (i < 4 && kOrder[i] != p.aspect)
                 ++i;
             do
-                i = (i + dir + 4) % 4;
-            while (kOrder[i] == 3 && !g_ps2xWideFn.load());
+                i = (i + dir + 5) % 5;
+            while (kOrder[i] >= 3 && !g_ps2xWideFn.load());
             p.aspect = kOrder[i];
             break;
         }
@@ -1086,7 +1087,7 @@ void main()
             }
             case I_SSAA: label = "Anti-aliasing"; value = ssaaName(p.ssaa); changed = p.ssaa != s.ssaa; break;
             case I_FILTER: label = "Upscaling"; value = p.filter == 0 ? "Sharp pixels" : p.filter == 1 ? "Smooth" : "FSR 1.0"; changed = p.filter != s.filter; break;
-            case I_ASPECT: label = "Aspect ratio"; value = p.aspect == 1 ? "16:9 Stretched" : p.aspect == 2 ? "Fill window" : p.aspect == 3 ? "16:9 Wide" : "4:3 Original"; changed = p.aspect != s.aspect; break;
+            case I_ASPECT: label = "Aspect ratio"; value = p.aspect == 1 ? "16:9 Stretched" : p.aspect == 2 ? "Fill window" : p.aspect == 3 ? "16:9 Wide" : p.aspect == 4 ? "16:10 Wide" : "4:3 Original"; changed = p.aspect != s.aspect; break;
             case I_HUD:
                 label = "HUD size";
                 if (!g_ps2xWideFn.load()) { value = "Original"; enabled = false; }
@@ -1148,7 +1149,7 @@ void main()
         case I_INTERNAL: hint = p.ssaa == 0 ? "The highest that keeps 60 fps" : p.internalRes == 4 ? "Four times the width and height: the sharpest" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
         case I_SSAA: hint = p.ssaa == 0 ? "The best that keeps 60 fps in each place" : p.ssaa > 1 ? "Smoother edges; each step costs GPU time" : "No anti-aliasing (fastest)"; break;
         case I_FILTER: hint = p.filter == 2 ? "AMD FSR 1.0: edge-aware upscale + sharpening" : p.filter == 1 ? "Bilinear blending" : "Crisp pixels, no blending"; break;
-        case I_ASPECT: hint = p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
+        case I_ASPECT: hint = p.aspect == 4 ? "For 16:10 screens like MacBooks: more at the sides, nothing stretched" : p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
         case I_HUD: hint = "Health dials and radar"; break;
         case I_BLUR: hint = "Off: no ghost images"; break;
         case I_VSYNC: hint = "On avoids tearing"; break;
@@ -1672,7 +1673,8 @@ void main()
         if (W < 1.0f || H < 1.0f || tex.width < 1 || tex.height < 1)
             return;
         const float dpi = std::max(1.0f, static_cast<float>(GetRenderHeight()) / H);
-        const float ar = g_set.aspect == 2 ? 0.0f : (g_set.aspect == 1 || (g_set.aspect == 3 && g_wideNow)) ? 16.0f / 9.0f : 4.0f / 3.0f;
+        const float ar = g_set.aspect == 2 ? 0.0f : (g_set.aspect == 1 || (g_set.aspect == 3 && g_wideNow)) ? 16.0f / 9.0f
+                         : (g_set.aspect == 4 && g_wideNow) ? 1.6f : 4.0f / 3.0f;
         const auto show = [dpi](Texture2D &t, bool flipped, Rectangle px)
         {
             const float w = static_cast<float>(t.width), h = static_cast<float>(t.height);
@@ -1866,7 +1868,7 @@ void main()
                 else if (key == "resolution") std::sscanf(v, "%dx%d", &p.resW, &p.resH);
                 else if (key == "internal_resolution") p.internalRes = n >= 4 ? 4 : std::max(1, std::min(2, n));
                 else if (key == "ssaa") p.ssaa = val == "auto" ? 0 : n;
-                else if (key == "aspect") p.aspect = val == "16:9" ? 1 : val == "fill" ? 2 : val == "wide" ? 3 : 0;
+                else if (key == "aspect") p.aspect = val == "16:9" ? 1 : val == "fill" ? 2 : val == "wide" ? 3 : val == "wide16:10" ? 4 : 0;
                 else if (key == "filter") p.filter = val == "sharp" ? 0 : val == "smooth" ? 1 : 2;
                 else if (key == "vsync") p.vsync = n != 0;
                 else if (key == "hud_size") p.hud = n;
@@ -2024,7 +2026,7 @@ void main()
         liveRam(rdram);
         cheatsApply(const_cast<uint8_t *>(rdram));
         if (const auto wide = g_ps2xWideFn.load(); wide && rdram)
-            g_wideNow = wide(const_cast<uint8_t *>(rdram), g_set.aspect == 3, g_set.hud);
+            g_wideNow = wide(const_cast<uint8_t *>(rdram), g_set.aspect == 3 ? 16.0f / 9.0f : g_set.aspect == 4 ? 1.6f : 0.0f, g_set.hud);
         if (const auto levelGet = g_ps2xLevelGet.load(); levelGet && rdram)
         {
             if (g_st.levelGo > 0)

@@ -8,7 +8,7 @@ it, textures, music or saves. Not affiliated with Sony or Square Enix.
 
 ## What is added on top of PS2Recomp
 - paraLLEl-GS (Vulkan) renderer with sharper 2x/4x output and automatic quality
-- true 16:9, HUD size, in-game display settings, cheats menu
+- true 16:9 and 16:10, HUD size, in-game display settings, cheats menu
 - picture scaling, FSR 1 upscaling, frame generation for screens of 90 Hz or more
 - replacement texture packs (tools only, packs are not included)
 - many runtime fixes: video, sound, memory card, timing, controllers

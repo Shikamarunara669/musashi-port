@@ -280,7 +280,7 @@ extern std::atomic<bool (*)(uint8_t *, int, int)> g_ps2xWarpFn;
 extern std::atomic<int (*)(const uint8_t *)> g_ps2xLevelGet;
 extern std::atomic<bool (*)(uint8_t *, int)> g_ps2xLevelSet;
 extern std::atomic<uint32_t> g_ps2xLateReadbackRa; // Kernel/Stubs/GS.cpp
-extern std::atomic<bool (*)(uint8_t *, bool, int)> g_ps2xWideFn;
+extern std::atomic<bool (*)(uint8_t *, float, int)> g_ps2xWideFn;
 extern std::atomic<bool> g_ps2xGameBlur;
 extern std::atomic<int64_t> g_ps2xMpegLastActiveNs; // ps2_pad.cpp
 // Same as in third_party/parallel-gs/gs/gs_interface.hpp.
@@ -479,11 +479,12 @@ namespace
     }
     // ---- Widescreen and HUD size.
     // GRAPHDEF::ASPECT_RATE_X (0x3DD108, 0.8) scales x in the view-screen and view-clip matrices: 0.6 shows 4/3 as much
-    // at the sides in the same 512 pixels, which the display then shows as 16:9. The 2D parts are squeezed back here:
+    // at the sides in the same 512 pixels, which the display then shows as 16:9 (16:10: 0.667, 6/5 as much). The 2D parts are squeezed back here:
     // a gameplay frame draws the world into FBP 0, blurs it (sprites that read the frame), then the HUD; menus draw on
     // the shown picture (FBP 0x70) after the copy of the frame into it.
     constexpr uint32_t kMusashiAspectX = 0x003DD108u;
     std::atomic<bool> g_musashiWide{false};
+    std::atomic<float> g_musashiSqueeze{1.0f}; // 4:3 over the picture's shape: 0.75 for 16:9, 0.833 for 16:10
     std::atomic<int> g_musashiHud{100};
     std::atomic<uint32_t> g_musashiMode{0u};
 
@@ -532,7 +533,7 @@ namespace
             // World map: its night-sky backdrop (a far, flat grid, exactly as wide as the 4:3 picture) must reach the sides.
             if (!g_musashiWide.load(std::memory_order_relaxed) || s.zmax > 470u || (s.tex0 & 0x3FFFFFFFFull) != 0x221312300ull)
                 return false;
-            r = {256.0f, 224.0f, 1.4f, 1.0f};
+            r = {256.0f, 224.0f, 1.05f / g_musashiSqueeze.load(std::memory_order_relaxed), 1.0f};
             return true;
         }
         if (s.reads_frame)
@@ -594,7 +595,7 @@ namespace
         if (!s.textured && std::fmod(s.x0, 32.0f) == 0.0f && std::fmod(s.x1, 32.0f) == 0.0f && w >= 32.0f &&
             (s.y0 <= 0.0f || s.y1 >= 448.0f))
             return false;
-        const float squeeze = wide ? 0.75f : 1.0f;
+        const float squeeze = wide ? g_musashiSqueeze.load(std::memory_order_relaxed) : 1.0f;
         r = {256.0f, 224.0f, squeeze, 1.0f};
         if (bubble)
         {
@@ -645,7 +646,7 @@ namespace
         return true;
     }
 
-    bool musashiWideFrame(uint8_t *rdram, bool wanted, int hudPercent) // display thread, each frame
+    bool musashiWideFrame(uint8_t *rdram, float shape, int hudPercent) // display thread, each frame
     {
         static bool hooked = false;
         if (!hooked)
@@ -680,11 +681,13 @@ namespace
         std::memcpy(&aspect, rdram + kMusashiAspectX, 4);
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const bool movie = now - g_ps2xMpegLastActiveNs.load(std::memory_order_relaxed) < 400000000ll;
-        const bool wide = wanted && mode >= 0x60u && mode < 0x1000u && !movie; // in game, its menus and its save screen
-        const float target = wide ? 0.6f : 0.8f;
+        const bool wide = shape > 1.4f && mode >= 0x60u && mode < 0x1000u && !movie; // in game, its menus and its save screen
+        const float squeeze = wide ? (4.0f / 3.0f) / shape : 1.0f;
+        const float target = 0.8f * squeeze;
         if (aspect > 0.5f && aspect < 0.9f && aspect != target) // set by GRAPHDEF::setupGraphDef
             std::memcpy(rdram + kMusashiAspectX, &target, 4);
         GSPgs::SetSpriteHookWorld(wide && g_musashiWorldMap.load(std::memory_order_relaxed));
+        g_musashiSqueeze.store(squeeze, std::memory_order_relaxed);
         g_musashiWide.store(wide, std::memory_order_relaxed);
         g_musashiHud.store(hudPercent, std::memory_order_relaxed);
         g_musashiMode.store(mode, std::memory_order_relaxed);
@@ -698,7 +701,7 @@ namespace
         static void call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
         {
             if (g_musashiWide.load(std::memory_order_relaxed))
-                ctx->f[12] *= 0.75f;
+                ctx->f[12] *= g_musashiSqueeze.load(std::memory_order_relaxed);
             orig(rdram, ctx, rt);
         }
     };

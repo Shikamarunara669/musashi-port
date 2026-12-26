@@ -746,3 +746,4 @@ One command runs them all: console/regress.command (launch via .do_script). Outp
 - Open: portraits of the people not rescued yet have no new texture; fine horizontal stripes in the blurred menu background.
 - Heat haze of the last boss (6-18): the frame copied aside comes back in 256 tiles (CT32 texture); not squeezed any more. A seam between the top quarters is left; pgs-replay shows a small one too with all shortcuts off.
 - Tour of 45 places at 2048x1792 (bosses, village, start of area 1): no crash, 60 fps; 6-23 has 54..57 for the first ten seconds. The tour's own pictures are black on Windows (use live_NNN.png); to be fixed.
+- Aspect ratio "16:10 Wide" (`aspect = wide16:10`, for MacBooks): g_musashiSqueeze = 4:3 / shape (0.75 or 0.833) drives camera, culling, HUD, menus and the world map's backdrop. More 16:10 resolutions in the list (2880x1800, 3024x1890, 3456x2160). Checked on the PC at 1920x1200: 4-10, pause menu, Equipment. Not on the Mac yet.

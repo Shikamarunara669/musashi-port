@@ -164,8 +164,16 @@ namespace
     }
 }
 
+#if defined(_WIN32)
+bool ps2xWindowsLaunch(int argc); // ps2x_windows_launch.cpp
+#endif
+
 int main(int argc, char *argv[])
 {
+#if defined(_WIN32)
+    if (ps2xWindowsLaunch(argc))
+        return 0;
+#endif
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
 #endif

@@ -588,8 +588,8 @@ namespace
                     m_auto = {};
                     m_auto.t0 = std::chrono::steady_clock::now();
                 }
-                const int want = asked == 0 ? (step == 3 ? 2 : std::min(step, 4)) : std::max(1, std::min(asked, g_ps2xPgsMaxSuperSampling.load()));
-                const bool hiRes = asked == 0 ? step == 3 || step == 5 : want >= 2 && g_ps2xPgsHiResScanout.load(std::memory_order_relaxed);
+                const int want = asked == 0 ? (step == 7 ? 16 : step == 6 ? 8 : step == 3 ? 2 : std::min(step, 4)) : std::max(1, std::min(asked, g_ps2xPgsMaxSuperSampling.load()));
+                const bool hiRes = asked == 0 ? step == 3 || step >= 5 : want >= 2 && g_ps2xPgsHiResScanout.load(std::memory_order_relaxed);
                 if (want != m_curSuperSampling || hiRes != m_curHiRes)
                 {
                     m_iface.set_super_sampling_rate(ParallelGS::SuperSampling(want), true, hiRes);
@@ -666,7 +666,9 @@ namespace
         int AutoSuperSampling()
         {
             auto &a = m_auto;
-            const int curStep = !m_curHiRes ? m_curSuperSampling : m_curSuperSampling == 2 ? 3 : 5;
+            const int curStep = !m_curHiRes ? m_curSuperSampling : m_curSuperSampling == 2 ? 3 : m_curSuperSampling <= 4 ? 5 : m_curSuperSampling <= 8 ? 6 : 7;
+            // A graphics card of its own: 8x and 16x too (steps 6 and 7), and no step back in loading screens.
+            const bool strong = m_device.get_gpu_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
             a.busy += m_iface.consume_gpu_busy_ms();
             if (++a.frames < 8)
                 return curStep;
@@ -680,9 +682,9 @@ namespace
             a.prims = 0;
             // Steps: 1x, 2x, 3 = 2x shown at double resolution (a checkerboard with the gaps filled in), 5 = 4x shown
             // at double resolution. Plain 4x costs more than 3 and looks softer.
-            const auto up = [](int v) { return v >= 3 ? 5 : v + 1; };
-            const auto down = [](int v) { return v >= 4 ? 3 : v - 1; };
-            const int cur = curStep, maxSS = g_ps2xPgsMaxSuperSampling.load() >= 4 ? 5 : 3;
+            const auto up = [](int v) { return v == 3 ? 5 : v + 1; };
+            const auto down = [](int v) { return v >= 6 ? v - 1 : v >= 4 ? 3 : v - 1; };
+            const int cur = curStep, maxSS = g_ps2xPgsMaxSuperSampling.load() < 4 ? 3 : !strong ? 5 : g_ps2xPgsMaxSuperSampling.load() >= 16 ? 7 : 5;
             if (++a.logged >= 38)
             {
                 a.logged = 0;
@@ -696,10 +698,10 @@ namespace
                 a.arrival = true;
                 a.hold = 5.0;
                 a.blocked = now;
-                return std::clamp(cur, 2, 3);
+                return strong ? std::max(cur, 3) : std::clamp(cur, 2, 3);
             }
             // Before it gets slow: a camera cut to a much larger view at 4x, or arriving in a full place.
-            if ((cur == 5 && prims > 6000.0 && prims > a.upPrims * 1.4) || (cur == 3 && a.arrival && prims > 15000.0))
+            if (!strong && (cur == 5 && prims > 6000.0 && prims > a.upPrims * 1.4) || (!strong && cur == 3 && a.arrival && prims > 15000.0))
             {
                 a.hold = 3.0;
                 a.blocked = now + std::chrono::seconds(3);
@@ -711,7 +713,7 @@ namespace
             // Slow because of the GPU? Right after a step up it may still be speeding up.
             const bool slow = wall > 17.4 && busy > 14.5;
             a.slow = slow ? a.slow + 1 : 0;
-            const int patience = cur == 5 ? 4 : 2; // the first frames of a new mode may also build shaders
+            const int patience = cur >= 5 ? 4 : 2; // the first frames of a new mode may also build shaders
             if (cur > 1 && ((a.slow >= 3 && a.since >= patience) || (a.slow >= 2 && wall > 21.0 && a.since >= patience)))
             {
                 const int next = wall > 27.0 && a.since >= 40 ? 1 : down(cur); // a failed try: the step before was fine
@@ -728,7 +730,7 @@ namespace
                 return next;
             }
             // Menus and loading screens say nothing about the place that follows.
-            if (prims < 3000.0 || wall > 17.2 || cur >= maxSS || busy > (cur == 3 ? 11.0 : 14.0))
+            if (prims < (strong ? 1000.0 : 3000.0) || wall > 17.2 || cur >= maxSS || busy > (cur >= 5 ? 6.0 : cur == 3 ? 11.0 : 14.0))
             {
                 a.calm = 0;
                 return cur;
@@ -736,7 +738,7 @@ namespace
             // A much lighter view than the one where it failed: another place.
             if (now < a.blocked && prims > a.blockedPrims * 0.6)
                 return cur;
-            if (++a.calm < (cur == 3 ? 24 : 8)) // about one second, three before 4x
+            if (++a.calm < (cur >= 3 && !strong ? 24 : 8)) // about one second, three before 4x
                 return cur;
             if (now > a.blocked + std::chrono::seconds(30))
                 a.hold = 5.0;

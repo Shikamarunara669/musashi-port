@@ -32,6 +32,7 @@ echo step: compile %time%
 ninja -C "%ROOT%\build" -k 20 ps2EntryRunner
 if errorlevel 1 exit 92
 copy /y "%ROOT%\build\ps2xRuntime\ps2EntryRunner.exe" "%ROOT%\game\Musashi.exe"
+if errorlevel 1 (echo Musashi.exe is in use: close the game and run build again & exit 93)
 copy /y "%ROOT%\build\ps2xRuntime\*.dll" "%ROOT%\game\"
 echo step: done %time%
 exit 0

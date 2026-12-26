@@ -14,7 +14,7 @@ option(PS2X_ENABLE_RUNTIME_LOGS "Enable PS2 runtime logs" ON)
 option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" ON)
 option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" ON)
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
-option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
+option(PS2X_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" OFF)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
 
 if(PS2X_ENABLE_SCCACHE)
@@ -511,6 +511,9 @@ target_include_directories(ps2_runtime PUBLIC
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 # GS rasterization on the GPU: Vulkan compute (gs_vk_raster.cpp; MoltenVK on macOS), off unless PS2X_GS_GPU=1.
 # The Vulkan library is loaded at run time, so there is nothing to link; the headers are vendored.
+if(WIN32)
+    target_sources(ps2_runtime PRIVATE src/lib/ps2x_windows_launch.cpp)
+endif()
 target_sources(ps2_runtime PRIVATE src/lib/gs/gs_vk_raster.cpp src/lib/gs/gs_pgs_bridge.cpp)
 
 # paraLLEl-GS (third_party/parallel-gs, LGPLv3+, Vulkan compute GS emulation; MoltenVK on macOS). Used when
@@ -593,7 +596,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
         EnableFastReleaseMode(ps2x_game_dlls)
     endif()
 
-    if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
+    if(WIN32 AND NOT PS2X_WINDOWS_CONSOLE)
         if(MSVC)
             target_link_options(ps2EntryRunner PRIVATE
                 $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:/SUBSYSTEM:WINDOWS>

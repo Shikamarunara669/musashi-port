@@ -1884,6 +1884,102 @@ void main()
         }
     }
 
+    // Tests: "tourreq" ("first count seconds") in the PS2X_LIVE_SNAP folder visits that many places of the warp list one
+    // after the other, saves a picture of each (tour_<area>_<scene>.png) and logs how it ran.
+    static void testTour(const char *dir, const uint8_t *rdram)
+    {
+        static int at = -1, end = 0, shown = 0, lateFrames = 0;
+        static double stay = 8.0, since = 0.0, arrived = 0.0, last = 0.0, sum = 0.0, worst = 0.0, check = 0.0, press = 0.0;
+        static bool there = false, picture = false;
+        const double now = GetTime();
+        const double dt = now - last;
+        last = now;
+        if (at < 0)
+        {
+            if (now < check)
+                return;
+            check = now + 0.5;
+            const std::string req = std::string(dir) + "/tourreq";
+            FILE *f = std::fopen(req.c_str(), "r");
+            if (!f)
+                return;
+            int first = 0, count = 0;
+            if (std::fscanf(f, "%d %d %lf", &first, &count, &stay) >= 2 && first >= 0)
+            {
+                at = first;
+                end = std::min(first + count, g_ps2xWarpCount.load());
+                since = now;
+                press = now + 6.0;
+                there = false;
+            }
+            std::fclose(f);
+            std::remove(req.c_str());
+            return;
+        }
+        if (at >= end)
+        {
+            std::fprintf(stderr, "[tour] finished\n");
+            at = -1;
+            return;
+        }
+        const Ps2xWarp &w = g_ps2xWarps.load()[at];
+        if (!there)
+        {
+            if (g_ps2xWarpFn.load()(const_cast<uint8_t *>(rdram), w.area, w.scene))
+            {
+                there = true;
+                picture = false;
+                arrived = now;
+                sum = worst = 0.0;
+                shown = lateFrames = 0;
+            }
+            else if (now > press) // a message or a cutscene holds the game: press Start
+            {
+                press = now + 4.0;
+                if (const char *pad = std::getenv("PS2X_PAD_LIVE"))
+                    if (FILE *f = std::fopen(pad, "ab"))
+                    {
+                        std::fputs("start 0.2\n", f);
+                        std::fclose(f);
+                    }
+                if (now - since > 40.0)
+                {
+                    std::fprintf(stderr, "[tour] %d %d-%d NOT REACHED %s\n", at, w.area, w.scene, w.name);
+                    ++at;
+                    since = now;
+                }
+            }
+            return;
+        }
+        if (now - arrived > stay * 0.5) // loading is over
+        {
+            ++shown;
+            sum += dt;
+            worst = std::max(worst, dt);
+            lateFrames += dt > 0.025 ? 1 : 0;
+            if (!picture && now - arrived > stay * 0.8)
+            {
+                picture = true;
+                char name[64];
+                std::snprintf(name, sizeof(name), "/tour_%02d_%02d.png", w.area, w.scene);
+                Image img = LoadImageFromScreen();
+                ImageResize(&img, 640, 640 * img.height / std::max(1, img.width));
+                ExportImage(img, (std::string(dir) + name).c_str());
+                UnloadImage(img);
+                last = GetTime();
+            }
+        }
+        if (now - arrived > stay)
+        {
+            std::fprintf(stderr, "[tour] %d %d-%d %.1f fps, worst %.1f ms, late %d %s\n", at, w.area, w.scene, sum > 0.0 ? shown / sum : 0.0,
+                         worst * 1000.0, lateFrames, w.name);
+            ++at;
+            there = false;
+            since = now;
+            press = now + 6.0;
+        }
+    }
+
     static void frame(const uint8_t *rdram, uint64_t vsyncTick)
     {
         testRequests();
@@ -1962,8 +2058,24 @@ void main()
                 g_st.warpGo = -1;
             }
         }
-        // Tests: a file "warpreq" ("area scene") in the PS2X_LIVE_SNAP folder warps too.
         static const char *snapDir = std::getenv("PS2X_LIVE_SNAP");
+        if (snapDir && rdram && g_ps2xWarpFn.load() && g_ps2xWarps.load())
+            testTour(snapDir, rdram);
+        // Tests: a file "quitreq" ends the game.
+        static double nextQuitCheck = 0.0;
+        if (snapDir && GetTime() > nextQuitCheck)
+        {
+            nextQuitCheck = GetTime() + 1.0;
+            const std::string quit = std::string(snapDir) + "/quitreq";
+            if (FileExists(quit.c_str()))
+            {
+                std::remove(quit.c_str());
+                std::fprintf(stderr, "[test] asked to end\n");
+                std::fflush(nullptr);
+                std::_Exit(0);
+            }
+        }
+        // Tests: a file "warpreq" ("area scene") in the PS2X_LIVE_SNAP folder warps too.
         static double nextWarpCheck = 0.0;
         if (snapDir && rdram && g_ps2xWarpFn.load() && GetTime() > nextWarpCheck)
         {

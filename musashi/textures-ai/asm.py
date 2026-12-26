@@ -2,6 +2,7 @@
 import glob,os,json; from look import *; from concurrent.futures import ProcessPoolExecutor
 UP='/mnt/user-data/uploads/Musashi Windows/textures-ai/results/'; O='/home/claude/ai/done/'; os.makedirs(O,exist_ok=True)
 par=json.load(open('parents.json'))
+# every texture in REJECT or SOFT is also listed with its reason in failed.json: these are painted again, each with a prompt of its own
 REJECT={IDX[k] for k in (2,3,4,578,1296,1326,62,375,169,304,372,551,571,1199)}
 SOFT={IDX[k]:.45 for k in (121,142,561)}  # plain surfaces: only half of the new detail
 def src(t): i,a=T.load(D+t+'.tex'); return P.clean(a)

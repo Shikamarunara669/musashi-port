@@ -1,0 +1,87 @@
+{
+ "deabe403206ffc79": {
+  "no": 2,
+  "why": "loading silhouettes: shapes shifted",
+  "state": "present version"
+ },
+ "57f8250de224a5cd": {
+  "no": 3,
+  "why": "loading silhouettes: shapes shifted",
+  "state": "present version"
+ },
+ "61e2ebd03adc6273": {
+  "no": 4,
+  "why": "loading silhouettes: shapes shifted",
+  "state": "present version"
+ },
+ "d64b02a4e28845ad": {
+  "no": 578,
+  "why": "small number signs: dirt drawn in, shifted",
+  "state": "present version"
+ },
+ "66c19ebc71be4714": {
+  "no": 1296,
+  "why": "red emblem on white: wobbly outline, marks in the white circle",
+  "state": "present version"
+ },
+ "a72c1e7a3affdc32": {
+  "no": 1326,
+  "why": "red emblem on white: a faint face drawn in the circle",
+  "state": "present version"
+ },
+ "aebf79a33c0ea563": {
+  "no": 62,
+  "why": "yellow wave panel: outer frame lost, waves run through it",
+  "state": "present version"
+ },
+ "ea162b62c608f545": {
+  "no": 375,
+  "why": "night sky/horizon: lines in the soft glow",
+  "state": "present version"
+ },
+ "63c25ab408f939df": {
+  "no": 169,
+  "why": "stone zigzag wall: pattern spread into the grey field, small square lost",
+  "state": "present version"
+ },
+ "5ebea16ac460b9fa": {
+  "no": 304,
+  "why": "red hair: a face drawn into it",
+  "state": "present version"
+ },
+ "6c594b477b3a8191": {
+  "no": 372,
+  "why": "evening sky/horizon: banding lines",
+  "state": "present version"
+ },
+ "c899b88ae3ffadf9": {
+  "no": 551,
+  "why": "factory sheet: white plus sign faded",
+  "state": "present version"
+ },
+ "f101a5985f01e295": {
+  "no": 571,
+  "why": "yellow triangle: dots drawn in",
+  "state": "present version"
+ },
+ "c64c2227340ed522": {
+  "no": 1199,
+  "why": "green and pink wisp: became an eye",
+  "state": "present version"
+ },
+ "7370f54c324a0696": {
+  "no": 121,
+  "why": "plain plaster: looked like peeling paint (half strength now)",
+  "state": "half"
+ },
+ "a54e003218d4d98b": {
+  "no": 142,
+  "why": "plain plaster: looked like peeling paint (half strength now)",
+  "state": "half"
+ },
+ "c3e6594ff2d5f7e4": {
+  "no": 561,
+  "why": "plain concrete: pebbles drawn in (half strength now)",
+  "state": "half"
+ }
+}

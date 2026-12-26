@@ -744,3 +744,5 @@ One command runs them all: console/regress.command (launch via .do_script). Outp
 - Tests: recreq also saves the GS memory (<file>.vram, PGS_VRAM of pgs-replay), so letters show in replays; hookreq "<frames>" lists every 2D piece in snap/pieces.txt; PGS_TEX_DUMP with a pack loaded writes only what the pack lacks; quitreq ends the game. Do not replace Test.bat while it runs (cmd reads on in the new file and starts the game again).
 - pgs-replay on llvmpipe crashes now and then inside LLVM while compiling: just run it again.
 - Open: portraits of the people not rescued yet have no new texture; fine horizontal stripes in the blurred menu background.
+- Heat haze of the last boss (6-18): the frame copied aside comes back in 256 tiles (CT32 texture); not squeezed any more. A seam between the top quarters is left; pgs-replay shows a small one too with all shortcuts off.
+- Tour of 45 places at 2048x1792 (bosses, village, start of area 1): no crash, 60 fps; 6-23 has 54..57 for the first ten seconds. The tour's own pictures are black on Windows (use live_NNN.png); to be fixed.

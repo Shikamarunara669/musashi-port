@@ -564,6 +564,10 @@ namespace
         if (!twoD || (!wide && hud == 1.0f))
             return false;
         const float w = s.x1 - s.x0;
+        // Heat haze (last boss): the picture, copied aside, comes back in tiles. HUD images all have a palette.
+        const uint32_t format = static_cast<uint32_t>(s.tex0 >> 20) & 0x3Fu;
+        if (!onFrame && s.textured && (format <= 0x02u || format == 0x0Au))
+            return false;
         // Speech bubbles: a fan of tinted triangles, the leftmost first, then the outline and the text. The game puts them
         // next to the speaker: they shrink around their own middle, which is known from the frame before.
         const bool fill = s.textured && (s.rgb == 0xFFF0E0u || s.rgb == 0xE0F0FFu);

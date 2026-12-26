@@ -163,7 +163,7 @@ def ink(im):
 
 def mips(im):
     out = [im]; cut = KIND == 'plant'; top = float(im[..., 3].max())
-    while min(out[-1].shape[:2]) > 4 and len(out) < 9:
+    while min(out[-1].shape[:2]) > 4 and len(out) < 9 and out[-1].shape[0] % 8 == 0 and out[-1].shape[1] % 8 == 0:
         out.append(cv2.resize(out[-1], None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA))
     for m in out[1:] if cut else []: m[..., 3] = crisp(m[..., 3].astype(np.float32), top, 1.6).round()
     return out

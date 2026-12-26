@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..cbfe249 100644
+index ea00016..26188bd 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -1,3 +1,13 @@
@@ -301,7 +301,7 @@ index ea00016..cbfe249 100644
  	}
  	else
  	{
-@@ -1598,12 +1733,91 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1598,12 +1733,98 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	// - Preserving per sample data during blit passes, etc.
  	if (desc.rect.levels == 1 && super_sampled_textures &&
  	    get_bits_per_pixel(desc.tex0.desc.PSM) >= 8 &&
@@ -316,10 +316,17 @@ index ea00016..cbfe249 100644
  	}
  
 +	uint64_t content_key = 0;
++	bool content_partial = false;
 +	if (content_enabled() && feedback_mode == FBFeedbackMode::None)
-+		content_key = get_texture_content_key(desc, csa_mask);
++		content_key = get_texture_content_key(desc, csa_mask, content_partial);
 +	if (content_key != 0 && texture_dump_dir())
 +		dump_texture(desc, content_key);
++	if (content_partial && content_key != 0)
++	{
++		int dx = 0, dy = 0;
++		if (!swapper.active() || !find_texture_swap(desc, content_key, dx, dy))
++			content_key = 0;
++	}
 +	if (content_key != 0)
 +	{
 +		auto *known = render_pass.texture_map.find(content_key);
@@ -394,7 +401,7 @@ index ea00016..cbfe249 100644
  	Util::Hasher hasher;
  	hasher.u64(desc.tex0.bits);
  	hasher.u64(desc.tex1.bits);
-@@ -1618,7 +1832,8 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1618,7 +1839,8 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	// live as long as we can maintain the render pass.
  	hasher.u64(desc.palette_bank);
  	hasher.u32(desc.samples);
@@ -404,7 +411,7 @@ index ea00016..cbfe249 100644
  
  	// For explicit feedback, we have to be super careful, and we skip these checks.
  	// This is mostly relevant for potential feedback and textures placed at an address
-@@ -1627,7 +1842,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1627,7 +1849,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	                          cached_index->valid_at_texflush == state_tracker.texflush_counter &&
  	                          feedback_mode == FBFeedbackMode::None;
  
@@ -413,7 +420,7 @@ index ea00016..cbfe249 100644
  	{
  		if (render_pass.is_potential_feedback)
  		{
-@@ -1674,12 +1889,16 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1674,12 +1896,16 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  	{
  		// If we're not caching in the page tracker, we have to at least do hazard tracking on the first read from VRAM.
  		// Any subsequent read from this texture will ignore hazard tracking.
@@ -432,7 +439,7 @@ index ea00016..cbfe249 100644
  		{
  			// Framebuffer textures should be analyzed properly.
  			// It's very unlikely that these textures will persist across multiple render passes anyway.
-@@ -1701,7 +1920,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1701,7 +1927,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  			}
  		}
  
@@ -443,7 +450,7 @@ index ea00016..cbfe249 100644
  		if (!image)
  		{
  			TRACE("CACHE IMAGE", desc);
-@@ -1732,7 +1953,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1732,7 +1960,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  					}
  				}
  			}
@@ -454,7 +461,7 @@ index ea00016..cbfe249 100644
  			{
  				// Potential feedback textures are handled explicitly w.r.t. FB hazards,
  				// but we still need to consider potential copy hazards.
-@@ -1755,7 +1978,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1755,7 +1985,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		}
  		else
  		{
@@ -463,7 +470,7 @@ index ea00016..cbfe249 100644
  				state_tracker.texflush_counter, long_term_cache_texture);
  		}
  
-@@ -1790,11 +2013,29 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1790,11 +2020,31 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
  		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
  
@@ -483,6 +490,8 @@ index ea00016..cbfe249 100644
  		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
 +		if (swap)
 +			info.info.flags |= TEX_INFO_SWAPPED | int(swap->entry->alpha_mode) << 8 | int(swap->entry->alpha) << 16;
++		else if ((psm == PSMT4HL || psm == PSMT4HH) && desc.samples == 1)
++			info.info.flags |= TEX_INFO_GLYPHS;
  		if (info.info.arrayed)
  			render_pass.tex_infos_has_super_samples = true;
  
@@ -493,19 +502,42 @@ index ea00016..cbfe249 100644
  		// Common pattern for esoteric channel re-mapping. Don't try to be clever here. Force sample mapping.
  		if (info.info.arrayed && is_palette_format(psm) && desc.clamp.desc.has_region_repeat())
  			info.info.flags |= TEX_INFO_FORCE_SAMPLE_MAPPING;
-@@ -2485,6 +2726,11 @@ void GSInterface::drawing_kick_append()
+@@ -2194,7 +2444,8 @@ void GSInterface::update_color_feedback_state()
+ 			tbp0 += PGS_BLOCKS_PER_PAGE * uint32_t(ctx.tex0.desc.TBW) * (uint32_t(ctx.clamp.desc.MINV) >> get_data_structure(tex_psm).page_height_log2);
+ 	}
+ 
+-	const bool equal_address_color = tbp0 == ctx.frame.desc.FBP * PGS_BLOCKS_PER_PAGE;
++	const bool equal_address_color = tbp0 == ctx.frame.desc.FBP * PGS_BLOCKS_PER_PAGE &&
++	                                 (psm_word_write_mask(tex_psm) & psm_word_write_mask(ctx.frame.desc.PSM)) != 0;
+ 	// Only consider feedbacks if we're actually Z sensitive, i.e. there is a depth buffer to read in the first place.
+ 	const bool equal_address_depth = tbp0 == ctx.zbuf.desc.ZBP * PGS_BLOCKS_PER_PAGE &&
+ 	                                 (inst.z_sensitive || state_is_z_sensitive());
+@@ -2479,12 +2730,24 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
+ 	return FBFeedbackMode::Pixel;
+ }
+ 
++// Images kept in the upper byte of a 24-bit frame (button signs, letters) share its address, not its bits.
++static bool texture_is_own_frame(const TEX0Bits &tex0, const FRAMEBits &frame)
++{
++	return uint32_t(tex0.TBP0) == uint32_t(frame.FBP) * PGS_BLOCKS_PER_PAGE &&
++	       (psm_word_write_mask(tex0.PSM) & psm_word_write_mask(frame.PSM)) != 0;
++}
++
+ template <bool list_primitive, bool fan_primitive, bool quad, unsigned num_vertices>
+ void GSInterface::drawing_kick_append()
+ {
  	auto &prim = registers.prim;
  	auto &ctx = registers.ctx[prim.desc.CTXT];
  
 +	// Double resolution: the HUD, drawn right after the blur, gets a pass of its own with all samples.
 +	if (super_sampled_textures && render_pass.reads_own_frame && render_pass.primitive_count != 0 &&
-+	    !(prim.desc.TME && uint32_t(ctx.tex0.desc.TBP0) == uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE))
++	    !(prim.desc.TME && texture_is_own_frame(ctx.tex0.desc, ctx.frame.desc)))
 +		tracker.flush_render_pass(FlushReason::TextureHazard);
 +
  	VertexAttribute attr[3];
  	VertexPosition pos[3];
  
-@@ -2520,6 +2766,63 @@ void GSInterface::drawing_kick_append()
+@@ -2520,6 +2783,63 @@ void GSInterface::drawing_kick_append()
  		}
  	}
  
@@ -523,7 +555,7 @@ index ea00016..cbfe249 100644
 +		info.fbp = ctx.frame.desc.FBP;
 +		info.textured = prim.desc.TME != 0;
 +		const uint32_t tbp = ctx.tex0.desc.TBP0;
-+		info.reads_frame = info.textured && (tbp == 0 || tbp == uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE);
++		info.reads_frame = info.textured && (tbp == 0 || texture_is_own_frame(ctx.tex0.desc, ctx.frame.desc));
 +		info.x0 = info.x1 = float(pos[0].pos.x) * px;
 +		info.y0 = info.y1 = float(pos[0].pos.y) * px;
 +		for (uint32_t i = 1; i < n; i++)
@@ -569,7 +601,7 @@ index ea00016..cbfe249 100644
  	ivec2 lo_pos = muglm::min(pos[0].pos, pos[1].pos);
  	ivec2 hi_pos = muglm::max(pos[0].pos, pos[1].pos);
  
-@@ -2623,6 +2926,33 @@ void GSInterface::drawing_kick_append()
+@@ -2623,6 +2943,33 @@ void GSInterface::drawing_kick_append()
  	else if (render_pass.is_potential_feedback || (render_pass.is_potential_channel_shuffle && quad))
  		compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, uv_bb, nullptr, nullptr);
  
@@ -603,7 +635,7 @@ index ea00016..cbfe249 100644
  	render_pass.current_primitive_is_channel_shuffle = false;
  	if (quad && render_pass.is_potential_channel_shuffle)
  	{
-@@ -2814,7 +3144,22 @@ void GSInterface::drawing_kick_append()
+@@ -2814,7 +3161,22 @@ void GSInterface::drawing_kick_append()
  		// but this seems unlikely without solid proof that games care.
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
@@ -627,11 +659,11 @@ index ea00016..cbfe249 100644
  
  		if (fb_instance.z_sensitive)
  		{
-@@ -2831,10 +3176,29 @@ void GSInterface::drawing_kick_append()
+@@ -2831,10 +3193,29 @@ void GSInterface::drawing_kick_append()
  	TRACE("Primitive", prim_attr);
  	TRACE("DRAW", render_pass.primitive_count);
  
-+	if (prim.desc.TME && uint32_t(ctx.tex0.desc.TBP0) == uint32_t(ctx.frame.desc.FBP) * PGS_BLOCKS_PER_PAGE)
++	if (prim.desc.TME && texture_is_own_frame(ctx.tex0.desc, ctx.frame.desc))
 +		render_pass.reads_own_frame = true;
  	render_pass.prim[render_pass.primitive_count] = prim_attr;
  	memcpy(render_pass.positions + 3 * render_pass.primitive_count, pos, sizeof(pos));
@@ -657,7 +689,7 @@ index ea00016..cbfe249 100644
  	// Commit this here as well. Need to do it after flushing state, since that may reset any tracking state.
  	render_pass.last_triangle_is_parallelogram_candidate = is_parallelogram_candidate;
  	if (render_pass.current_primitive_is_channel_shuffle)
-@@ -2986,6 +3350,1024 @@ void GSInterface::check_pending_transfer()
+@@ -2986,6 +3367,1044 @@ void GSInterface::check_pending_transfer()
  	}
  }
  
@@ -1017,14 +1049,22 @@ index ea00016..cbfe249 100644
 +		write_content(l.copy, l.rect, l.hash);
 +		load_palette(l.upload, l.page, l.content_id);
 +		const uint32_t count = l.copy.trxreg.desc.RRW == 16 ? 4 : 1;
-+		const ContentSlot *last = nullptr;
++		// A slot that lost some of its blocks is older than the one that took them: it goes first.
++		const ContentSlot *after[4] = {};
++		uint32_t num_after = 0;
 +		for (uint32_t i = 0; i < count; i++)
 +		{
-+			auto *now = block_owner[(cbp + i) & (NumBlocks - 1)];
-+			if (now && now != last)
-+				write_content(now->copy, now->rect, now->hash);
-+			last = now;
++			const auto *now = block_owner[(cbp + i) & (NumBlocks - 1)];
++			if (now && !(now->hash == l.hash && now->copy.bitbltbuf.desc.DBP == cbp) &&
++			    std::find(after, after + num_after, now) == after + num_after)
++				after[num_after++] = now;
 +		}
++		std::stable_sort(after, after + num_after, [](const ContentSlot *x, const ContentSlot *y) {
++			const bool part_x = x->owned != x->blocks.size(), part_y = y->owned != y->blocks.size();
++			return part_x != part_y ? part_x : x->order < y->order;
++		});
++		for (uint32_t i = 0; i < num_after; i++)
++			write_content(after[i]->copy, after[i]->rect, after[i]->hash);
 +	}
 +	mark_texture_state_dirty();
 +}
@@ -1340,8 +1380,9 @@ index ea00016..cbfe249 100644
 +}
 +
 +// What the texture shows (its bytes, its palette, how they are read); 0 when that is not known.
-+uint64_t GSInterface::get_texture_content_key(const TextureDescriptor &desc, uint32_t csa_mask)
++uint64_t GSInterface::get_texture_content_key(const TextureDescriptor &desc, uint32_t csa_mask, bool &partial)
 +{
++	partial = false;
 +	if (block_owner.empty() || desc.samples != 1 || render_pass.is_potential_feedback || strip_sweep.continues)
 +		return 0;
 +
@@ -1362,11 +1403,22 @@ index ea00016..cbfe249 100644
 +		const uint32_t h = std::max<uint32_t>(1, (desc.rect.y + desc.rect.height) >> level);
 +		auto &copy = slot->copy;
 +		if (copy.bitbltbuf.desc.DBP != l.base || copy.bitbltbuf.desc.DPSM != psm || copy.trxpos.desc.DSAX != 0 ||
-+		    copy.trxpos.desc.DSAY != 0 || copy.trxreg.desc.RRW < w || copy.trxreg.desc.RRH < h ||
++		    copy.trxpos.desc.DSAY != 0 ||
 +		    (copy.bitbltbuf.desc.DBW != l.stride && w > uint32_t(layout.page_width)))
 +		{
 +			content_stats.unknown_shape++;
 +			return 0;
++		}
++		if (copy.trxreg.desc.RRW < w || copy.trxreg.desc.RRH < h)
++		{
++			// A smaller picture (portraits: 96x96 of 128x128): good enough for finding its new texture, not for keeping
++			// the decoded one.
++			if (desc.rect.levels != 1 || desc.rect.x != 0 || desc.rect.y != 0)
++			{
++				content_stats.unknown_shape++;
++				return 0;
++			}
++			partial = true;
 +		}
 +		if (tracker.page_has_pending_fb_access(slot->rect))
 +		{
@@ -1550,7 +1602,7 @@ index ea00016..cbfe249 100644
 +		return;
 +	const auto name = get_texture_name(desc);
 +	const uint64_t id = name.id;
-+	if (id == 0 || dumped_textures.count(id) != 0)
++	if (id == 0 || dumped_textures.count(id) != 0 || swapper.has(id)) // with a pack: only what it has no image for
 +	{
 +		dumped_keys.insert(content_key);
 +		return;
@@ -1682,7 +1734,7 @@ index ea00016..cbfe249 100644
  void GSInterface::flush_pending_transfer(bool keep_alive)
  {
  	if (transfer_state.host_to_local_active &&
-@@ -3010,13 +4392,105 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3010,13 +4429,105 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  
  		bool copy_cpu = false;
  
@@ -1789,7 +1841,7 @@ index ea00016..cbfe249 100644
  
  		// Can we resolve this on CPU timeline?
  		// Only bother with cases which are known to fix hazards.
-@@ -3140,6 +4614,25 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3140,6 +4651,25 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  			renderer.copy_vram(transfer_state.copy, dst_rect);
  		}
  
@@ -1815,7 +1867,7 @@ index ea00016..cbfe249 100644
  		// Very possible we just have to flush early and we never receive more image data until
  		// game kicks a new transfer.
  		transfer_state.last_flushed_qwords = uint32_t(transfer_state.host_to_local_payload.size());
-@@ -3186,6 +4679,20 @@ void GSInterface::init_transfer()
+@@ -3186,6 +4716,20 @@ void GSInterface::init_transfer()
  
  	auto XDIR = transfer_state.copy.trxdir.desc.XDIR;
  
@@ -1836,7 +1888,7 @@ index ea00016..cbfe249 100644
  	if (XDIR == LOCAL_TO_LOCAL)
  	{
  		auto dst_rect = compute_page_rect(transfer_state.copy.bitbltbuf.desc.DBP,
-@@ -3222,9 +4729,19 @@ void GSInterface::init_transfer()
+@@ -3222,9 +4766,19 @@ void GSInterface::init_transfer()
  	}
  	else if (XDIR == LOCAL_TO_HOST)
  	{
@@ -1857,7 +1909,7 @@ index ea00016..cbfe249 100644
  
  		transfer_state.fifo_readback.reserve(required_bytes);
  		transfer_state.fifo_readback_128b_offset = 0;
-@@ -3236,7 +4753,7 @@ void GSInterface::init_transfer()
+@@ -3236,7 +4790,7 @@ void GSInterface::init_transfer()
  										  transfer_state.copy.trxreg.desc.RRW,
  										  transfer_state.copy.trxreg.desc.RRH,
  										  transfer_state.copy.bitbltbuf.desc.SBW,
@@ -1866,7 +1918,7 @@ index ea00016..cbfe249 100644
  
  		uint64_t host_timeline = tracker.get_host_read_timeline(src_rect);
  
-@@ -3246,10 +4763,14 @@ void GSInterface::init_transfer()
+@@ -3246,10 +4800,14 @@ void GSInterface::init_transfer()
  			return;
  		}
  
@@ -1884,7 +1936,7 @@ index ea00016..cbfe249 100644
  			if (debug_mode.deterministic_timeline_query)
  				renderer.wait_timeline(host_timeline);
  		}
-@@ -3257,7 +4778,7 @@ void GSInterface::init_transfer()
+@@ -3257,7 +4815,7 @@ void GSInterface::init_transfer()
  
  		void *mapped = renderer.begin_host_vram_access();
  
@@ -1893,7 +1945,7 @@ index ea00016..cbfe249 100644
  		{
  #define PSM_DISPATCH(psm) \
  		case psm: \
-@@ -3791,6 +5312,7 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
+@@ -3791,6 +5349,7 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
  	// We'll have to rely on our own tracking,
  	// but there are some edge cases where TEXFLUSH is a useful heuristic.
  	TRACE("TEXFLUSH", Reg64<DummyBits>{0});
@@ -1901,7 +1953,7 @@ index ea00016..cbfe249 100644
  
  	// This is relevant for textures which are held during a render pass.
  	// If game never uses texflush, we should probably ignore any potential feedback hazards which are very unlikely to be real hazards.
-@@ -4193,6 +5715,7 @@ void GSInterface::setup_handlers()
+@@ -4193,6 +5752,7 @@ void GSInterface::setup_handlers()
  
  void *GSInterface::map_vram_write(size_t offset, size_t size)
  {
@@ -1909,7 +1961,7 @@ index ea00016..cbfe249 100644
  	if (!size)
  		return nullptr;
  
-@@ -4239,6 +5762,7 @@ void GSInterface::end_vram_write(size_t offset, size_t size)
+@@ -4239,6 +5799,7 @@ void GSInterface::end_vram_write(size_t offset, size_t size)
  
  const void *GSInterface::map_vram_read(size_t offset, size_t size)
  {
@@ -1917,7 +1969,7 @@ index ea00016..cbfe249 100644
  	if (!size)
  		return nullptr;
  
-@@ -4267,6 +5791,8 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+@@ -4267,6 +5828,8 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
  void GSInterface::flush()
  {
  	flush_pending_transfer(true);
@@ -1926,7 +1978,7 @@ index ea00016..cbfe249 100644
  	uint64_t value = tracker.mark_submission_timeline();
  	renderer.flush_submit(value);
  	if (debug_mode.deterministic_timeline_query)
-@@ -4304,6 +5830,7 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+@@ -4304,6 +5867,7 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
  	assert(size % 16 == 0);
  	size /= 16;
  	auto &path = paths[path_index];
@@ -1934,7 +1986,7 @@ index ea00016..cbfe249 100644
  
  	if (size == 0)
  		return;
-@@ -4340,10 +5867,13 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+@@ -4340,10 +5904,13 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
  		}
  		else
  		{
@@ -1951,7 +2003,7 @@ index ea00016..cbfe249 100644
  				(this->*optimized_draw_handler[path_index])(&qwords[i], nloops_to_run);
  				i += nloops_to_run * nreg;
  				path.loop += nloops_to_run;
-@@ -4637,6 +6167,19 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
+@@ -4637,6 +6204,19 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
  {
  	auto info = info_;
  	auto ffmd = priv_registers.smode2.FFMD;
@@ -1972,7 +2024,7 @@ index ea00016..cbfe249 100644
  	// Somewhat of a hack to avoid having to turn off force_progressive manually.
  	if (state_tracker.has_complex_scanmsk_timeout)
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..46801db 100644
+index 9f05da8..c4ebf37 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -4,17 +4,39 @@
@@ -2163,7 +2215,7 @@ index 9f05da8..46801db 100644
 +	void claim_blocks(ContentSlot &slot);
 +	void set_content_pending(ContentSlot &slot, bool pending);
 +	void resolve_content(const PageRect *rect);
-+	uint64_t get_texture_content_key(const TextureDescriptor &desc, uint32_t csa_mask);
++	uint64_t get_texture_content_key(const TextureDescriptor &desc, uint32_t csa_mask, bool &partial);
 +	void add_content_image(uint64_t key, const Vulkan::ImageHandle &image);
 +
 +	// Texture dump and new textures. A texture is named by the bytes of its whole upload and of its palette.
@@ -3435,18 +3487,19 @@ index c06fd1d..7fc8491 100644
  
  	// If renderer flushes itself due to external memory pressure,
 diff --git a/gs/shaders/data_structures.h b/gs/shaders/data_structures.h
-index 62882ab..b7b1972 100644
+index 62882ab..409d801 100644
 --- a/gs/shaders/data_structures.h
 +++ b/gs/shaders/data_structures.h
-@@ -106,6 +106,7 @@ struct TexInfo
+@@ -106,6 +106,8 @@ struct TexInfo
  
  CONSTEXPR int TEX_INFO_FORCE_SAMPLE_MAPPING = 0x1;
  CONSTEXPR int TEX_INFO_LONG_TERM_REFERENCE = 0x2;
 +CONSTEXPR int TEX_INFO_SWAPPED = 0x4; // a new, larger image; alpha mode in bits 8-15, fixed alpha in bits 16-23
++CONSTEXPR int TEX_INFO_GLYPHS = 0x8; // letters (4-bit images in the upper part of a page): drawn with smooth outlines
  
  CONSTEXPR int PGS_FB_SWIZZLE_WIDTH_LOG2 = 3;
  CONSTEXPR int PGS_FB_SWIZZLE_HEIGHT_LOG2 = 3;
-@@ -401,6 +402,10 @@ CONSTEXPR int VARIANT_FLAG_HAS_PRIMITIVE_RANGE_BIT = 1 << 3;
+@@ -401,6 +403,10 @@ CONSTEXPR int VARIANT_FLAG_HAS_PRIMITIVE_RANGE_BIT = 1 << 3;
  CONSTEXPR int VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT = 1 << 4;
  CONSTEXPR int VARIANT_FLAG_FEEDBACK_DEPTH_BIT = 1 << 5;
  CONSTEXPR int VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT = 1 << 6;
@@ -3458,7 +3511,7 @@ index 62882ab..b7b1972 100644
  #ifdef __cplusplus
  }
 diff --git a/gs/shaders/sample_circuit.frag b/gs/shaders/sample_circuit.frag
-index f8acb20..881f13c 100644
+index f8acb20..22c97f7 100644
 --- a/gs/shaders/sample_circuit.frag
 +++ b/gs/shaders/sample_circuit.frag
 @@ -33,7 +33,7 @@ layout(push_constant) uniform Registers
@@ -3470,10 +3523,24 @@ index f8acb20..881f13c 100644
      uint phase_stride;
  } registers;
  
-@@ -95,8 +95,71 @@ bool super_sample_is_valid(uint addr)
+@@ -95,8 +95,88 @@ bool super_sample_is_valid(uint addr)
  }
  #endif
  
++// 16x, every sample a pixel of its own.
++vec3 fine_sample(ivec2 at)
++{
++    at = clamp(at, ivec2(0), ivec2(int(registers.fbw) * 256 - 1, int(registers.phase >> 16u) * 4 - 1));
++    uvec2 c = uvec2(at >> 2) * uvec2(1u, registers.phase_stride) + uvec2(registers.dbx, registers.dby + (registers.phase & 0xffffu));
++    uint slice = uint((at.y & 1) | ((at.x & 1) << 1) | ((at.y & 2) << 1) | ((at.x & 2) << 2));
++#if PROMOTED
++    return sample_vram(c, 1u + slice).rgb;
++#else
++    uint a = swizzle_PS2(c.x, c.y, registers.fbp * PGS_BLOCKS_PER_PAGE, registers.fbw, PSM, VRAM_MASK);
++    return sample_vram(a, super_sample_is_valid(a) ? 2u + slice : 0u).rgb;
++#endif
++}
++
 +// 2x: the two samples of a pixel lie on a checkerboard of twice the width and height, at (0, 0) and (1, 1).
 +vec3 checkerboard_sample(ivec2 c)
 +{
@@ -3521,15 +3588,18 @@ index f8acb20..881f13c 100644
 +    // 17: every sample of 16x is a pixel of its own, four times the width and height.
 +    if (SUPER_SAMPLES == 17)
 +    {
-+        uvec2 at = uvec2(gl_FragCoord.xy);
-+        uvec2 c = (at >> 2) * uvec2(1u, registers.phase_stride) + uvec2(registers.dbx, registers.dby + (registers.phase & 0xffffu));
-+        uint slice = (at.y & 1u) | ((at.x & 1u) << 1u) | ((at.y & 2u) << 1u) | ((at.x & 2u) << 2u);
-+#if PROMOTED
-+        FragColor = sample_vram(c, 1u + slice);
-+#else
-+        uint a = swizzle_PS2(c.x, c.y, registers.fbp * PGS_BLOCKS_PER_PAGE, registers.fbw, PSM, VRAM_MASK);
-+        FragColor = sample_vram(a, super_sample_is_valid(a) ? 2u + slice : 0u);
-+#endif
++        ivec2 at = ivec2(gl_FragCoord.xy);
++        vec3 self = fine_sample(at), lo = vec3(1.0), hi = vec3(0.0);
++        // Seams between surfaces: single samples that stand out from all around them (dotted lines).
++        for (int y = -1; y <= 1; y++)
++            for (int x = -1; x <= 1; x++)
++                if (x != 0 || y != 0)
++                {
++                    vec3 n = fine_sample(at + ivec2(x, y));
++                    lo = min(lo, n);
++                    hi = max(hi, n);
++                }
++        FragColor = vec4(clamp(self, lo, hi), 1.0);
 +        return;
 +    }
 +
@@ -3542,7 +3612,7 @@ index f8acb20..881f13c 100644
      uvec2 super_sampled_coord = uvec2(gl_FragCoord.xy);
      uvec2 single_sampled_coord;
      if (SUPER_SAMPLES >= 4)
-@@ -106,7 +169,7 @@ void main()
+@@ -106,7 +186,7 @@ void main()
  
      // Is this how full-height interlace is supposed to work? :|
      uvec2 coord = single_sampled_coord * uvec2(1u, registers.phase_stride) +
@@ -3551,7 +3621,7 @@ index f8acb20..881f13c 100644
  
  #if PROMOTED
      #define addr coord
-@@ -118,7 +181,6 @@ void main()
+@@ -118,7 +198,6 @@ void main()
  
      if (SUPER_SAMPLES == 1)
      {

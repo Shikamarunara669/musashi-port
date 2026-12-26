@@ -731,3 +731,16 @@ One command runs them all: console/regress.command (launch via .do_script). Outp
 - Frame generation: ps2x_framegen.inl / ps2x_framegen_shaders.inl (OpenGL 3.3 fragment shaders: block search both ways, coarse to fine, blocks pushed halfway, best candidate per pixel). Setting frame_generation, default 0; only on screens >= 90 Hz; skipped on cuts, size changes and when the display is late. console/.fg_force makes bot.command run it on 60 Hz. [present] shows "generated". Prototype and tests: cloud fg/. Tested on real frames at twice the distance: 27.2 dB against 24.9 dB blended and 20.7 dB repeated. M1: about 20-40 of 60 possible.
 - Test hooks in the PS2X_LIVE_SNAP folder: setreq, shotreq (window without overlay), framereq "<count> <file>" (raw frames).
 - src_snapshot_1226f. Next: dotted seam on the 4-10 trunk at plain 2x, Windows build (user's RX 7900), rest of the woods repainted, smaller pack.
+
+## Windows version (2026-12-26, evening)
+- Builds with clang-cl (VS Build Tools 2022, on E:) in `E:\Musashi Windows`: musashi/windows/*.bat; build ~10 s for small changes. RX 7900 XT: 2048x1792 (every 16x sample a pixel of its own, internal_resolution 4) at 60 fps with ~2 ms per frame.
+- VCLIP flag bits in the VU translator had the wrong order (+x -x +y -y +z -z is right): the big gear of the pause menu was missing. THE MAC COPY STILL NEEDS THIS and everything below.
+- Menus, icons, letters in full detail: flat pieces with a new texture are no longer snapped to PS2 pixels (shade_early in ubershader_pgs.comp); letters (PSMT4HL/HH, flag TEX_INFO_GLYPHS) are drawn as smooth curves (sample_glyphs).
+- Button signs (L1, circle ..) sit at the address of the shown frame, in its unused upper byte. They were taken for a read of the frame: low resolution, wrong place in 16:9, page layout decided anew. texture_is_own_frame() compares the bits too. The ability page went from 6.9 render passes to 1.
+- Flat pictures: the filter stays inside the piece that is drawn (stray lines beside portraits). Mode 17 of sample_circuit.frag: single samples that stand out from all around them are clamped (dotted seams).
+- load_lazy_palettes wrote replaced palettes back in the wrong order (Modena's portrait): older slots first now.
+- 16:9 menu: gear = the pieces at depth 0 from the menu sheet (tex0 221312600), anchored left; main page's buttons too; status page has the same panel but wide boxes (known from the frame before); name plates run to the right edge; focus gauge belongs to the HUD; long pieces at the picture's border (speed lines) are not squeezed (NOT SEEN yet in play).
+- <pack>.more beside a pack adds textures (menu frames, "Completed", portraits). Pictures smaller than their texture (96x96 of 128x128) can be replaced too.
+- Tests: recreq also saves the GS memory (<file>.vram, PGS_VRAM of pgs-replay), so letters show in replays; hookreq "<frames>" lists every 2D piece in snap/pieces.txt; PGS_TEX_DUMP with a pack loaded writes only what the pack lacks; quitreq ends the game. Do not replace Test.bat while it runs (cmd reads on in the new file and starts the game again).
+- pgs-replay on llvmpipe crashes now and then inside LLVM while compiling: just run it again.
+- Open: portraits of the people not rescued yet have no new texture; fine horizontal stripes in the blurred menu background.

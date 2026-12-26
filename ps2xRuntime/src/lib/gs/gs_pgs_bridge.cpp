@@ -89,6 +89,9 @@ namespace
             return m_initOk;
         }
 
+        std::string m_recordVram;
+        std::atomic<uint64_t> m_recordVramTick{0};
+
         // PS2X_PGS_RECORD=<file>: every command as received (kind u8, path u8, reg u8, pad u8, size u32, value u64,
         // then size bytes; Vsync: 15 privileged registers as the payload), capped at 400 MB.
         void Record(const Command &c)
@@ -112,13 +115,16 @@ namespace
                             std::fclose(f);
                         f = std::fopen(path, "wb");
                         written = 0;
+                        // The GS memory as it is after this vblank goes beside it (PGS_VRAM of pgs-replay).
+                        m_recordVram = std::string(path) + ".vram";
+                        m_recordVramTick.store(c.tick + 1u, std::memory_order_release);
                         std::fprintf(stderr, "[pgs] recording to %s\n", path);
                     }
                 }
             }
             // PS2X_PGS_RECORD_FROM=<vsync tick>: start recording there (gameplay captures without the boot).
             static const uint64_t fromTick = []() { const char *v = std::getenv("PS2X_PGS_RECORD_FROM"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
-            if (!f || written > (400ull << 20))
+            if (!f || written > (380ull << 20))
                 return;
             if (fromTick && (!m_regs || m_regs->vsyncTick.load(std::memory_order_relaxed) < fromTick))
                 return;
@@ -540,6 +546,17 @@ namespace
                 case Command::Kind::Vsync:
                     g_ps2xPgsWhere.store("scanout", std::memory_order_relaxed);
                     Scanout(c);
+                    if (m_recordVramTick.load(std::memory_order_acquire) == c.tick + 1u)
+                    {
+                        m_recordVramTick.store(0, std::memory_order_relaxed);
+                        m_iface.flush();
+                        const void *vram = m_iface.map_vram_read(0, 4u << 20);
+                        if (FILE *v = vram ? std::fopen(m_recordVram.c_str(), "wb") : nullptr)
+                        {
+                            std::fwrite(vram, 1, 4u << 20, v);
+                            std::fclose(v);
+                        }
+                    }
                     break;
                 case Command::Kind::Stop:
                     return;

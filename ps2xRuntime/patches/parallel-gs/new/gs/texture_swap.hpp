@@ -39,32 +39,21 @@ public:
 
 	~TextureSwapper() { close(); }
 
+	// `path`.more, if there, adds textures or replaces some of the big file.
 	bool open(const char *path)
 	{
 		close();
-		file = fopen(path, "rb");
-		if (!file)
-			return false;
-		uint32_t head[4] = {};
-		if (fread(head, 1, sizeof(head), file) != sizeof(head) || head[0] != 0x4b505854u || head[1] != 1 || head[2] > 200000)
+		files[0] = fopen(path, "rb");
+		if (!files[0] || !add(0))
 		{
-			fclose(file);
-			file = nullptr;
+			close();
 			return false;
 		}
-		entries.resize(head[2]);
-		if (fread(entries.data(), sizeof(Entry), entries.size(), file) != entries.size())
-		{
-			entries.clear();
-			fclose(file);
-			file = nullptr;
-			return false;
-		}
+		files[1] = fopen((std::string(path) + ".more").c_str(), "rb");
+		if (files[1])
+			add(1);
 		for (auto &e : entries)
 			swaps[e.id].entry = &e;
-		signatures.resize(head[3]);
-		if (fread(signatures.data(), 4, signatures.size(), file) != signatures.size())
-			signatures.clear();
 		quit = false;
 		worker = std::thread([this] { run(); });
 		return true;
@@ -81,9 +70,12 @@ public:
 			wake.notify_all();
 			worker.join();
 		}
-		if (file)
-			fclose(file);
-		file = nullptr;
+		for (auto &f : files)
+		{
+			if (f)
+				fclose(f);
+			f = nullptr;
+		}
 		entries.clear();
 		signatures.clear();
 		swaps.clear();
@@ -92,7 +84,8 @@ public:
 		image_bytes = 0;
 	}
 
-	bool active() const { return file != nullptr; }
+	bool active() const { return files[0] != nullptr; }
+	bool has(uint64_t id) const { return swaps.count(id) != 0; }
 
 	// Games scroll textures by moving the pixels themselves. How far a texture is moved against the one in the pack.
 	bool find_roll(uint64_t id, const std::vector<uint32_t> &rows, const std::vector<uint32_t> &cols, int &dx, int &dy) const
@@ -199,22 +192,50 @@ private:
 				todo.pop_front();
 			}
 			Loaded l;
+			FILE *from = nullptr;
 			l.entry = e;
 			l.data.resize(e->bytes);
 			const size_t want = (e->format == 1 ? 16 : 64);
-			if (e->bytes < want || !seek(e->offset) || fread(l.data.data(), 1, e->bytes, file) != e->bytes)
+			if (e->bytes < want || !(from = seek(e->offset)) || fread(l.data.data(), 1, e->bytes, from) != e->bytes)
 				continue;
 			std::lock_guard<std::mutex> hold(lock);
 			ready.push_back(std::move(l));
 		}
 	}
 
-	bool seek(uint64_t offset)
+	static constexpr uint64_t InSecond = 1ull << 63;
+
+	// Index and signatures of one file.
+	bool add(int which)
 	{
+		FILE *file = files[which];
+		uint32_t head[4] = {};
+		if (fread(head, 1, sizeof(head), file) != sizeof(head) || head[0] != 0x4b505854u || head[1] != 1 || head[2] > 200000 || head[3] > (1u << 28))
+			return false;
+		std::vector<Entry> list(head[2]);
+		std::vector<uint32_t> sums(head[3]);
+		if (fread(list.data(), sizeof(Entry), list.size(), file) != list.size())
+			return false;
+		if (fread(sums.data(), 4, sums.size(), file) != sums.size())
+			sums.clear();
+		for (auto &e : list)
+		{
+			e.signature += uint32_t(signatures.size());
+			e.offset |= which ? InSecond : 0;
+		}
+		entries.insert(entries.end(), list.begin(), list.end());
+		signatures.insert(signatures.end(), sums.begin(), sums.end());
+		return true;
+	}
+
+	FILE *seek(uint64_t offset)
+	{
+		FILE *file = files[(offset & InSecond) != 0];
+		offset &= ~InSecond;
 #ifdef _WIN32
-		return _fseeki64(file, int64_t(offset), SEEK_SET) == 0;
+		return _fseeki64(file, int64_t(offset), SEEK_SET) == 0 ? file : nullptr;
 #else
-		return fseeko(file, off_t(offset), SEEK_SET) == 0;
+		return fseeko(file, off_t(offset), SEEK_SET) == 0 ? file : nullptr;
 #endif
 	}
 
@@ -242,7 +263,7 @@ private:
 		return device.create_image(info, initial);
 	}
 
-	FILE *file = nullptr;
+	FILE *files[2] = {};
 	std::vector<Entry> entries;
 	std::vector<uint32_t> signatures;
 	std::unordered_map<uint64_t, Swap> swaps;

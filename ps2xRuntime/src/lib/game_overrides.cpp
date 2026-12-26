@@ -487,7 +487,37 @@ namespace
     std::atomic<int> g_musashiHud{100};
     std::atomic<uint32_t> g_musashiMode{0u};
 
+    // Tests: a file "hookreq" (path and number of frames) in the PS2X_LIVE_SNAP folder lists every 2D piece drawn, with
+    // what was done to it.
+    std::atomic<FILE *> g_musashiPieces{nullptr};
+    std::atomic<int> g_musashiPiecesFrames{0};
+
+    bool musashiPlace(const GSSpriteHookInfo &s, GSSpriteHookResult &r);
     bool musashiSprite(const GSSpriteHookInfo &s, GSSpriteHookResult &r) // GS thread
+    {
+        const bool moved = musashiPlace(s, r);
+        if (FILE *f = g_musashiPieces.load(std::memory_order_acquire))
+        {
+            static uint32_t lastFbp = 0u;
+            static int frame = 0;
+            if (s.fbp != lastFbp && s.fbp == 0u)
+                ++frame;
+            lastFbp = s.fbp;
+            if (g_musashiPiecesFrames.load(std::memory_order_relaxed) > 0)
+                std::fprintf(f, "%d %x %09llx %x %06x %c%c%c %.1f %.1f %.1f %.1f | %d %.0f %.0f %.3f %.3f\n", frame, s.fbp,
+                             static_cast<unsigned long long>(s.tex0 & 0x3FFFFFFFFull), s.zmax, s.rgb, s.textured ? 't' : '-',
+                             s.reads_frame ? 'r' : '-', s.world ? 'w' : '-', s.x0, s.y0, s.x1, s.y1, moved ? 1 : 0, moved ? r.ax : 0.0f,
+                             moved ? r.ay : 0.0f, moved ? r.sx : 1.0f, moved ? r.sy : 1.0f);
+            else
+            {
+                g_musashiPieces.store(nullptr, std::memory_order_release);
+                std::fclose(f);
+            }
+        }
+        return moved;
+    }
+
+    bool musashiPlace(const GSSpriteHookInfo &s, GSSpriteHookResult &r)
     {
         static bool twoD = false, onFrame = false;
         static bool bubble = false, bubbleFill = false; // a speech bubble has begun: what follows is not the HUD
@@ -495,6 +525,7 @@ namespace
         struct Bubble { float first = -1.0f, lo = 0.0f, hi = 0.0f; };
         static Bubble bubbles[8]; // by order in the frame
         static int bubbleCount = 0;
+        static bool wideNow = false, wideBefore = false; // a page with that panel and boxes over the whole width
         static int panel = 0; // pause menu's name / money panel at the right edge: 0 not known yet, 1 yes, -1 other menu page
         if (s.world)
         {
@@ -509,6 +540,11 @@ namespace
             // Frame copy (FBP 0x70: a new frame starts, menus follow on it) or blur (FBP 0: the HUD follows).
             twoD = true;
             onFrame = s.fbp != 0u;
+            if (panel != 0)
+            {
+                wideBefore = wideNow;
+                wideNow = false;
+            }
             panel = 0;
             bubble = bubbleFill = false;
             bubbleCount = 0;
@@ -563,12 +599,35 @@ namespace
         }
         if (onFrame && s.textured)
         {
-            // The main page draws that panel first; the other pages start with their title at the left.
-            const bool there = s.x0 >= 250.0f && s.y1 <= 116.0f;
+            // The main page draws that panel first, only the big gear behind its buttons comes before; the other pages
+            // start with their title at the left.
+            const bool there = s.x0 >= 250.0f && s.y1 <= 116.0f && s.zmax == 0u;
+            // The gear and that panel are the only parts at depth 0 from the menu's own image sheet.
+            if (s.zmax == 0u && s.x1 <= 150.0f && (s.tex0 & 0x3FFFFFFFFull) == 0x221312600ull)
+            {
+                r = {0.0f, 224.0f, squeeze, 1.0f};
+                return true;
+            }
             if (panel == 0)
                 panel = there ? 1 : -1;
             if (panel == 1 && there)
                 r = {512.0f, 224.0f, squeeze, 1.0f};
+            else if (panel == 1 && s.y1 <= 395.0f)
+            {
+                // The buttons lie on the gear. The status page has the panel too, but boxes across the whole width:
+                // known from the frame before.
+                wideNow = wideNow || s.x1 > 262.0f;
+                if (!wideBefore && s.x1 <= 262.0f)
+                    r = {0.0f, 224.0f, squeeze, 1.0f};
+            }
+            else if (panel == -1 && s.x0 >= 256.0f && s.x1 > 520.0f && s.y0 >= 12.0f && s.y1 <= 56.0f)
+            {
+                // Name plates that run out of the picture at the right: longer, up to the edge.
+                const float left = 256.0f + (s.x0 - 256.0f) * squeeze;
+                const float longer = (512.0f - left) / (512.0f - s.x0);
+                if (std::fabs(1.0f - longer) > 1e-4f)
+                    r = {(left - s.x0 * longer) / (1.0f - longer), 224.0f, longer, 1.0f};
+            }
         }
         if (!onFrame && g_musashiMode.load(std::memory_order_relaxed) == 0x65u)
         {
@@ -576,6 +635,8 @@ namespace
                 r = {0.0f, 0.0f, squeeze * hud, hud};
             else if (s.x0 >= 380.0f && s.y0 >= 315.0f) // radar
                 r = {512.0f, 448.0f, squeeze * hud, hud};
+            else if ((s.x0 <= 0.0f || s.x1 >= 512.0f || s.y0 <= 0.0f || s.y1 >= 448.0f) && std::max(w, s.y1 - s.y0) >= 100.0f)
+                return false; // speed lines of the special attacks: from the edges of the picture inwards
         }
         return true;
     }
@@ -587,6 +648,27 @@ namespace
         {
             GSPgs::SetSpriteHook(&musashiSprite);
             hooked = true;
+        }
+        static const char *snapDir = std::getenv("PS2X_LIVE_SNAP");
+        static uint32_t calls = 0u;
+        if (g_musashiPiecesFrames.load(std::memory_order_relaxed) > 0)
+            g_musashiPiecesFrames.fetch_sub(1, std::memory_order_relaxed);
+        else if (snapDir && (++calls & 15u) == 0u && !g_musashiPieces.load(std::memory_order_acquire))
+        {
+            const std::string request = std::string(snapDir) + "/hookreq";
+            if (FILE *f = std::fopen(request.c_str(), "r"))
+            {
+                char line[512] = {};
+                int frames = 1;
+                const bool ok = std::fgets(line, sizeof(line), f) != nullptr && std::sscanf(line, "%d", &frames) == 1;
+                std::fclose(f);
+                std::remove(request.c_str());
+                if (FILE *out = ok ? std::fopen((std::string(snapDir) + "/pieces.txt").c_str(), "w") : nullptr)
+                {
+                    g_musashiPiecesFrames.store(frames, std::memory_order_relaxed);
+                    g_musashiPieces.store(out, std::memory_order_release);
+                }
+            }
         }
         uint32_t mode = 0u;
         float aspect = 0.0f;

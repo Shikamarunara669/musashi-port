@@ -31,9 +31,10 @@ static unsigned g_hookFrame = 0, g_hookN = 0;
 static bool hookLog(const GSSpriteHookInfo &i, GSSpriteHookResult &)
 {
 	static const unsigned at = unsigned(atoi(getenv("PGS_HOOKLOG")));
+	static const bool each = getenv("PGS_HOOKEACH") != nullptr;
 	static GSSpriteHookInfo last = {}; static unsigned same = 0;
 	if (g_hookFrame != at) return false;
-	const bool eq = (last.tex0 & 0x3ffffffffull) == (i.tex0 & 0x3ffffffffull) && last.fbp == i.fbp && last.zmax == i.zmax && last.reads_frame == i.reads_frame;
+	const bool eq = !each && (last.tex0 & 0x3ffffffffull) == (i.tex0 & 0x3ffffffffull) && last.fbp == i.fbp && last.zmax == i.zmax && last.reads_frame == i.reads_frame;
 	if (eq) { ++same; last.x0 = std::min(last.x0, i.x0); last.y0 = std::min(last.y0, i.y0); last.x1 = std::max(last.x1, i.x1); last.y1 = std::max(last.y1, i.y1); return false; }
 	if (same) printf("HOOK x%u fbp %x tex %09llx z %x rgb %06x %s%s [%.0f %.0f %.0f %.0f]\n", same, last.fbp, (unsigned long long)(last.tex0 & 0x3ffffffffull), last.zmax, last.rgb, last.textured ? "tex" : "flat", last.reads_frame ? " READS" : "", last.x0, last.y0, last.x1, last.y1);
 	last = i; same = 1; return false;
@@ -203,6 +204,17 @@ int main(int argc, char **argv)
 	GifPathNormalizer norm[4];
 	const bool useNorm = !getenv("PGS_NONORM");
 	unsigned stripped = 0;
+	if (const char *vramPath = getenv("PGS_VRAM"))
+		if (FILE *v = fopen(vramPath, "rb"))
+		{
+			if (void *mem = iface.map_vram_write(0, 4u << 20))
+			{
+				if (fread(mem, 1, 4u << 20, v) != (4u << 20))
+					fprintf(stderr, "short vram file\n");
+				iface.end_vram_write(0, 4u << 20);
+			}
+			fclose(v);
+		}
 	size_t off = 0, rec = 0;
 	unsigned vsyncs = 0;
 	double t0 = now_ms(), tVs = t0;

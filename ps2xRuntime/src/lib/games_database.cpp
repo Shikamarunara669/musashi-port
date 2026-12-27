@@ -680,6 +680,7 @@ static const std::unordered_map<std::string, std::string> gameDatabase =
     { "SLPM-65450", "Tantei Gakuen Q - Kioukan no Satsui (Japan)" },
     { "SLPM-60134", "Technictix (Japan) (Taikenban)" },
     { "SLPS-20055", "Technictix (Japan)" },
+    { "SLUS-20983", "Musashi: Samurai Legend" },
     { "SLUS-20981", "Teenage Mutant Ninja Turtles 2 - Battle Nexus (USA)" },
     { "SCAJ-20100", "Tenchu Kurenai (Asia)" },
     { "SLPS-25384", "Tenchu Kurenai (Japan)" },

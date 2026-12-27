@@ -231,6 +231,11 @@ bool ps2xWindowsLaunch(int argc)
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdOutput = si.hStdError = out;
     }
+    DWORD code = 77;
+    for (int turn = 0; code == 77 && turn < 2; ++turn) // 77: the launcher's settings need a new start, now straight into the game
+    {
+    if (turn == 1)
+        SetEnvironmentVariableW(L"PS2X_LAUNCHER", L"0");
     PROCESS_INFORMATION pi{};
     std::wstring cmd = L"\"" + self + L"\" \"" + elf.wstring() + L"\"";
     if (!CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi))
@@ -240,8 +245,11 @@ bool ps2xWindowsLaunch(int argc)
     }
     AllowSetForegroundWindow(pi.dwProcessId);
     WaitForSingleObject(pi.hProcess, INFINITE); // holds the "already running" mark
-    DWORD code = 0;
+    code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    }
     if (code != 0)
         complain(L"The game stopped because of an error.\n\nDetails are in " + log.wstring());
     return true;

@@ -52,6 +52,9 @@ namespace ps2_stubs
 
 #include "ps2x_framegen.inl"     // pictures between two frames of the game
 #include "ps2x_overlay_menu.inl" // display settings overlay (title screen / pause menu)
+#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+#include "ps2x_launcher.inl"     // the page before the game: Play, HD textures, video settings, controls, cheats
+#endif
 // For the paraLLEl-GS bridge: SSAA rate wanted at start (settings file next to the ELF).
 // The settings file lives next to the runner executable: the paraLLEl-GS bridge needs it at start-up, before the
 // game's ELF (and so its folder) is known.
@@ -78,6 +81,9 @@ static std::string ps2xSettingsDir()
         d.pop_back();
     return d;
 }
+#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+int ps2xLauncher(const char *name) { return ps2xov::launcher(ps2xSettingsDir(), name); } // main.cpp, after the game is loaded
+#endif
 int ps2xSettingsStartupSuperSampling() { return ps2xov::startupSuperSampling(ps2xSettingsDir()); }
 
 static constexpr int FB_WIDTH = 640;

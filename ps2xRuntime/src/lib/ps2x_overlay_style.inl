@@ -275,6 +275,59 @@
     }
 
     // ---- pages
+    // What stands around the lines of a page: the in-game menu's own, or the launcher's (ps2x_launcher.inl).
+    struct Hint
+    {
+        Btn b;
+        const char *t;
+    };
+    struct Look
+    {
+        const char *const *tabs;
+        int count;
+        float width;             // of the panel, in text lines
+        unsigned char dim;       // how dark the picture behind gets
+        std::vector<Hint> help;  // from right to left; empty: the in-game menu's
+        std::vector<Rectangle> tabAt, helpAt; // where they were drawn, for the mouse
+    };
+    static const char *const kMenuTabs[2] = {"Display", "Cheats"};
+    static Look g_look{kMenuTabs, 2, 33.0f, 195, {}, {}, {}};
+
+    // The names of the pages between L1 and R1.
+    static void drawTabs(Rectangle tabs, float u, float a, int current)
+    {
+        const float fs = u * 1.02f;
+        shadowOf(tabs, tabs.height * 0.5f, u, a);
+        fillRound(tabs, tabs.height * 0.5f, faded(kTanL, a), faded(kTanR, a), true);
+        if (g_skin.sheet.id)
+            band(roundPath(tabs, tabs.height * 0.5f), 770.0f, 829.0f, u * 0.2f, u * 0.2f, a);
+        else
+            DrawRectangleRoundedLinesEx(tabs, 1.0f, 12, std::max(1.5f, u * 0.14f), faded(Color{236, 140, 64, 255}, a));
+        const float ty = tabs.y + tabs.height * 0.5f;
+        sideArrow(Vector2{tabs.x - u * 0.35f, ty}, u * 1.7f, false, a);
+        sideArrow(Vector2{tabs.x + tabs.width + u * 0.25f, ty}, u * 1.7f, true, a);
+        if (!signCell(0, 1, 2, Vector2{tabs.x + u * 1.8f, ty}, u * 1.25f, a))
+            keyTag("L1", Rectangle{tabs.x + u * 0.95f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
+        if (!signCell(2, 1, 2, Vector2{tabs.x + tabs.width - u * 1.8f, ty}, u * 1.25f, a))
+            keyTag("R1", Rectangle{tabs.x + tabs.width - u * 2.65f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
+        float free = tabs.width - u * 6.2f;
+        for (int i = 0; i < g_look.count; ++i)
+            free -= textSize(g_look.tabs[i], fs).x;
+        const float gap = free / static_cast<float>(g_look.count + 1);
+        float x = tabs.x + u * 3.1f + gap;
+        g_look.tabAt.clear();
+        for (int i = 0; i < g_look.count; ++i)
+        {
+            const bool on = current == i;
+            const float w = textSize(g_look.tabs[i], fs).x;
+            gameText(g_look.tabs[i], Vector2{x, ty}, fs, 0.0f, on ? faded(kInk, a) : Color{24, 14, 10, static_cast<unsigned char>(125 * a)});
+            if (on)
+                DrawRectangleRec(Rectangle{x, ty + u * 0.52f, w, std::max(1.5f, u * 0.09f)}, faded(Color{190, 30, 34, 255}, a));
+            g_look.tabAt.push_back(Rectangle{x - gap * 0.5f, tabs.y, w + gap, tabs.height});
+            x += w + gap;
+        }
+    }
+
     struct Page
     {
         float u, a, rowH, top;
@@ -294,10 +347,10 @@
         const float e = 1.0f - g_st.anim;
         p.a = 1.0f - e * e;
         p.rowH = u * std::min(1.52f, 18.8f / static_cast<float>(std::max(1, rows)));
-        const float pw = std::min(W * 0.9f, u * 33.0f);
+        const float pw = std::min(W * 0.9f, u * g_look.width);
         const float ph = std::min(u * 24.1f, u * 2.2f + p.rowH * static_cast<float>(rows) + u * 3.1f);
         const float bottom = H * 0.5f + u * 11.9f;
-        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Color{26, 12, 24, static_cast<unsigned char>(195 * p.a)});
+        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Color{26, 12, 24, static_cast<unsigned char>(g_look.dim * p.a)});
         p.panel = Rectangle{(W - pw) * 0.5f, H * 0.5f - u * 12.3f + (u * 24.1f - ph) * 0.42f - e * e * u * 1.2f, pw, ph};
         (void)bottom;
         p.top = p.panel.y + u * 2.0f;
@@ -320,32 +373,8 @@
             DrawRectangleRoundedLinesEx(name, 1.0f, 12, std::max(1.5f, u * 0.14f), faded(Color{226, 116, 58, 255}, p.a));
         gameText(title, Vector2{name.x + name.width * 0.5f, name.y + name.height * 0.5f}, fs, 0.5f, faded(kInk, p.a));
 
-        const char *names[2] = {"Display", "Cheats"};
-        const Rectangle tabs{p.panel.x + pw - u * 17.2f, p.panel.y - u * 1.15f, u * 15.6f, u * 2.2f};
-        shadowOf(tabs, tabs.height * 0.5f, u, p.a);
-        fillRound(tabs, tabs.height * 0.5f, faded(kTanL, p.a), faded(kTanR, p.a), true);
-        if (g_skin.sheet.id)
-            band(roundPath(tabs, tabs.height * 0.5f), 770.0f, 829.0f, u * 0.2f, u * 0.2f, p.a);
-        else
-            DrawRectangleRoundedLinesEx(tabs, 1.0f, 12, std::max(1.5f, u * 0.14f), faded(Color{236, 140, 64, 255}, p.a));
-        const float ty = tabs.y + tabs.height * 0.5f;
-        sideArrow(Vector2{tabs.x - u * 0.35f, ty}, u * 1.7f, false, p.a);
-        sideArrow(Vector2{tabs.x + tabs.width + u * 0.25f, ty}, u * 1.7f, true, p.a);
-        if (!signCell(0, 1, 2, Vector2{tabs.x + u * 1.8f, ty}, u * 1.25f, p.a))
-            keyTag("L1", Rectangle{tabs.x + u * 0.95f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
-        if (!signCell(2, 1, 2, Vector2{tabs.x + tabs.width - u * 1.8f, ty}, u * 1.25f, p.a))
-            keyTag("R1", Rectangle{tabs.x + tabs.width - u * 2.65f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
-        for (int i = 0; i < 2; ++i)
-        {
-            const float cx = tabs.x + tabs.width * (i == 0 ? 0.35f : 0.65f);
-            const bool on = g_st.page == i;
-            gameText(names[i], Vector2{cx, ty}, fs, 0.5f, on ? faded(kInk, p.a) : Color{24, 14, 10, static_cast<unsigned char>(105 * p.a)});
-            if (on)
-            {
-                const float w = textSize(names[i], fs).x;
-                DrawRectangleRec(Rectangle{cx - w * 0.5f, ty + u * 0.52f, w, std::max(1.5f, u * 0.09f)}, faded(Color{190, 30, 34, 255}, p.a));
-            }
-        }
+        const float tw = g_look.count > 2 ? pw - u * 12.4f : u * 15.6f;
+        drawTabs(Rectangle{p.panel.x + pw - tw - u * 1.6f, p.panel.y - u * 1.15f, tw, u * 2.2f}, u, p.a, g_st.page);
         return p;
     }
 
@@ -413,14 +442,17 @@
 
         const float fs = u * 0.88f, cy = bar.y + bar.height * 0.5f;
         float x = bar.x + bar.width - u * 1.4f;
-        const struct { Btn b; const char *t; } kHelp[] = {{Btn::Circle, "Back"}, {Btn::Triangle, "Apply"}, {Btn::Cross, "OK"}};
-        for (const auto &h : kHelp)
+        static const std::vector<Hint> kMenu{{Btn::Circle, "Back"}, {Btn::Triangle, "Apply"}, {Btn::Cross, "OK"}};
+        g_look.helpAt.clear();
+        for (const Hint &h : g_look.help.empty() ? kMenu : g_look.help)
         {
-            if (g_st.page == 1 && h.b == Btn::Triangle)
+            if (g_look.help.empty() && g_st.page == 1 && h.b == Btn::Triangle)
                 continue;
+            const float right = x;
             gameText(h.t, Vector2{x, cy}, fs, 1.0f, faded(Color{255, 255, 255, 255}, p.a));
             x -= textSize(h.t, fs).x + u * 0.7f;
             buttonIcon(Vector2{x, cy}, u * 0.48f, h.b);
+            g_look.helpAt.push_back(Rectangle{x - u * 0.6f, bar.y, right - x + u * 0.8f, bar.height});
             x -= u * 0.95f;
         }
         const float left = help.x + help.width + u * 0.5f;

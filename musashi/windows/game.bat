@@ -18,4 +18,9 @@ set PS2X_GS_GPU=1
 if exist "..\logs\%1.log" move /y "..\logs\%1.log" "..\logs\%1_prev.log" > nul
 echo %1 started %date% %time% > "..\logs\%1.log"
 Musashi.exe "%CD%\disc\SLUS_209.83" >> "..\logs\%1.log" 2>&1
+rem 77: settings chosen in the launcher need a new start, now straight into the game.
+if not %errorlevel%==77 goto ended
+set PS2X_LAUNCHER=0
+Musashi.exe "%CD%\disc\SLUS_209.83" >> "..\logs\%1.log" 2>&1
+:ended
 echo %1 ended %date% %time% exit %errorlevel% >> "..\logs\%1.log"

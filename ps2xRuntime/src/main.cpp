@@ -168,6 +168,13 @@ namespace
 bool ps2xWindowsLaunch(int argc); // ps2x_windows_launch.cpp
 #endif
 
+#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+int ps2xLauncher(const char *name); // ps2_runtime.cpp
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+#endif
+
 int main(int argc, char *argv[])
 {
 #if defined(_WIN32)
@@ -233,6 +240,22 @@ int main(int argc, char *argv[])
             std::cerr << "Failed to load ELF file: " << filePathStr << std::endl;
             return 1;
         }
+
+#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+        const int start = ps2xLauncher(gameName ? gameName : elfName.c_str());
+        if (start == 2) // the settings chosen need a new graphics engine
+        {
+            std::cerr << "[launcher] starting anew" << std::endl;
+#if defined(_WIN32)
+            std::_Exit(77); // ps2x_windows_launch.cpp starts the game again
+#else
+            setenv("PS2X_LAUNCHER", "0", 1);
+            execv(argv[0], argv);
+#endif
+        }
+        if (start != 1)
+            std::_Exit(0);
+#endif
 
         runtime.run();
 

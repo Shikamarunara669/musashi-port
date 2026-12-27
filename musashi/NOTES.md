@@ -757,3 +757,9 @@ One command runs them all: console/regress.command (launch via .do_script). Outp
 - `src/lib/musashi_pictures.inl`: signs in the game's text and pages (disc cell + symbol/letters + digit become one sign), title placement. The replay tool includes it too: `PGS_PICTURES`, `PGS_SIGNS=0..2`, `PGS_TITLE=<4:3 / shape>`.
 - `button_icons = auto|playstation|xbox|nintendo`; auto goes by the controller's name. Signs go by position on the pad.
 - The title is wide in modes 0x0A-0x1F; movies stay 4:3. A movie counts as over as soon as the mode moves on to 0x0D or later.
+
+## Launcher (27 Dec 2026)
+- `src/lib/ps2x_launcher.inl`, opened by main.cpp between loadELF and run, in the game's window: Play (HD textures, fullscreen), Video, Controls (lights up what is pressed), Cheats. Same drawing code (`Look`, `drawTabs`, `settingLine`) and settings file as the menu in the game; changes are saved at once, the window changes on Play. Controller, keyboard, mouse.
+- `PS2X_LAUNCHER=0` skips it. Tests skip it unless a file `launcher` is in the PS2X_LIVE_SNAP folder; `uireq` presses its buttons.
+- The GS starts before it: anti-aliasing from "Off" to anything else needs a new process. Exit code 77 (Windows: ps2x_windows_launch.cpp and game.bat start it again), execv elsewhere.
+- Pictures (not in the repo): `textures/menu/title.png` 2560x1440 and `icon.png`.

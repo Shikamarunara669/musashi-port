@@ -380,6 +380,7 @@ namespace ps2xov
         Cross,
         Circle,
         Triangle,
+        Square,
         Select,
         DPad
     };
@@ -424,8 +425,8 @@ namespace ps2xov
 
     static void buttonIcon(Vector2 c, float r, Btn b)
     {
-        if ((b == Btn::Cross || b == Btn::Circle || b == Btn::Triangle || b == Btn::Select) &&
-            signCell(b == Btn::Cross ? 0 : b == Btn::Circle ? 1 : b == Btn::Triangle ? 3 : 4, 0, 1, c, r * 2.45f, 1.0f))
+        if (b != Btn::DPad &&
+            signCell(b == Btn::Cross ? 0 : b == Btn::Circle ? 1 : b == Btn::Square ? 2 : b == Btn::Triangle ? 3 : 4, 0, 1, c, r * 2.45f, 1.0f))
             return;
         DrawCircleV(c, r, Color{20, 24, 40, 230});
         DrawCircleLinesV(c, r, kGoldDim);
@@ -441,6 +442,9 @@ namespace ps2xov
             break;
         case Btn::Triangle:
             DrawTriangleLines(Vector2{c.x, c.y - k * 1.05f}, Vector2{c.x - k * 1.0f, c.y + k * 0.7f}, Vector2{c.x + k * 1.0f, c.y + k * 0.7f}, Color{90, 220, 180, 255});
+            break;
+        case Btn::Square:
+            DrawRectangleLinesEx(Rectangle{c.x - k * 0.9f, c.y - k * 0.9f, k * 1.8f, k * 1.8f}, r * 0.2f, Color{240, 150, 220, 255});
             break;
         case Btn::Select:
             DrawRectangleRounded(Rectangle{c.x - k * 1.1f, c.y - k * 0.45f, k * 2.2f, k * 0.9f}, 0.5f, 6, kCream);
@@ -855,6 +859,15 @@ void main()
         SetExitKey(KEY_ESCAPE);
     }
 
+    static void passOn() // the settings other parts of the runtime read
+    {
+        g_ps2xPgsSuperSampling.store(g_set.ssaa);
+        g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
+        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4);
+        g_ps2xPgsNewTextures.store(g_set.newTex);
+        g_ps2xGameBlur.store(g_set.blur);
+    }
+
     // Applies every pending setting and saves the file.
     static void applyAll()
     {
@@ -865,11 +878,7 @@ void main()
             applyWindow(g_set);
         if (old.vsync != p.vsync)
             applyVsync(g_set.vsync);
-        g_ps2xPgsSuperSampling.store(g_set.ssaa);
-        g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
-        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4);
-        g_ps2xPgsNewTextures.store(g_set.newTex);
-        g_ps2xGameBlur.store(g_set.blur);
+        passOn();
         save();
         g_st.modes = availableModes(g_st.pending.winMode);
         const bool ssaaLive = g_ps2xPgsDynamicSuperSampling.load();
@@ -1046,86 +1055,83 @@ void main()
 
 #include "ps2x_overlay_style.inl"
 
-    static void drawMenu()
+    // One line of the settings: its name and value. s: in force now, p: chosen.
+    struct Line
     {
-        const Page pg = pageBegin("Settings", I_APPLY);
-        const float u = pg.u;
-        const Settings &s = g_set;
-        const Settings &p = g_st.pending;
+        const char *label = "", *value = nullptr;
+        bool enabled = true, changed = false;
+    };
+    static Line settingLine(int i, const Settings &s, const Settings &p)
+    {
+        Line line;
+        const char *&label = line.label, *&value = line.value;
+        bool &enabled = line.enabled, &changed = line.changed;
         const int realP = realInternal(p.internalRes, p.ssaa);
-        char buf[96];
-        for (int i = 0; i < I_APPLY; ++i)
+        static char buf[96];
+        switch (i)
         {
-            const bool selected = (i == g_st.sel);
-            const char *label = "";
-            const char *value = nullptr;
-            bool enabled = true, changed = false;
-            switch (i)
+        case I_MODE:
+            label = "Display mode";
+            value = p.winMode == 1 ? "Fullscreen" : p.winMode == 2 ? "Borderless" : "Windowed";
+            changed = p.winMode != s.winMode;
+            break;
+        case I_RES:
+            label = "Resolution";
+            if (p.winMode == 2) { value = "Desktop"; enabled = false; }
+            else { std::snprintf(buf, sizeof(buf), "%d x %d", p.resW, p.resH); value = buf; }
+            changed = p.resW != s.resW || p.resH != s.resH;
+            break;
+        case I_INTERNAL:
+        {
+            label = "Internal resolution";
+            static char ib[64];
+            if (p.ssaa == 0)
             {
-            case I_MODE:
-                label = "Display mode";
-                value = p.winMode == 1 ? "Fullscreen" : p.winMode == 2 ? "Borderless" : "Windowed";
-                changed = p.winMode != s.winMode;
-                break;
-            case I_RES:
-                label = "Resolution";
-                if (p.winMode == 2) { value = "Desktop"; enabled = false; }
-                else { std::snprintf(buf, sizeof(buf), "%d x %d", p.resW, p.resH); value = buf; }
-                changed = p.resW != s.resW || p.resH != s.resH;
-                break;
-            case I_INTERNAL:
-            {
-                label = "Internal resolution";
-                static char ib[64];
-                if (p.ssaa == 0)
-                {
-                    std::snprintf(ib, sizeof(ib), "Auto  (up to %s)", g_ps2xPgsStrong.load() ? "2048 x 1792" : "1024 x 896");
-                    enabled = false;
-                }
-                else
-                    std::snprintf(ib, sizeof(ib), "%dx  (%d x %d)", realP, 512 * realP, 448 * realP);
-                value = ib;
-                changed = p.internalRes != s.internalRes;
-                break;
+                std::snprintf(ib, sizeof(ib), "Auto  (up to %s)", g_ps2xPgsStrong.load() ? "2048 x 1792" : "1024 x 896");
+                enabled = false;
             }
-            case I_SSAA: label = "Anti-aliasing"; value = ssaaName(p.ssaa); changed = p.ssaa != s.ssaa; break;
-            case I_FILTER: label = "Upscaling"; value = p.filter == 0 ? "Sharp pixels" : p.filter == 1 ? "Smooth" : "FSR 1.0"; changed = p.filter != s.filter; break;
-            case I_ASPECT: label = "Aspect ratio"; value = p.aspect == 1 ? "16:9 Stretched" : p.aspect == 2 ? "Fill window" : p.aspect == 3 ? "16:9 Wide" : p.aspect == 4 ? "16:10 Wide" : "4:3 Original"; changed = p.aspect != s.aspect; break;
-            case I_HUD:
-                label = "HUD size";
-                if (!g_ps2xWideFn.load()) { value = "Original"; enabled = false; }
-                else { std::snprintf(buf, sizeof(buf), "%d%%", p.hud); value = buf; }
-                changed = p.hud != s.hud;
-                break;
-            case I_BUTTONS:
-            {
-                static const char *const kStyle[3] = {"PlayStation", "Xbox", "Nintendo"};
-                label = "Button icons";
-                if (p.buttons == 0) { std::snprintf(buf, sizeof(buf), "Auto  (%s)", kStyle[connectedStyle()]); value = buf; }
-                else value = kStyle[p.buttons - 1];
-                changed = p.buttons != s.buttons;
-                break;
-            }
-            case I_TEX:
-                label = "Textures";
-                if (g_ps2xPgsTexturePack.empty()) { value = "Original"; enabled = false; }
-                else value = p.newTex ? "New (4x)" : "Original";
-                changed = p.newTex != s.newTex;
-                break;
-            case I_BLUR: label = "Background blur"; value = p.blur ? "Original" : "Off"; changed = p.blur != s.blur; break;
-            case I_VSYNC: label = "V-Sync"; value = p.vsync ? "On" : "Off"; changed = p.vsync != s.vsync; break;
-            case I_FGEN: label = "Frame generation"; value = p.frameGen ? "On  (120 fps)" : "Off"; changed = p.frameGen != s.frameGen; break;
-            case I_FPS: label = "FPS counter"; value = p.fps ? "On" : "Off"; changed = p.fps != s.fps; break;
-            }
-            pageRow(pg, i, label, value, selected, enabled, changed);
+            else
+                std::snprintf(ib, sizeof(ib), "%dx  (%d x %d)", realP, 512 * realP, 448 * realP);
+            value = ib;
+            changed = p.internalRes != s.internalRes;
+            break;
         }
+        case I_SSAA: label = "Anti-aliasing"; value = ssaaName(p.ssaa); changed = p.ssaa != s.ssaa; break;
+        case I_FILTER: label = "Upscaling"; value = p.filter == 0 ? "Sharp pixels" : p.filter == 1 ? "Smooth" : "FSR 1.0"; changed = p.filter != s.filter; break;
+        case I_ASPECT: label = "Aspect ratio"; value = p.aspect == 1 ? "16:9 Stretched" : p.aspect == 2 ? "Fill window" : p.aspect == 3 ? "16:9 Wide" : p.aspect == 4 ? "16:10 Wide" : "4:3 Original"; changed = p.aspect != s.aspect; break;
+        case I_HUD:
+            label = "HUD size";
+            if (!g_ps2xWideFn.load()) { value = "Original"; enabled = false; }
+            else { std::snprintf(buf, sizeof(buf), "%d%%", p.hud); value = buf; }
+            changed = p.hud != s.hud;
+            break;
+        case I_BUTTONS:
+        {
+            static const char *const kStyle[3] = {"PlayStation", "Xbox", "Nintendo"};
+            label = "Button icons";
+            if (p.buttons == 0) { std::snprintf(buf, sizeof(buf), "Auto  (%s)", kStyle[connectedStyle()]); value = buf; }
+            else value = kStyle[p.buttons - 1];
+            changed = p.buttons != s.buttons;
+            break;
+        }
+        case I_TEX:
+            label = "HD textures";
+            if (g_ps2xPgsTexturePack.empty()) { value = "Not installed"; enabled = false; }
+            else value = p.newTex ? "On" : "Off";
+            changed = p.newTex != s.newTex;
+            break;
+        case I_BLUR: label = "Background blur"; value = p.blur ? "Original" : "Off"; changed = p.blur != s.blur; break;
+        case I_VSYNC: label = "V-Sync"; value = p.vsync ? "On" : "Off"; changed = p.vsync != s.vsync; break;
+        case I_FGEN: label = "Frame generation"; value = p.frameGen ? "On  (120 fps)" : "Off"; changed = p.frameGen != s.frameGen; break;
+        case I_FPS: label = "FPS counter"; value = p.fps ? "On" : "Off"; changed = p.fps != s.fps; break;
+        }
+        return line;
+    }
 
-        const bool dirty = !sameSettings(p, s);
-        const float by = pageRowY(pg, I_APPLY) + u * 0.35f;
-        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f - u * 7.6f, by - u * 0.85f, u * 7.0f, u * 1.7f}, dirty ? "Apply *" : "Apply", g_st.sel == I_APPLY);
-        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f + u * 0.6f, by - u * 0.85f, u * 7.0f, u * 1.7f}, "Back", g_st.sel == I_BACK);
+    static const char *settingHint(int item, const Settings &p)
+    {
         const char *hint = "";
-        switch (g_st.sel)
+        switch (item)
         {
         case I_MODE: hint = "Window, fullscreen or borderless"; break;
         case I_RES: hint = p.winMode == 1 ? "Screen mode used in fullscreen" : "Window size"; break;
@@ -1135,10 +1141,35 @@ void main()
         case I_ASPECT: hint = p.aspect == 4 ? "For 16:10 screens like MacBooks: more at the sides, nothing stretched" : p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
         case I_HUD: hint = "Health dials and radar"; break;
         case I_BUTTONS: hint = p.buttons == 0 ? "Those of the controller you use" : "Shown in the game's texts and menus"; break;
+        case I_TEX: hint = g_ps2xPgsTexturePack.empty() ? "The texture pack is not there" : p.newTex ? "Repainted in four times the size" : "The PS2's own textures"; break;
         case I_BLUR: hint = "Off: no ghost images"; break;
         case I_VSYNC: hint = "On avoids tearing"; break;
         case I_FGEN: hint = ps2xfg::screenFast() ? "Smoother; controls half a frame later" : ps2xfg::possible() ? "This screen is too slow to show them all" : "No effect on this 60 Hz screen"; break;
         case I_FPS: hint = "Frame rates: game, generated, display"; break;
+        default: break;
+        }
+        return hint;
+    }
+
+    static void drawMenu()
+    {
+        const Page pg = pageBegin("Settings", I_APPLY);
+        const float u = pg.u;
+        const Settings &s = g_set;
+        const Settings &p = g_st.pending;
+        for (int i = 0; i < I_APPLY; ++i)
+        {
+            const Line l = settingLine(i, s, p);
+            pageRow(pg, i, l.label, l.value, i == g_st.sel, l.enabled, l.changed);
+        }
+
+        const bool dirty = !sameSettings(p, s);
+        const float by = pageRowY(pg, I_APPLY) + u * 0.35f;
+        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f - u * 7.6f, by - u * 0.85f, u * 7.0f, u * 1.7f}, dirty ? "Apply *" : "Apply", g_st.sel == I_APPLY);
+        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f + u * 0.6f, by - u * 0.85f, u * 7.0f, u * 1.7f}, "Back", g_st.sel == I_BACK);
+        const char *hint = settingHint(g_st.sel, p);
+        switch (g_st.sel)
+        {
         case I_APPLY: hint = dirty ? "Apply and save the changes" : "Nothing to apply"; break;
         case I_BACK: hint = dirty ? "Leave without applying the changes" : "Back to the game"; break;
         default: break;

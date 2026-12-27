@@ -50,11 +50,13 @@ namespace ps2_stubs
 #define EM_MIPS 8            // MIPS architecture
 #define PT_LOAD 1            // Loadable segment
 
+#include "ps2x_language.h"
 #include "ps2x_framegen.inl"     // pictures between two frames of the game
 #include "ps2x_overlay_menu.inl" // display settings overlay (title screen / pause menu)
 #if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
 #include "ps2x_launcher.inl"     // the page before the game: Play, HD textures, video settings, controls, cheats
 #include "ps2x_setup.inl"        // the first start: everything the game needs from the player's disc image
+#include "ps2x_languages.inl"    // the launcher's page Languages
 #endif
 // For the paraLLEl-GS bridge: SSAA rate wanted at start (settings file next to the ELF).
 // The settings file lives next to the runner executable: the paraLLEl-GS bridge needs it at start-up, before the
@@ -81,6 +83,11 @@ static std::string ps2xSettingsDir()
     while (d.size() > 1 && (d.back() == '/' || d.back() == '\\'))
         d.pop_back();
     return d;
+}
+static std::filesystem::path ps2xLanguageFile()
+{
+    const std::string d = ps2xSettingsDir();
+    return std::filesystem::path(std::u8string(d.begin(), d.end())) / "languages.pak";
 }
 #if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
 bool ps2xSetup(const std::filesystem::path &dir) { return ps2xov::setup(dir); }
@@ -3119,6 +3126,7 @@ void PS2Runtime::run()
     resetIop();
     ps2_stubs::resetAudioStubState();
     ps2_stubs::resetMpegStubState();
+    ps2xLanguageOpen(ps2xLanguageFile());
     initializeEeKernelState(m_memory.getRDRAM());
     m_cpuContext.r[4] = _mm_setzero_si128();
     m_cpuContext.r[5] = _mm_setzero_si128();

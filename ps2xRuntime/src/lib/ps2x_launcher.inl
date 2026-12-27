@@ -7,15 +7,15 @@
 
 namespace ps2xov
 {
-    enum LauncherPage { L_PLAY, L_VIDEO, L_CONTROLS, L_CHEATS, L_MODS, L_PAGES };
-    static const char *const kLauncherTabs[L_PAGES] = {"Play", "Video", "Controls", "Cheats", "Mods"};
+    enum LauncherPage { L_PLAY, L_VIDEO, L_CONTROLS, L_CHEATS, L_MODS, L_LANG, L_PAGES };
+    static const char *const kLauncherTabs[L_PAGES] = {"Play", "Video", "Controls", "Cheats", "Mods", "Languages"};
     static const int kVideoRows[] = {I_TEX, I_MODE, I_RES, I_ASPECT, I_INTERNAL, I_SSAA, I_FILTER, I_HUD, I_BLUR, I_VSYNC, I_FGEN, I_FPS};
     static constexpr int kVideoCount = static_cast<int>(sizeof(kVideoRows) / sizeof(kVideoRows[0]));
 
     struct Launcher
     {
         Texture2D title{}, soft{};
-        int page = L_PLAY, sel[L_PAGES] = {1, 0, 0, 0, 0}; // Play is chosen
+        int page = L_PLAY, sel[L_PAGES] = {1, 0, 0, 0, 0, 0}; // Play is chosen
         float deep = 0.0f;                              // 0: the first page's sharp picture, 1: the soft one
         bool canUndo = false;
         bool again = false; // anti-aliasing was off when the graphics engine started: it can only be had by starting anew
@@ -106,9 +106,11 @@ namespace ps2xov
         if (g_la.canUndo)
         {
             const uint32_t cheats = p.cheats, mods = p.mods;
+            const int language = p.language;
             p = g_la.before;
             p.cheats = cheats;
             p.mods = mods;
+            p.language = language;
             g_la.canUndo = false;
             launcherCommit();
             return;
@@ -151,8 +153,9 @@ namespace ps2xov
     {
         bigPlate(r, u, selected, false);
         const float y = r.y + r.height * 0.5f, h = u * 1.75f, w = h * 256.0f / 98.0f;
-        gameText(label, Vector2{r.x + u * 1.5f, y}, u * 1.12f, 0.0f, selected ? Color{255, 255, 255, 255} : kInk);
         const Rectangle box{r.x + r.width - w - u * 0.45f, y - h * 0.5f, w, h};
+        const float room = box.x - r.x - u * 1.9f, ls = std::min(u * 1.12f, u * 1.12f * room / std::max(1.0f, textSize(label, u * 1.12f).x));
+        gameText(label, Vector2{r.x + u * 1.5f, y}, ls, 0.0f, selected ? Color{255, 255, 255, 255} : kInk);
         if (g_skin.sheet.id)
             piece(g_skin.sheet, Rectangle{512.0f, 319.0f, 256.0f, 98.0f}, box, 1.0f);
         const Rectangle in{box.x + w * 0.2f, box.y + h * 0.2f, w * 0.61f, h * 0.6f};
@@ -268,7 +271,10 @@ namespace ps2xov
                 pad = GetGamepadName(i);
         const float mid = pg.panel.x + pg.panel.width * 0.5f;
         char line[96];
-        std::snprintf(line, sizeof(line), pad ? "Connected: %.60s" : "No controller connected: the keyboard plays", pad ? pad : "");
+        if (pad)
+            std::snprintf(line, sizeof(line), "%.60s", pad);
+        else
+            std::snprintf(line, sizeof(line), "%s", "No controller connected: the keyboard plays");
         gameText(line, Vector2{mid, pageRowY(pg, 1) + u * 0.25f}, u * 0.9f, 0.5f, faded(pad ? Color{255, 214, 120, 255} : Color{205, 212, 226, 255}, pg.a));
 
         const int n = static_cast<int>(sizeof(kControls) / sizeof(kControls[0])), half = n / 2;
@@ -323,8 +329,14 @@ namespace ps2xov
         pageEnd(pg, n > 0 ? g_ps2xModList.load()[sel].hint : "");
     }
 
+    // The page Languages (ps2x_languages.inl).
+    static void launcherLanguagePage();
+    static int languageRows();
+    static void languageChange(int row);
+    static void languageWork();
+
     // ---- what the player does. Returns 1: start the game, 2: leave, 0: go on.
-    static int launcherRows() { return g_la.page == L_PLAY ? 3 : g_la.page == L_VIDEO ? kVideoCount + 1 : g_la.page == L_CONTROLS ? 1 : std::max(1, g_la.page == L_MODS ? modCount() : cheatCount()); }
+    static int launcherRows() { return g_la.page == L_PLAY ? 3 : g_la.page == L_VIDEO ? kVideoCount + 1 : g_la.page == L_CONTROLS ? 1 : g_la.page == L_LANG ? languageRows() : std::max(1, g_la.page == L_MODS ? modCount() : cheatCount()); }
 
     static void launcherChange(int row, int dir)
     {
@@ -344,6 +356,8 @@ namespace ps2xov
                 toggleMod(row);
             return;
         }
+        if (g_la.page == L_LANG)
+            return languageChange(row);
         if (g_la.page == L_VIDEO && row >= kVideoCount)
             return;
         const int item = g_la.page == L_VIDEO ? kVideoRows[row] : I_BUTTONS;
@@ -464,8 +478,10 @@ namespace ps2xov
         }
         if (fire)
         {
-            if (g_la.page == L_PLAY)
+            if (g_la.page == L_PLAY || (g_la.page == L_LANG && rows == 2))
                 sel = std::max(0, std::min(rows - 1, sel + (dir == -1 ? -1 : dir == 1 ? 1 : 0)));
+            else if (g_la.page == L_LANG && (dir == 1 || dir == -1))
+                ; // a language is chosen with OK
             else if (dir == 2 || dir == -2)
                 sel = (sel + dir / 2 + rows) % rows;
             else
@@ -503,6 +519,8 @@ namespace ps2xov
             launcherControlsPage();
         else if (g_la.page == L_CHEATS)
             launcherCheatsPage();
+        else if (g_la.page == L_LANG)
+            launcherLanguagePage();
         else
             launcherModsPage();
         if (dark > 0.0f)
@@ -517,7 +535,7 @@ namespace ps2xov
         g_st.modes = availableModes(g_set.winMode);
         g_st.page = g_la.page;
         g_st.anim = 0.55f;
-        g_look = Look{kLauncherTabs, L_PAGES, 43.0f, 70, {}, {}, {}};
+        g_look = Look{kLauncherTabs, L_PAGES, 50.0f, 70, {}, {}, {}};
         SetExitKey(KEY_NULL);
         SetWindowTitle(name);
         launcherPictures();
@@ -554,6 +572,7 @@ namespace ps2xov
             if (answer != 0 && dark > 1.1f)
                 break;
             uiScript();
+            languageWork();
             if (answer == 0)
                 answer = launcherInput();
             if (WindowShouldClose() || (test && FileExists((std::string(test) + "/quitreq").c_str())))

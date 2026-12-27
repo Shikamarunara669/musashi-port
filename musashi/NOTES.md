@@ -776,3 +776,13 @@ Five mods by GAME-BOZZA (github.com/gn754061-design/musashi-samurai-legend-arabi
 - Modern respawn makes real checkpoints (0x251100: place AND progress). Switching it off stops new ones; the last one stays until the next normal checkpoint. Do not undo only the place (game+0xF0).
 - Tests: `setreq` takes `mods = 1f` and `cheats = 0`, file `diereq` takes all HP, file `launcher` opens the launcher, `[modtest]` lines in test.log.
 - Keyboard: F = L3.
+
+## Languages (27 Dec 2026)
+French, German, Spanish, Italian from the player's own European disc (SLES-53521), chosen on the launcher's page Languages. Voices stay English (the European disc has no others).
+- Both discs are built alike; the 8th number of a 48-byte directory entry is the language (US: 0 Japanese, 1 English; Europe: 0 Japanese, 1 American English, 2 English, 3 French, 4 Spanish, 5 German, 6 Italian). The American loader always takes 1.
+- `ps2x_language.cpp`: ps2xLanguageBuild() makes `languages.pak` (13.8 MB, 0.4 s) beside the program: changed directory entries and the files they point to. `readCdSectors` (Support.h) hands them out: entries patched on the way, sectors from 0x400000 on answered from the file. Nothing of the game's code changes.
+- `musashi_languages.inl` (positions and numbers only) comes from `musashi/tools/languages/gen.py` (needs usa.iso, pal.iso, scan.py, cmp2.py, tex.py first): 4847 lines by run of equal English lines, 57 picture files, boxes with the translators' sizes. Raise the number in kMagic when the format or the table changes: the page then asks for the disc again.
+- Letters: Europe writes accents as 0x99 xx (sign 0x272 + xx). They become two-byte codes of the same signs (658..895 copied from the European font over unused kanji); AccentHook (game_overrides.cpp) gives them their width in CFnt::drawFont and CFnt::getSize.
+- English on purpose: ending credits (ME5009, other layout), title picture (our wide one), wanted pictures (MP60017), DEBUG MENU, three lines of SL00117. European extras (art gallery, jukebox, difficulty modes) are program code, not texts.
+- Own menus: `ps2x_translations.inl`, looked up in gameText/textSize by the English line. Menu font: `musashi/tools/menu_font_accents.py` adds the accents from the European font.
+- Fixed on the way: letters that start far left were taken for the health dials (musashiPlace).

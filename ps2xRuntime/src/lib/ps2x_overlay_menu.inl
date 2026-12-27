@@ -98,7 +98,17 @@ namespace ps2xov
         bool frameGen = false; // a generated picture between two of the game's (screens above 60 Hz)
         uint32_t cheats = 0;  // bit i: cheat i of the game's list is on
         uint32_t mods = 0;    // bit i: mod i is on
+        int language = 0;     // 0 English, 1 French, 2 German, 3 Spanish, 4 Italian (ps2x_language.cpp)
     };
+
+    static const char *const kLanguageCodes[kPs2xLanguageCount] = {"en", "fr", "de", "es", "it"};
+    static int languageByCode(const std::string &code)
+    {
+        for (int i = 1; i < kPs2xLanguageCount; ++i)
+            if (code == kLanguageCodes[i])
+                return i;
+        return 0;
+    }
 
     static const char *const kButtonNames[4] = {"auto", "playstation", "xbox", "nintendo"};
     static int buttonsByName(const std::string &name)
@@ -161,6 +171,7 @@ namespace ps2xov
                     else if (k == "fps_counter") g_set.fps = (n != 0);
                     else if (k == "frame_generation") g_set.frameGen = (n != 0);
                     else if (k == "mods") g_set.mods = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 16));
+                    else if (k == "language") g_set.language = languageByCode(v);
                     else if (k == "cheats") g_set.cheats = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 16));
                 }
                 std::fclose(f);
@@ -178,6 +189,7 @@ namespace ps2xov
                 g_ps2xPgsNewTextures.store(g_set.newTex);
                 g_ps2xGameBlur.store(g_set.blur);
                 g_ps2xMods.store(g_set.mods);
+                g_ps2xLanguage.store(g_set.language);
             }
             g_ps2xPgsSuperSampling.store(g_set.ssaa);
             g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
@@ -216,6 +228,7 @@ namespace ps2xov
             std::fprintf(f, "frame_generation = %d\n", g_set.frameGen ? 1 : 0);
             std::fprintf(f, "cheats = %x\n", g_set.cheats);
             std::fprintf(f, "mods = %x\n", g_set.mods);
+            std::fprintf(f, "language = %s\n", kLanguageCodes[g_set.language]);
             std::fclose(f);
         }
     }
@@ -1077,6 +1090,7 @@ void main()
     }
 
 #include "ps2x_overlay_style.inl"
+#include "ps2x_translations.inl"
 
     // One line of the settings: its name and value. s: in force now, p: chosen.
     struct Line

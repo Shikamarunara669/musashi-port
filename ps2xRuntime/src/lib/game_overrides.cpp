@@ -276,6 +276,7 @@ extern std::atomic<const Ps2xMod *> g_ps2xModList; // ps2x_overlay_menu.inl
 extern std::atomic<int> g_ps2xModCount;
 extern std::atomic<const char *> g_ps2xModCredit;
 void ps2xModsApply(uint8_t *rdram, PS2Runtime *runtime); // ps2x_mods.cpp
+#include "ps2x_language.h"
 extern std::atomic<uint32_t> g_ps2xMods;
 extern std::atomic<int> g_ps2xCheatCount;
 struct Ps2xWarp
@@ -723,7 +724,8 @@ namespace
         }
         if (!onFrame && g_musashiMode.load(std::memory_order_relaxed) == 0x65u)
         {
-            if (!s.line && ((s.x1 <= 340.0f && s.y1 <= 145.0f) || (s.x1 <= 110.0f && s.y1 <= 260.0f))) // (lines: message boxes) dials, HP / MP bars; the focus gauge slides out below
+            const bool letter = s.textured && (format == 0x24u || format == 0x2Cu); // of a message, which may start far left
+            if (!s.line && !letter && ((s.x1 <= 340.0f && s.y1 <= 145.0f) || (s.x1 <= 110.0f && s.y1 <= 260.0f))) // (lines: message boxes) dials, HP / MP bars; the focus gauge slides out below
                 r = {0.0f, 0.0f, squeeze * hud, hud};
             else if (s.x0 >= 380.0f && s.y0 >= 315.0f) // radar
                 r = {512.0f, 448.0f, squeeze * hud, hud};
@@ -1334,6 +1336,98 @@ namespace
         }
     };
 
+    // Accented letters (ps2x_language.cpp): the American game gives every two-byte sign the full width. CFnt: size +0x38,
+    // style +0x3C (0x200: every letter half as wide as high, with its own set of signs), text +0x54, place +0x64.
+    struct AccentHook
+    {
+        static inline PS2Runtime::RecompiledFunction origDraw = nullptr, origSize = nullptr;
+        static inline uint32_t buffer = 0u;
+        static inline char same[17] = {}; // a plain letter of each width
+        static constexpr uint32_t kRoom = 4096u;
+        static uint32_t word(const uint8_t *rdram, uint32_t a) { uint32_t v; std::memcpy(&v, rdram + (a & 0x1FFFFFCu), 4); return v; }
+
+        // CFnt::drawFont(sign). makePkt calls it for the shadow and the edge too; after the last call it goes on by the full width.
+        static void draw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+        {
+            const uint32_t font = getRegU32(ctx, 4), sign = getRegU32(ctx, 5);
+            const int w = ps2xLanguageActive() ? ps2xAccentWidth(sign) : 0;
+            if (w == 0)
+                return origDraw(rdram, ctx, rt);
+            const bool last = getRegU32(ctx, 31) == 0x0010A354u, fixed = (word(rdram, font + 0x3Cu) & 0x200u) != 0u;
+            if (fixed)
+                ctx->r[5] = _mm_set_epi64x(0, static_cast<int64_t>(sign - 96u));
+            origDraw(rdram, ctx, rt);
+            if (!last)
+                return;
+            const int32_t size = static_cast<int32_t>(word(rdram, font + 0x38u));
+            const int32_t x = static_cast<int32_t>(word(rdram, font + 0x64u)) - size + (fixed ? size / 2 : w * size / 16);
+            std::memcpy(rdram + ((font + 0x64u) & 0x1FFFFFCu), &x, 4);
+        }
+
+        // CFnt::getSize: measures the text with plain letters of the same width in the place of the accented ones.
+        static void size(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+        {
+            const uint32_t at = (getRegU32(ctx, 4) + 0x54u) & 0x1FFFFFCu, text = word(rdram, at);
+            if (!ps2xLanguageActive() || text < 0x80000u || text >= 0x2000000u - kRoom)
+                return origSize(rdram, ctx, rt);
+            if (buffer == 0u)
+                prepare(rdram, rt);
+            const uint8_t *t = rdram + text;
+            bool any = false;
+            std::string plain;
+            for (size_t i = 0; t[i] != 0u && plain.size() < kRoom - 4u; ++i)
+            {
+                if (t[i] < 0x80u || t[i + 1] == 0u)
+                {
+                    plain += static_cast<char>(t[i]);
+                    continue;
+                }
+                const uint32_t k = t[i + 1] < 0x80u ? t[i + 1] - 0x40u : t[i + 1] - 0x41u;
+                const int w = t[i] >= 0x88u && t[i] < 0x99u ? ps2xAccentWidth((t[i] - 0x85u) * 188u + k) : 0;
+                if (w > 0 && w <= 16)
+                {
+                    plain += same[w];
+                    any = true;
+                }
+                else
+                {
+                    plain += static_cast<char>(t[i]);
+                    plain += static_cast<char>(t[i + 1]);
+                }
+                ++i;
+            }
+            if (!any)
+                return origSize(rdram, ctx, rt);
+            std::memcpy(rdram + buffer, plain.c_str(), plain.size() + 1u);
+            std::memcpy(rdram + at, &buffer, 4);
+            origSize(rdram, ctx, rt);
+            std::memcpy(rdram + at, &text, 4);
+        }
+
+        // When the first text is measured: the game's memory is set up then.
+        static void prepare(const uint8_t *rdram, PS2Runtime *rt)
+        {
+            const uint8_t *widths = rdram + 0x2D93C0u; // CFntMan::proportionalFontWidth, from the space on
+            for (char c = 'z'; c > ' '; --c)
+                if (widths[c - ' '] <= 16u && c != '%')
+                    same[widths[c - ' ']] = c;
+            for (int w = 1; w <= 16; ++w)
+                if (same[w] == 0)
+                    same[w] = same[w - 1] ? same[w - 1] : 'i';
+            buffer = rt->guestMalloc(kRoom, 16u);
+        }
+
+        static void install(PS2Runtime &runtime)
+        {
+            origDraw = runtime.lookupFunction(0x0010A448u);
+            origSize = runtime.lookupFunction(0x0010A6F8u);
+            if (!origDraw || !origSize)
+                return;
+            runtime.replaceFunction(0x0010A448u, &AccentHook::draw);
+            runtime.replaceFunction(0x0010A6F8u, &AccentHook::size);
+        }
+    };
+
     void applyMusashiIopHeapFree(PS2Runtime &runtime)
     {
         ps2_game_overrides::bindAddressHandler(runtime, 0x002AAF10u, "sceSifFreeIopHeap");
@@ -1355,6 +1449,7 @@ namespace
         g_ps2xWarpFn.store(&musashiWarp);
         g_ps2xLevelGet.store(&musashiLevel);
         g_ps2xWideFn.store(&musashiWideFrame);
+        AccentHook::install(runtime);
         ModsHook::orig = runtime.lookupFunction(0x0011FBC0u);
         if (ModsHook::orig)
             runtime.replaceFunction(0x0011FBC0u, &ModsHook::call);

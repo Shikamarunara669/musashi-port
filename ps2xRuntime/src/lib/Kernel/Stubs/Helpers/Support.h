@@ -1,4 +1,5 @@
 #include "runtime/ps2_mtvu.h"
+#include "ps2x_language.h"
 #include <algorithm>
 #include <cctype>
 
@@ -433,7 +434,7 @@ namespace
         return true;
     }
 
-    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    bool readDiscSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
     {
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
@@ -472,6 +473,22 @@ namespace
                   << " (no mapped file and no configured CD image)" << std::endl;
         g_lastCdError = -1;
         return false;
+    }
+
+    // The disc, with the directory entries of the chosen language and the files they point to.
+    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    {
+        if (!ps2xLanguageActive())
+            return readDiscSectors(lbn, sectors, dst, byteCount);
+        if (ps2xLanguageRead(lbn, dst, byteCount))
+        {
+            g_lastCdError = 0;
+            return true;
+        }
+        if (!readDiscSectors(lbn, sectors, dst, byteCount))
+            return false;
+        ps2xLanguagePatch(lbn, dst, byteCount);
+        return true;
     }
 
     bool isResolvableCdLbn(uint32_t lbn)

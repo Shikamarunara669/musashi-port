@@ -126,11 +126,13 @@
     }
 
     static Font menuFont() { return g_skin.font.glyphCount > 0 ? g_skin.font : g_fonts.body; }
-    static Vector2 textSize(const char *t, float sz) { return MeasureTextEx(menuFont(), t, sz, 0.0f); }
+    static const char *tr(const char *t); // ps2x_translations.inl
+    static Vector2 textSize(const char *t, float sz) { return MeasureTextEx(menuFont(), tr(t), sz, 0.0f); }
 
     // align: 0 left, 0.5 middle, 1 right of p.x; p.y is the middle of the line.
     static void gameText(const char *t, Vector2 p, float sz, float align, Color c, bool shadow = false)
     {
+        t = tr(t);
         const Vector2 m = textSize(t, sz);
         const Vector2 at{p.x - m.x * align, p.y - m.y * 0.5f};
         const bool field = g_skin.spread > 0 && g_skin.font.glyphCount > 0;
@@ -402,7 +404,7 @@
         const float nudge = selected ? std::sin(static_cast<float>(GetTime()) * 5.0f) * u * 0.08f : 0.0f;
         const Rectangle plate{p.panel.x + u * 3.3f, y - u * 0.6f, u * 11.6f, u * 1.2f};
         pill(plate, u, selected ? kRoseL : kTanL, selected ? kRoseR : kTanR, enabled ? p.a : p.a * 0.75f);
-        gameText(label, Vector2{plate.x + plate.width * 0.5f, y}, fs, 0.5f, faded(selected ? Color{255, 255, 255, 255} : kInk, enabled ? p.a : p.a * 0.7f));
+        gameText(label, Vector2{plate.x + plate.width * 0.5f, y}, std::min(fs, fs * (plate.width - u * 1.1f) / std::max(1.0f, textSize(label, fs).x)), 0.5f, faded(selected ? Color{255, 255, 255, 255} : kInk, enabled ? p.a : p.a * 0.7f));
         if (selected)
             hand(Vector2{plate.x + u * 0.1f + nudge, y}, u * 1.55f, p.a);
         if (!value)
@@ -424,7 +426,7 @@
     {
         const float u = r.height / 1.7f, a = g_st.anim;
         pill(Rectangle{r.x, r.y + u * 0.15f, r.width, u * 1.4f}, u, selected ? kRoseL : kViolet, selected ? kRoseR : kViolet2, a);
-        gameText(t, Vector2{r.x + r.width * 0.5f, r.y + u * 0.85f}, u, 0.5f, selected ? Color{255, 255, 255, 255} : kInk);
+        gameText(t, Vector2{r.x + r.width * 0.5f, r.y + u * 0.85f}, std::min(u, u * (r.width - u * 1.4f) / std::max(1.0f, textSize(t, u).x)), 0.5f, selected ? Color{255, 255, 255, 255} : kInk);
         if (selected)
             hand(Vector2{r.x + u * 0.1f + std::sin(static_cast<float>(GetTime()) * 5.0f) * u * 0.08f, r.y + u * 0.85f}, u * 1.55f, a);
     }

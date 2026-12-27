@@ -163,9 +163,13 @@ namespace ps2xsetup
         Place m_root;
     };
 
+    static const char *const kEuropeProgram = "SLES_535.21"; // the European version, for its languages (ps2x_languages.inl)
+    static constexpr uint32_t kEuropeSize = 3021636u;
+
     // Empty: this is the right disc. Otherwise what is wrong with it.
-    static std::string whatIsWrong(const fs::path &p)
+    static std::string whatIsWrong(const fs::path &p, bool europe = false)
     {
+        const char *const program = europe ? kEuropeProgram : kProgram;
         std::error_code ec;
         const std::string ext = upper(utf8(p.extension()));
         if (fs::is_directory(p, ec))
@@ -181,10 +185,10 @@ namespace ps2xsetup
         if (!disc.file("SYSTEM.CNF", cnf, 4096u))
             return "That image is not from a PS2 game.";
         const std::string text = upper(std::string(cnf.begin(), cnf.end()));
-        if (text.find(kProgram) != std::string::npos)
+        if (text.find(program) != std::string::npos)
         {
             uint32_t sector = 0, size = 0;
-            if (!disc.find(kProgram, sector, size) || size != kFiles[0].size)
+            if (!disc.find(program, sector, size) || size != (europe ? kEuropeSize : kFiles[0].size))
                 return "The game's program in that image\nis not the original one.";
             return "";
         }
@@ -195,7 +199,8 @@ namespace ps2xsetup
             id[4] = '-';
             id.erase(8, 1);
         }
-        return "That is another disc" + (id.empty() ? std::string() : " (" + id + ")") + ".\nIt has to be the American one, SLUS-20983.";
+        return "That is another disc" + (id.empty() ? std::string() : " (" + id + ")") +
+               (europe ? ".\nIt has to be the European one, SLES-53521." : ".\nIt has to be the American one, SLUS-20983.");
     }
 
     static bool isImage(const fs::path &p)
@@ -390,7 +395,7 @@ namespace ps2xsetup
     }
 
     // Looks for the image in the likely places first, then a few folders deep on every drive.
-    static void look(Work &w, fs::path dir)
+    static void look(Work &w, fs::path dir, bool europe = false)
     {
         std::vector<fs::path> roots{dir, dir.parent_path()};
 #if defined(_WIN32)
@@ -428,7 +433,7 @@ namespace ps2xsetup
                         if (deep < 4 && !it->is_symlink(e2) && !name.empty() && name[0] != '.' && std::find(kSkip.begin(), kSkip.end(), name) == kSkip.end())
                             next.push_back({p, deep + 1});
                     }
-                    else if (isImage(p) && it->file_size(e2) > (256u << 20) && !e2 && whatIsWrong(p).empty())
+                    else if (isImage(p) && it->file_size(e2) > (256u << 20) && !e2 && whatIsWrong(p, europe).empty())
                     {
                         std::lock_guard<std::mutex> l(w.lock);
                         w.found = p;

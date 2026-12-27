@@ -226,6 +226,7 @@ namespace
 
         void SetSpriteHook(GSSpriteHook hook) { m_iface.set_sprite_hook(hook); }
         void SetSpriteHookWorld(bool world) { m_iface.set_sprite_hook_world(world); }
+        void SetSoftFrame(float amount, float picture) { m_iface.set_soft_frame(amount, picture); }
         std::shared_ptr<std::vector<uint8_t>> m_late; // newest finished ReadFifoLate data (m_mutex)
 
         // SignalInterface: the CSR bits and SIGLBLID, as the runtime's own front end sets them.
@@ -1010,6 +1011,13 @@ namespace GSPgs
             g_bridge->SetSpriteHookWorld(world);
     }
 
+    // How soft the picture behind a menu is, 0 to 1: the finished frame, or only a picture of a whole screen (title).
+    void SetSoftFrame(float amount, float picture)
+    {
+        if (g_bridge)
+            g_bridge->SetSoftFrame(amount, picture);
+    }
+
     uint32_t ReadFifoLate(uint8_t *dst, uint32_t bytes)
     {
         FlushThreadBatch();
@@ -1039,6 +1047,7 @@ namespace GSPgs
     uint32_t ReadFifoLate(uint8_t *, uint32_t) { return 0; }
     void SetSpriteHook(bool (*)(const GSSpriteHookInfo &, GSSpriteHookResult &)) {}
     void SetSpriteHookWorld(bool) {}
+    void SetSoftFrame(float, float) {}
     bool LatestFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, uint64_t &) { return false; }
     bool WaitFrame(int) { return false; }
 }

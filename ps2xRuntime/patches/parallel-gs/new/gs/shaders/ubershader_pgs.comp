@@ -850,6 +850,10 @@ ShadeResultEarly shade_early(uint primitive_index)
 			prim_state &= ~(SNAP_RASTER_BIT | SNAP_ATTR_BIT);
 	}
 
+	// Plain colored shapes (maps, pointers, panels) have nothing to lose either.
+	if (SUPER_SAMPLE && (state_vectors.data[res.request.state].combiner & COMBINER_TME_BIT) == 0)
+		prim_state &= ~(SNAP_RASTER_BIT | SNAP_ATTR_BIT);
+
 	ivec2 raster_fb_pixel;
 	if (SUPER_SAMPLE && (prim_state & SNAP_RASTER_BIT) != 0)
 	{
@@ -1114,6 +1118,26 @@ vec4 sample_swapped(uint tex_index, TexInfo info, vec2 uv, float q, bool perspec
 	if (clamp_t)
 		texel.y = clamp(texel.y, info.region.y + half_new.y, info.region.w + 1.0 - half_new.y);
 	vec4 color = textureLod(sampler2D(bindless_textures[tex_index], linear_sampler), texel * info.sizes.zw + info.bias, lod) * 255.0;
+	if ((info.flags & TEX_INFO_SOFT_FRAME) != 0)
+	{
+		// See soften_frame; a tap is a texel of the smaller level that has four of the game's texels in one.
+		float strength = float(bitfieldExtract(uint(info.flags), 24, 7)) * (1.0 / 127.0);
+		float k = -0.5 / max(10.24 * strength * strength, 0.01);
+		float level = log2(4.0 * size.x * info.sizes.z);
+		vec2 middle = floor(texel * 0.25) * 4.0 + 2.0, hi = 1.0 / info.sizes.zw - 2.0;
+		vec4 sum = vec4(0.0);
+		float weight = 0.0;
+		for (int y = -3; y <= 3; y++)
+			for (int x = -3; x <= 3; x++)
+			{
+				vec2 at = middle + vec2(x, y) * 4.0;
+				vec2 d = at - texel;
+				float w = exp(dot(d, d) * k);
+				sum += textureLod(sampler2D(bindless_textures[tex_index], linear_sampler), clamp(at, vec2(2.0), hi) * info.sizes.zw + info.bias, level) * w;
+				weight += w;
+			}
+		color = mix(color, sum * (255.0 / weight), min(strength * 5.0, 1.0));
+	}
 	uint flags = uint(info.flags); // unsigned: an alpha of 128 must not become negative
 	uint mode = bitfieldExtract(flags, 8, 2);
 	if (mode == 1u)
@@ -1153,6 +1177,36 @@ vec4 sample_glyphs(uint tex_index, TexInfo info, vec2 uv, bool perspective)
 	vec3 rgb = clamp(sum.rgb / sum.a, vec3(0.0), vec3(255.0));
 	float a = clamp((sum.a / 128.0 - 0.5) * 2.0 + 0.5, 0.0, 1.0) * 128.0;
 	return roundEven(vec4(rgb, a));
+}
+
+// The picture behind a menu: a wide, even blur. Every tap is the mean of a whole block of texels (none is left out, so there
+// are no stripes), weighted by its true distance from here (so there are no steps).
+vec4 soften_frame(uint tex_index, TexInfo info, vec2 uv, vec4 clear)
+{
+	float strength = float(bitfieldExtract(uint(info.flags), 8, 8)) * (1.0 / 255.0);
+	float sigma = 3.2 * strength;
+	float block = sigma < 1.6 ? 1.0 : 2.0;
+	vec2 middle = floor(uv / block) * block + block * 0.5;
+	vec2 hi = min(info.sizes.xy, vec2(512.0, 448.0)) - 0.5; // the texture is declared larger than the picture
+	float k = -0.5 / max(sigma * sigma, 0.01);
+	vec4 sum = vec4(0.0);
+	float weight = 0.0;
+	for (int y = -4; y <= 4; y++)
+		for (int x = -4; x <= 4; x++)
+		{
+			vec2 at = middle + vec2(x, y) * block;
+			vec2 d = at - uv;
+			float w = exp(dot(d, d) * k);
+			vec2 st = clamp(at, vec2(0.5), hi) * info.sizes.zw + info.bias;
+			vec4 c;
+			if (HAS_TEXTURE_ARRAY && info.arrayed != 0)
+				c = textureLod(sampler2DArray(bindless_textures_array[tex_index], linear_sampler), vec3(st, 0.0), 0.0);
+			else
+				c = textureLod(sampler2D(bindless_textures[tex_index], linear_sampler), st, 0.0);
+			sum += c * w;
+			weight += w;
+		}
+	return mix(clear, sum * (255.0 / weight), min(strength * 5.0, 1.0));
 }
 
 vec4 sample_texture(uint tex_word, uint filtering, vec2 uv, float q, bool perspective)
@@ -1445,6 +1499,9 @@ vec4 sample_texture(uint tex_word, uint filtering, vec2 uv, float q, bool perspe
 		float weight = floor(fract_LOD * 16.0);
 		color = roundEven(((16.0 - weight) * color + color_2 * weight) * (1.0 / 16.0));
 	}
+
+	if ((tex_info.flags & (TEX_INFO_SOFT_FRAME | TEX_INFO_SWAPPED)) == TEX_INFO_SOFT_FRAME)
+		color = soften_frame(tex_index, tex_info, uv, color);
 
 	return color;
 }

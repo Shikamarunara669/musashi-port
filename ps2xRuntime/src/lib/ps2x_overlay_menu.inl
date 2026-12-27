@@ -24,7 +24,7 @@
 
 // Shared with ps2_pad.cpp (released pad while the menu is open), game_overrides.cpp (when the prompt is shown)
 // and gs_pgs_bridge.cpp (super sampling and high-resolution scanout).
-extern "C" void rlDrawRenderBatchActive(void); // rlgl (part of raylib)
+#include "rlgl.h" // part of raylib
 extern std::atomic<const char *> g_ps2xEeHostWait; // ps2_memory.cpp
 extern std::atomic<const char *> g_ps2xPgsWhere;
 
@@ -353,34 +353,12 @@ namespace ps2xov
         DrawTextEx(f, t, p, sz, 1.0f, c);
     }
 
-    static void titleText(const char *t, Vector2 center, float sz)
-    {
-        // Orange brush title with an ember glow, like the game's own headings.
-        const Vector2 m = MeasureTextEx(g_fonts.title, t, sz, 2.0f);
-        const Vector2 p{center.x - m.x * 0.5f, center.y - m.y * 0.5f};
-        for (int i = 0; i < 12; ++i)
-        {
-            const float a = static_cast<float>(i) * 0.5236f;
-            const float r = sz * 0.07f;
-            DrawTextEx(g_fonts.title, t, Vector2{p.x + std::cos(a) * r, p.y + std::sin(a) * r}, sz, 2.0f, Color{kEmber.r, kEmber.g, kEmber.b, 70});
-        }
-        DrawTextEx(g_fonts.title, t, p, sz, 2.0f, kOrange);
-        DrawTextEx(g_fonts.title, t, Vector2{p.x, p.y - sz * 0.03f}, sz, 2.0f, Color{255, 214, 120, 90});
-    }
-
     static void arrow(Vector2 c, float s, bool right, Color col)
     {
         if (right)
             DrawTriangle(Vector2{c.x - s * 0.5f, c.y - s * 0.6f}, Vector2{c.x - s * 0.5f, c.y + s * 0.6f}, Vector2{c.x + s * 0.6f, c.y}, col);
         else
             DrawTriangle(Vector2{c.x + s * 0.5f, c.y - s * 0.6f}, Vector2{c.x - s * 0.6f, c.y}, Vector2{c.x + s * 0.5f, c.y + s * 0.6f}, col);
-    }
-
-    static void marker(Vector2 c, float s)
-    {
-        // A small gold blade pointing at the selected line.
-        DrawTriangle(Vector2{c.x - s * 1.1f, c.y - s * 0.35f}, Vector2{c.x - s * 1.1f, c.y + s * 0.35f}, Vector2{c.x + s * 0.5f, c.y}, kGold);
-        DrawCircleV(Vector2{c.x - s * 1.25f, c.y}, s * 0.28f, kGold);
     }
 
     enum class Btn
@@ -943,7 +921,6 @@ void main()
     }
 
     static void cheatsInput(int dir, bool fire);
-    static void drawTabs(float cx, float y, float u);
     static void input()
     {
         const double now = GetTime();
@@ -1008,51 +985,18 @@ void main()
             closeMenu();
     }
 
-    static void button(Rectangle r, const char *t, bool selected, bool highlight, float fs)
-    {
-        DrawRectangleRounded(r, 0.4f, 10, selected ? Color{214, 170, 84, 235} : Color{20, 28, 58, 235});
-        DrawRectangleRoundedLinesEx(r, 0.4f, 10, 1.5f, highlight || selected ? kGold : kGoldDim);
-        const Vector2 m = MeasureTextEx(g_fonts.body, t, fs, 1.0f);
-        const Vector2 p{r.x + (r.width - m.x) * 0.5f, r.y + (r.height - m.y) * 0.5f};
-        if (selected)
-            DrawTextEx(g_fonts.body, t, p, fs, 1.0f, Color{12, 18, 40, 255});
-        else
-            textShadow(g_fonts.body, t, p, fs, highlight ? kGold : kCream);
-    }
+#include "ps2x_overlay_style.inl"
 
     static void drawMenu()
     {
-        const float W = static_cast<float>(GetScreenWidth()), H = static_cast<float>(GetScreenHeight());
-        const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f)); // base unit (one text line)
-        ensureFonts(static_cast<int>(u * 1.1f));
-        g_st.anim = std::min(1.0f, g_st.anim + GetFrameTime() * 6.0f);
-        const float a = g_st.anim;
-
-        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Color{0, 0, 0, static_cast<unsigned char>(140 * a)});
-        const int rows = I_APPLY; // setting lines
-        const float pw = std::min(W * 0.86f, u * 30.0f), rowH = u * 1.42f;
-        const float ph = u * 6.4f + rowH * rows + u * 2.4f + u * 2.6f;
-        const Rectangle panel{(W - pw) * 0.5f, (H - ph) * 0.5f + (1.0f - a) * u * 2.0f, pw, ph};
-        // Night-blue lacquer panel with a gold rim.
-        DrawRectangleRounded(panel, 0.06f, 12, Color{8, 14, 36, static_cast<unsigned char>(235 * a)});
-        const Rectangle inner{panel.x + u * 0.25f, panel.y + u * 0.25f, panel.width - u * 0.5f, panel.height - u * 0.5f};
-        DrawRectangleRoundedLinesEx(panel, 0.06f, 12, std::max(2.0f, u * 0.12f), Color{kGold.r, kGold.g, kGold.b, static_cast<unsigned char>(230 * a)});
-        DrawRectangleRoundedLinesEx(inner, 0.06f, 12, 1.0f, Color{kGold.r, kGold.g, kGold.b, static_cast<unsigned char>(70 * a)});
-
-        titleText("DISPLAY SETTINGS", Vector2{W * 0.5f, panel.y + u * 2.0f}, u * 2.2f);
-        drawTabs(W * 0.5f, panel.y + u * 3.9f, u);
-        const float lineY = panel.y + u * 4.9f;
-        DrawLineEx(Vector2{panel.x + u * 1.5f, lineY}, Vector2{panel.x + pw - u * 1.5f, lineY}, 1.5f, kGoldDim);
-
+        const Page pg = pageBegin("Settings", I_APPLY);
+        const float u = pg.u;
         const Settings &s = g_set;
         const Settings &p = g_st.pending;
         const int realP = realInternal(p.internalRes, p.ssaa);
         char buf[96];
-        const float fs = u * 1.0f;
-        const float x0 = panel.x + u * 2.4f, x1 = panel.x + pw - u * 2.0f;
-        for (int i = 0; i < rows; ++i)
+        for (int i = 0; i < I_APPLY; ++i)
         {
-            const float y = lineY + u * 0.9f + rowH * i;
             const bool selected = (i == g_st.sel);
             const char *label = "";
             const char *value = nullptr;
@@ -1105,42 +1049,13 @@ void main()
             case I_FGEN: label = "Frame generation"; value = p.frameGen ? "On  (120 fps)" : "Off"; changed = p.frameGen != s.frameGen; break;
             case I_FPS: label = "FPS counter"; value = p.fps ? "On" : "Off"; changed = p.fps != s.fps; break;
             }
-            if (selected)
-            {
-                DrawRectangleGradientH(static_cast<int>(panel.x + u * 1.2f), static_cast<int>(y - rowH * 0.42f),
-                                       static_cast<int>(pw - u * 2.4f), static_cast<int>(rowH * 0.84f),
-                                       Color{214, 170, 84, 70}, Color{214, 170, 84, 8});
-                marker(Vector2{x0 - u * 0.7f, y}, u * 0.55f);
-            }
-            const Color lc = !enabled ? kGrey : selected ? Color{255, 240, 200, 255} : kCream;
-            const Vector2 lm = MeasureTextEx(g_fonts.body, label, fs, 1.0f);
-            textShadow(g_fonts.body, label, Vector2{x0, y - lm.y * 0.5f}, fs, lc);
-            if (changed)
-                DrawCircleV(Vector2{x0 + lm.x + u * 0.5f, y}, u * 0.17f, kOrange); // not applied yet
-            if (value)
-            {
-                const Vector2 vm = MeasureTextEx(g_fonts.body, value, fs, 1.0f);
-                const float vx = x1 - vm.x - (enabled ? u * 1.2f : 0.0f);
-                textShadow(g_fonts.body, value, Vector2{vx, y - vm.y * 0.5f}, fs, enabled ? (selected || changed ? kGold : kCream) : kGrey);
-                if (enabled && selected)
-                {
-                    arrow(Vector2{vx - u * 0.8f, y}, u * 0.45f, false, kGold);
-                    arrow(Vector2{x1 - u * 0.35f, y}, u * 0.45f, true, kGold);
-                }
-            }
+            pageRow(pg, i, label, value, selected, enabled, changed);
         }
 
-        // Apply / Back buttons.
         const bool dirty = !sameSettings(p, s);
-        const float by = lineY + u * 0.9f + rowH * rows + u * 0.5f;
-        const float bw = u * 7.0f, bh = u * 1.7f, gap = u * 1.2f;
-        const float bx = W * 0.5f - bw - gap * 0.5f;
-        button(Rectangle{bx, by - bh * 0.5f + u * 0.4f, bw, bh}, dirty ? "Apply *" : "Apply", g_st.sel == I_APPLY, dirty, fs);
-        button(Rectangle{bx + bw + gap, by - bh * 0.5f + u * 0.4f, bw, bh}, "Back", g_st.sel == I_BACK, false, fs);
-
-        // Footer: hint for the selected line and the buttons.
-        const float fy = panel.y + ph - u * 1.5f;
-        DrawLineEx(Vector2{panel.x + u * 1.5f, fy - u * 0.9f}, Vector2{panel.x + pw - u * 1.5f, fy - u * 0.9f}, 1.5f, kGoldDim);
+        const float by = pageRowY(pg, I_APPLY) + u * 0.35f;
+        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f - u * 7.6f, by - u * 0.85f, u * 7.0f, u * 1.7f}, dirty ? "Apply *" : "Apply", g_st.sel == I_APPLY);
+        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f + u * 0.6f, by - u * 0.85f, u * 7.0f, u * 1.7f}, "Back", g_st.sel == I_BACK);
         const char *hint = "";
         switch (g_st.sel)
         {
@@ -1161,19 +1076,7 @@ void main()
         }
         if (GetTime() < g_st.flashUntil)
             hint = g_st.flash.c_str();
-        const float hs = u * 0.8f;
-        textShadow(g_fonts.body, hint, Vector2{x0, fy - hs * 0.5f}, hs, Color{220, 205, 170, 230});
-        float hx = x1;
-        const struct { Btn b; const char *t; } kHelp[] = {{Btn::Circle, "Back"}, {Btn::Triangle, "Apply"}, {Btn::Cross, "OK"}};
-        for (const auto &h : kHelp)
-        {
-            const Vector2 m = MeasureTextEx(g_fonts.body, h.t, hs, 1.0f);
-            hx -= m.x;
-            textShadow(g_fonts.body, h.t, Vector2{hx, fy - m.y * 0.5f}, hs, kCream);
-            hx -= u * 0.95f;
-            buttonIcon(Vector2{hx, fy}, u * 0.55f, h.b);
-            hx -= u * 1.3f;
-        }
+        pageEnd(pg, hint);
     }
 
     struct CheatWrite { uint32_t addr; uint32_t value; int size; };
@@ -1247,126 +1150,49 @@ void main()
             closeMenu();
     }
 
-    // Tab strip under the title: which page is shown, and that L1/R1 switches.
-    static void drawTabs(float cx, float y, float u)
-    {
-        const char *names[2] = {"Display", "Cheats"};
-        const float fs = u * 0.85f, gap = u * 1.4f;
-        const float w0 = MeasureTextEx(g_fonts.body, names[0], fs, 1.0f).x, w1 = MeasureTextEx(g_fonts.body, names[1], fs, 1.0f).x;
-        float x = cx - (w0 + w1 + gap) * 0.5f;
-        for (int i = 0; i < 2; ++i)
-        {
-            const Vector2 m = MeasureTextEx(g_fonts.body, names[i], fs, 1.0f);
-            const bool on = g_st.page == i;
-            textShadow(g_fonts.body, names[i], Vector2{x, y - m.y * 0.5f}, fs, on ? kGold : kGrey);
-            if (on)
-                DrawLineEx(Vector2{x, y + m.y * 0.55f}, Vector2{x + m.x, y + m.y * 0.55f}, 2.0f, kGold);
-            x += m.x + gap;
-        }
-        const char *k = "L1 / R1";
-        const float ks = u * 0.6f;
-        const Vector2 km = MeasureTextEx(g_fonts.body, k, ks, 1.0f);
-        textShadow(g_fonts.body, k, Vector2{x - gap * 0.5f + u * 0.6f, y - km.y * 0.5f}, ks, kGoldDim);
-    }
-
     static void drawCheats()
     {
-        const float W = static_cast<float>(GetScreenWidth()), H = static_cast<float>(GetScreenHeight());
-        const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f));
-        ensureFonts(static_cast<int>(u * 1.1f));
-        g_st.anim = std::min(1.0f, g_st.anim + GetFrameTime() * 6.0f);
-        const float a = g_st.anim;
         const Ps2xCheat *list = g_ps2xCheats.load();
         const int n = cheatCount();
-        DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Color{0, 0, 0, static_cast<unsigned char>(140 * a)});
-        const float pw = std::min(W * 0.86f, u * 30.0f), rowH = u * 1.42f;
         const int nl = levelRows(), nw = warpCount(), warpRow = nw > 0 ? n + nl : -1, backRow = n + nl + (nw > 0 ? 1 : 0);
         const int shown = std::max(1, n) + nl + (nw > 0 ? 1 : 0) + (g_cheats.empty() ? 0 : 1);
-        const float ph = u * 6.4f + rowH * shown + u * 2.4f + u * 2.6f;
-        const Rectangle panel{(W - pw) * 0.5f, (H - ph) * 0.5f + (1.0f - a) * u * 2.0f, pw, ph};
-        DrawRectangleRounded(panel, 0.06f, 12, Color{8, 14, 36, static_cast<unsigned char>(235 * a)});
-        DrawRectangleRoundedLinesEx(panel, 0.06f, 12, std::max(2.0f, u * 0.12f), Color{kGold.r, kGold.g, kGold.b, static_cast<unsigned char>(230 * a)});
-        titleText("CHEATS", Vector2{W * 0.5f, panel.y + u * 2.0f}, u * 2.2f);
-        drawTabs(W * 0.5f, panel.y + u * 3.9f, u);
-        const float lineY = panel.y + u * 4.9f;
-        DrawLineEx(Vector2{panel.x + u * 1.5f, lineY}, Vector2{panel.x + pw - u * 1.5f, lineY}, 1.5f, kGoldDim);
-        const float fs = u * 1.0f;
-        const float x0 = panel.x + u * 2.4f, x1 = panel.x + pw - u * 2.0f;
-        float y = lineY + u * 0.9f;
+        const Page pg = pageBegin("Cheats", shown);
+        const float u = pg.u;
+        int row = 0;
         if (n == 0)
+            gameText("No cheats for this game yet", Vector2{pg.panel.x + pg.panel.width * 0.5f, pageRowY(pg, row++)}, u, 0.5f, kGrey);
+        for (int i = 0; i < n; ++i)
         {
-            textShadow(g_fonts.body, "No cheats for this game yet", Vector2{x0, y - fs * 0.5f}, fs, kGrey);
-            y += rowH;
+            const bool on = ((g_set.cheats >> i) & 1u) != 0u;
+            pageRow(pg, row++, list[i].name, on ? "On" : "Off", i == g_st.csel, true, false, on ? 1 : 0);
         }
-        for (int i = 0; i < n; ++i, y += rowH)
-        {
-            const bool selected = (i == g_st.csel), on = ((g_set.cheats >> i) & 1u) != 0u;
-            if (selected)
-            {
-                DrawRectangleGradientH(static_cast<int>(panel.x + u * 1.2f), static_cast<int>(y - rowH * 0.42f),
-                                       static_cast<int>(pw - u * 2.4f), static_cast<int>(rowH * 0.84f),
-                                       Color{214, 170, 84, 70}, Color{214, 170, 84, 8});
-                marker(Vector2{x0 - u * 0.7f, y}, u * 0.55f);
-            }
-            const Vector2 lm = MeasureTextEx(g_fonts.body, list[i].name, fs, 1.0f);
-            textShadow(g_fonts.body, list[i].name, Vector2{x0, y - lm.y * 0.5f}, fs, selected ? Color{255, 240, 200, 255} : kCream);
-            const char *v = on ? "On" : "Off";
-            const Vector2 vm = MeasureTextEx(g_fonts.body, v, fs, 1.0f);
-            textShadow(g_fonts.body, v, Vector2{x1 - vm.x, y - vm.y * 0.5f}, fs, on ? kGold : kGrey);
-        }
-        // Rows with a value chosen by left / right.
-        const auto valueRow = [&](int row, const char *label, const char *v, bool arrows)
-        {
-            const bool selected = g_st.csel == row;
-            if (selected)
-            {
-                DrawRectangleGradientH(static_cast<int>(panel.x + u * 1.2f), static_cast<int>(y - rowH * 0.42f),
-                                       static_cast<int>(pw - u * 2.4f), static_cast<int>(rowH * 0.84f),
-                                       Color{214, 170, 84, 70}, Color{214, 170, 84, 8});
-                marker(Vector2{x0 - u * 0.7f, y}, u * 0.55f);
-            }
-            const Vector2 lm = MeasureTextEx(g_fonts.body, label, fs, 1.0f);
-            textShadow(g_fonts.body, label, Vector2{x0, y - lm.y * 0.5f}, fs, selected ? Color{255, 240, 200, 255} : kCream);
-            const Vector2 vm = MeasureTextEx(g_fonts.body, v, fs, 1.0f);
-            const float vx = x1 - vm.x - (selected ? u * 0.9f : 0.0f);
-            textShadow(g_fonts.body, v, Vector2{vx, y - vm.y * 0.5f}, fs, kGold);
-            if (selected && arrows)
-            {
-                arrow(Vector2{vx - u * 0.7f, y}, u * 0.35f, false, kGold);
-                arrow(Vector2{x1 - u * 0.25f, y}, u * 0.35f, true, kGold);
-            }
-            y += rowH;
-        };
         if (nl > 0)
         {
             const int room = 30 - g_st.level, add = std::min(g_st.levelAdd, room);
             char v[48];
             if (room > 0)
-                std::snprintf(v, sizeof(v), "+%d  (Lv %d to %d)", add, g_st.level, g_st.level + add);
+                std::snprintf(v, sizeof(v), "+%d  (Lv. %d to %d)", add, g_st.level, g_st.level + add);
             else
-                std::snprintf(v, sizeof(v), "Lv 30 (top)");
-            valueRow(n, "Level up", v, room > 0);
+                std::snprintf(v, sizeof(v), "Lv. 30 (top)");
+            pageRow(pg, row++, "Level up", v, g_st.csel == n, room > 0, false);
         }
         if (nw > 0)
-            valueRow(warpRow, "Warp to", g_ps2xWarps.load()[std::min(g_st.warp, nw - 1)].name, true);
+            pageRow(pg, row++, "Warp to", g_ps2xWarps.load()[std::min(g_st.warp, nw - 1)].name, g_st.csel == warpRow, true, false);
         if (!g_cheats.empty())
         {
             char buf[96];
             std::snprintf(buf, sizeof(buf), "Custom codes (ps2x_cheats.pnach): %zu", g_cheats.size());
-            textShadow(g_fonts.body, buf, Vector2{x0, y - fs * 0.4f}, fs * 0.8f, kGrey);
-            y += rowH;
+            gameText(buf, Vector2{pg.panel.x + pg.panel.width * 0.5f, pageRowY(pg, row++)}, u * 0.85f, 0.5f, kGrey);
         }
-        const float bw = u * 7.0f, bh = u * 1.7f;
-        button(Rectangle{W * 0.5f - bw * 0.5f, y + u * 0.2f - bh * 0.5f + u * 0.4f, bw, bh}, "Back", g_st.csel == backRow, false, fs);
-        const float fy = panel.y + ph - u * 1.5f;
-        DrawLineEx(Vector2{panel.x + u * 1.5f, fy - u * 0.9f}, Vector2{panel.x + pw - u * 1.5f, fy - u * 0.9f}, 1.5f, kGoldDim);
+        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f - u * 3.5f, pageRowY(pg, row) + u * 0.35f - u * 0.85f, u * 7.0f, u * 1.7f}, "Back",
+               g_st.csel == backRow);
         const char *hint = g_st.csel < n                      ? list[g_st.csel].hint
                            : (nl > 0 && g_st.csel == n)       ? "Left / Right: how many levels, Cross: give them"
                            : g_st.csel < backRow              ? "Left / Right: choose, Cross: go there"
                                                               : "Back to the game";
         if (GetTime() < g_st.flashUntil)
             hint = g_st.flash.c_str();
-        textShadow(g_fonts.body, hint, Vector2{x0, fy - u * 0.4f}, u * 0.8f, Color{220, 205, 170, 230});
+        pageEnd(pg, hint);
     }
 
     static void drawPrompt()
@@ -1374,20 +1200,15 @@ void main()
         const float W = static_cast<float>(GetScreenWidth()), H = static_cast<float>(GetScreenHeight());
         const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f));
         ensureFonts(static_cast<int>(u * 1.1f));
+        loadSkin();
         const char *t = g_wideNow ? "Settings" : "Settings & cheats"; // short: the game's help bar ends just left of it
-        const char *k = "SELECT";
-        const float fs = u * 0.8f, ks = u * 0.6f;
-        const Vector2 m = MeasureTextEx(g_fonts.body, t, fs, 1.0f);
-        const Vector2 km = MeasureTextEx(g_fonts.body, k, ks, 1.0f);
-        const float bh = u * 1.6f, pill = km.x + u * 0.8f;
-        const float bw = pill + m.x + u * 1.9f;
-        const Rectangle r{W - bw - u * 0.8f, H - bh - u * 0.8f, bw, bh};
-        DrawRectangleRounded(r, 0.45f, 10, Color{8, 14, 36, 200});
-        DrawRectangleRoundedLinesEx(r, 0.45f, 10, 1.5f, kGoldDim);
-        const Rectangle pr{r.x + u * 0.5f, r.y + (bh - km.y * 1.25f) * 0.5f, pill, km.y * 1.25f};
-        DrawRectangleRounded(pr, 0.5f, 8, kGold);
-        DrawTextEx(g_fonts.body, k, Vector2{pr.x + (pill - km.x) * 0.5f, pr.y + (pr.height - km.y) * 0.5f}, ks, 1.0f, Color{12, 18, 40, 255});
-        textShadow(g_fonts.body, t, Vector2{pr.x + pill + u * 0.6f, r.y + (bh - m.y) * 0.5f}, fs, kCream);
+        const float fs = u * 0.76f, ks = u * 0.56f;
+        const float tw = textSize(t, fs).x, kw = textSize("SELECT", ks).x + u * 0.7f;
+        const float bw = kw + tw + u * 1.75f, bh = u * 1.4f;
+        const Rectangle r{W - bw - u * 0.35f, H - bh - u * 0.8f, bw, bh};
+        pill(r, u, kTanL, kTanR, 1.0f);
+        keyTag("SELECT", Rectangle{r.x + u * 0.55f, r.y + (bh - u * 0.8f) * 0.5f, kw, u * 0.8f}, ks);
+        gameText(t, Vector2{r.x + u * 0.55f + kw + u * 0.4f, r.y + bh * 0.5f}, fs, 0.0f, kInk);
     }
 
     static void drawFps(uint64_t vsyncTick)
@@ -1411,15 +1232,16 @@ void main()
         const float H = static_cast<float>(GetScreenHeight());
         const float u = std::max(8.0f, H / 30.0f);
         ensureFonts(static_cast<int>(u * 1.1f));
+        loadSkin();
         char buf[96];
         if (g_set.frameGen)
             std::snprintf(buf, sizeof(buf), "Game %.0f   Generated %.0f   Display %.0f", gameFps, madeFps, shownFps);
         else
             std::snprintf(buf, sizeof(buf), "Game %.0f   Display %.0f", gameFps, shownFps);
         const float fs = u * 0.75f;
-        const Vector2 m = MeasureTextEx(g_fonts.body, buf, fs, 1.0f);
+        const Vector2 m = MeasureTextEx(menuFont(), buf, fs, 1.0f);
         DrawRectangleRounded(Rectangle{u * 0.5f, u * 0.5f, m.x + u, m.y + u * 0.4f}, 0.4f, 8, Color{0, 0, 0, 150});
-        DrawTextEx(g_fonts.body, buf, Vector2{u, u * 0.7f}, fs, 1.0f, gameFps >= 58.0f ? Color{150, 235, 140, 255} : Color{255, 190, 90, 255});
+        DrawTextEx(menuFont(), buf, Vector2{u, u * 0.7f}, fs, 1.0f, gameFps >= 58.0f ? Color{150, 235, 140, 255} : Color{255, 190, 90, 255});
     }
 
     // ---------------------------------------------------------------- per-frame entry points (host thread)
@@ -1896,8 +1718,10 @@ void main()
 
     // Tests: "tourreq" ("first count seconds") in the PS2X_LIVE_SNAP folder visits that many places of the warp list one
     // after the other, saves a picture of each (tour_<area>_<scene>.png) and logs how it ran.
-    static void testTour(const char *dir, const uint8_t *rdram)
+    static void testTour(const char *dir, const uint8_t *rdram, uint64_t tick)
     {
+        static uint64_t tick0 = 0u;
+        static double tickAt = 0.0;
         static int at = -1, end = 0, shown = 0, lateFrames = 0;
         static double stay = 8.0, since = 0.0, arrived = 0.0, last = 0.0, sum = 0.0, worst = 0.0, check = 0.0, press = 0.0;
         static bool there = false, picture = false;
@@ -1963,6 +1787,11 @@ void main()
         }
         if (now - arrived > stay * 0.5) // loading is over
         {
+            if (shown == 0)
+            {
+                tick0 = tick;
+                tickAt = now;
+            }
             ++shown;
             sum += dt;
             worst = std::max(worst, dt);
@@ -1981,8 +1810,8 @@ void main()
         }
         if (now - arrived > stay)
         {
-            std::fprintf(stderr, "[tour] %d %d-%d %.1f fps, worst %.1f ms, late %d %s\n", at, w.area, w.scene, sum > 0.0 ? shown / sum : 0.0,
-                         worst * 1000.0, lateFrames, w.name);
+            std::fprintf(stderr, "[tour] %d %d-%d %.1f fps, worst %.1f ms, late %d, game %.1f %s\n", at, w.area, w.scene, sum > 0.0 ? shown / sum : 0.0,
+                         worst * 1000.0, lateFrames, now > tickAt ? static_cast<double>(tick - tick0) / (now - tickAt) : 0.0, w.name);
             ++at;
             there = false;
             since = now;
@@ -2070,7 +1899,7 @@ void main()
         }
         static const char *snapDir = std::getenv("PS2X_LIVE_SNAP");
         if (snapDir && rdram && g_ps2xWarpFn.load() && g_ps2xWarps.load())
-            testTour(snapDir, rdram);
+            testTour(snapDir, rdram, vsyncTick);
         // Tests: a file "quitreq" ends the game.
         static double nextQuitCheck = 0.0;
         if (snapDir && GetTime() > nextQuitCheck)

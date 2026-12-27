@@ -77,6 +77,7 @@ int main(int argc, char **argv)
 	opts.dynamic_super_sampling = getenv("PGS_DYN") != nullptr;
 	if (getenv("PGS_SSAA")) opts.super_sampling = SuperSampling(atoi(getenv("PGS_SSAA")));
 	opts.super_sampled_textures = getenv("PGS_SST") != nullptr;
+	if (getenv("PGS_SOFT")) iface.set_soft_frame(float(atof(getenv("PGS_SOFT"))), float(atof(getenv("PGS_SOFT"))));
 	if (getenv("PGS_HOOKLOG")) iface.set_sprite_hook(&hookLog);
 	if (!iface.init(&device, opts))
 		return 4;

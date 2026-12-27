@@ -291,14 +291,14 @@ struct GSSpriteHookInfo
     uint32_t zmax;
     uint32_t rgb;
     uint32_t fbp;
-    bool textured, reads_frame;
+    bool textured, reads_frame, line;
     float x0, y0, x1, y1;
 };
 struct GSSpriteHookResult
 {
     float ax, ay, sx, sy;
 };
-namespace GSPgs { void SetSpriteHookWorld(bool world); void SetSpriteHook(bool (*hook)(const GSSpriteHookInfo &, GSSpriteHookResult &)); }
+namespace GSPgs { bool Active(); void SetSoftFrame(float amount, float picture); void SetSpriteHookWorld(bool world); void SetSpriteHook(bool (*hook)(const GSSpriteHookInfo &, GSSpriteHookResult &)); }
 namespace
 {
     struct MenuDllFixHook
@@ -487,6 +487,9 @@ namespace
     std::atomic<float> g_musashiSqueeze{1.0f}; // 4:3 over the picture's shape: 0.75 for 16:9, 0.833 for 16:10
     std::atomic<int> g_musashiHud{100};
     std::atomic<uint32_t> g_musashiMode{0u};
+    // Modes with a soft backdrop: the pause menu (0x79 opens it, 0x7A and on: it is there) and the title's memory card pages.
+    bool musashiMenuBackdrop(uint32_t mode) { return (mode >= 0x79u && mode <= 0x7Fu) || (mode >= 0x14u && mode <= 0x1Fu); }
+    std::atomic<bool> g_musashiMenuBlur{false}; // the pause menu asked for its soft backdrop
 
     // Tests: a file "hookreq" (path and number of frames) in the PS2X_LIVE_SNAP folder lists every 2D piece drawn, with
     // what was done to it.
@@ -562,6 +565,14 @@ namespace
             twoD = true;
         const bool wide = g_musashiWide.load(std::memory_order_relaxed);
         const float hud = static_cast<float>(g_musashiHud.load(std::memory_order_relaxed)) * 0.01f;
+        // The radar draws its round red mark for the place of the player and then the arrow right over it: bits of the
+        // mark stick out at the arrow's sides. (Marks of others are anywhere else.)
+        if (twoD && !onFrame && !s.textured && (s.rgb == 0x0000FFu || s.rgb == 0u) && s.x0 >= 451.9f && s.x1 <= 460.1f &&
+            s.y0 >= 383.9f && s.y1 <= 391.97f && g_musashiMode.load(std::memory_order_relaxed) == 0x65u)
+        {
+            r = {456.0f, 388.0f, 0.0f, 0.0f};
+            return true;
+        }
         if (!twoD || (!wide && hud == 1.0f))
             return false;
         const float w = s.x1 - s.x0;
@@ -636,7 +647,7 @@ namespace
         }
         if (!onFrame && g_musashiMode.load(std::memory_order_relaxed) == 0x65u)
         {
-            if ((s.x1 <= 340.0f && s.y1 <= 145.0f) || (s.x1 <= 110.0f && s.y1 <= 260.0f)) // dials, HP / MP bars; the focus gauge slides out below
+            if (!s.line && ((s.x1 <= 340.0f && s.y1 <= 145.0f) || (s.x1 <= 110.0f && s.y1 <= 260.0f))) // (lines: message boxes) dials, HP / MP bars; the focus gauge slides out below
                 r = {0.0f, 0.0f, squeeze * hud, hud};
             else if (s.x0 >= 380.0f && s.y0 >= 315.0f) // radar
                 r = {512.0f, 448.0f, squeeze * hud, hud};
@@ -691,6 +702,24 @@ namespace
         g_musashiWide.store(wide, std::memory_order_relaxed);
         g_musashiHud.store(hudPercent, std::memory_order_relaxed);
         g_musashiMode.store(mode, std::memory_order_relaxed);
+        // The picture behind the pause menu gets soft within a third of a second instead of the game's five shifted copies.
+        static float soft = 0.0f;
+        static int64_t before = now;
+        const float dt = std::min(0.05f, static_cast<float>(now - before) * 1e-9f);
+        before = now;
+        static uint32_t modeBefore = 0u;
+        if (mode != modeBefore && snapDir)
+            std::fprintf(stderr, "[mode] %x\n", mode);
+        modeBefore = mode;
+        if (!musashiMenuBackdrop(mode))
+            g_musashiMenuBlur.store(false, std::memory_order_relaxed);
+        const bool want = g_musashiMenuBlur.load(std::memory_order_relaxed);
+        soft = want ? std::min(1.0f, soft + dt / 0.33f) : std::max(0.0f, soft - dt / 0.12f);
+        static bool title = false;
+        if (want)
+            title = mode < 0x20u;
+        const float eased = soft * soft * (3.0f - 2.0f * soft);
+        GSPgs::SetSoftFrame(title ? 0.0f : eased, title ? eased : 0.0f);
         return wide;
     }
 
@@ -1155,6 +1184,12 @@ namespace
             std::memcpy(&mode, rdram + 0x2DDE48u, 4);
             if (mode == 0x65u && !g_ps2xGameBlur.load(std::memory_order_relaxed))
             {
+                ctx->pc = getRegU32(ctx, 31);
+                return;
+            }
+            if (musashiMenuBackdrop(mode) && !g_ps2xGameBlur.load(std::memory_order_relaxed) && GSPgs::Active())
+            {
+                g_musashiMenuBlur.store(true, std::memory_order_relaxed);
                 ctx->pc = getRegU32(ctx, 31);
                 return;
             }

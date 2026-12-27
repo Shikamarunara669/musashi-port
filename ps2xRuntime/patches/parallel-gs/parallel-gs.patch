@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..26188bd 100644
+index ea00016..a6d10ef 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -1,3 +1,13 @@
@@ -470,7 +470,7 @@ index ea00016..26188bd 100644
  				state_tracker.texflush_counter, long_term_cache_texture);
  		}
  
-@@ -1790,11 +2020,31 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+@@ -1790,11 +2020,43 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
  		info.info.bias.x = -float(desc.rect.x) * info.info.sizes.z;
  		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
  
@@ -499,10 +499,22 @@ index ea00016..26188bd 100644
 +		if (info.info.arrayed && PRIMType(prim.desc.PRIM) == PRIMType::TriangleStrip)
 +			info.info.flags |= TEX_INFO_FORCE_SAMPLE_MAPPING;
 +
++		// That copy behind a menu, instead of the game's own blur (three passes of copies, three lines apart, in PS2 resolution).
++		const float soft = soft_frame.load(std::memory_order_relaxed);
++		if (soft > 0.0f && !swap && uint32_t(ctx.tex0.desc.TBP0) == 0 && prim.desc.FST && psm <= PSMCT24 && width >= 256 && height >= 256 &&
++		    PRIMType(prim.desc.PRIM) == PRIMType::TriangleStrip)
++			info.info.flags |= TEX_INFO_SOFT_FRAME | int(std::min(soft, 1.0f) * 255.0f) << 8;
++
++		// The title picture behind the memory card pages: their text is drawn into the same frame, so only the picture is soft.
++		const float soft_title = soft_picture.load(std::memory_order_relaxed);
++		if (soft_title > 0.0f && psm == PSMCT32 && prim.desc.FST && width >= 512 && height >= 448 && uint32_t(ctx.tex0.desc.TBP0) != 0 &&
++		    PRIMType(prim.desc.PRIM) == PRIMType::Sprite)
++			info.info.flags |= TEX_INFO_SOFT_FRAME | (swap ? int(std::min(soft_title, 1.0f) * 127.0f) << 24 : int(std::min(soft_title, 1.0f) * 255.0f) << 8);
++
  		// Common pattern for esoteric channel re-mapping. Don't try to be clever here. Force sample mapping.
  		if (info.info.arrayed && is_palette_format(psm) && desc.clamp.desc.has_region_repeat())
  			info.info.flags |= TEX_INFO_FORCE_SAMPLE_MAPPING;
-@@ -2194,7 +2444,8 @@ void GSInterface::update_color_feedback_state()
+@@ -2194,7 +2456,8 @@ void GSInterface::update_color_feedback_state()
  			tbp0 += PGS_BLOCKS_PER_PAGE * uint32_t(ctx.tex0.desc.TBW) * (uint32_t(ctx.clamp.desc.MINV) >> get_data_structure(tex_psm).page_height_log2);
  	}
  
@@ -512,7 +524,7 @@ index ea00016..26188bd 100644
  	// Only consider feedbacks if we're actually Z sensitive, i.e. there is a depth buffer to read in the first place.
  	const bool equal_address_depth = tbp0 == ctx.zbuf.desc.ZBP * PGS_BLOCKS_PER_PAGE &&
  	                                 (inst.z_sensitive || state_is_z_sensitive());
-@@ -2479,12 +2730,24 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
+@@ -2479,12 +2742,24 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
  	return FBFeedbackMode::Pixel;
  }
  
@@ -537,7 +549,7 @@ index ea00016..26188bd 100644
  	VertexAttribute attr[3];
  	VertexPosition pos[3];
  
-@@ -2520,6 +2783,63 @@ void GSInterface::drawing_kick_append()
+@@ -2520,12 +2795,106 @@ void GSInterface::drawing_kick_append()
  		}
  	}
  
@@ -554,6 +566,7 @@ index ea00016..26188bd 100644
 +			info.zmax = std::max<uint32_t>(info.zmax, pos[i].z);
 +		info.fbp = ctx.frame.desc.FBP;
 +		info.textured = prim.desc.TME != 0;
++		info.line = !quad && num_vertices == 2;
 +		const uint32_t tbp = ctx.tex0.desc.TBP0;
 +		info.reads_frame = info.textured && (tbp == 0 || texture_is_own_frame(ctx.tex0.desc, ctx.frame.desc));
 +		info.x0 = info.x1 = float(pos[0].pos.x) * px;
@@ -601,7 +614,49 @@ index ea00016..26188bd 100644
  	ivec2 lo_pos = muglm::min(pos[0].pos, pos[1].pos);
  	ivec2 hi_pos = muglm::max(pos[0].pos, pos[1].pos);
  
-@@ -2623,6 +2943,33 @@ void GSInterface::drawing_kick_append()
+ 	// Take into account line expansion just to be safe.
+ 	constexpr bool is_line = !quad && num_vertices == 2;
+ 
++	// With enough samples a line is a real rectangle, one of the game's pixels thick in its own direction, with ends that
++	// reach over the corner to the next one: the outlines of maps and pointers get smooth edges and closed corners.
++	bool true_line = false;
++	if constexpr (is_line)
++	{
++		static const bool true_lines = getenv("PGS_PLAIN_LINES") == nullptr;
++		if (true_lines && sampling_rate_y_log2 >= 2)
++		{
++			const float dx = float(pos[1].pos.x - pos[0].pos.x), dy = float(pos[1].pos.y - pos[0].pos.y);
++			const float len = std::sqrt(dx * dx + dy * dy);
++			if (len > 0.0f)
++			{
++				const float half = 0.5f * float(1 << PGS_SUBPIXEL_BITS);
++				const float ux = dx / len * half, uy = dy / len * half;
++				// Pixel centers are at whole coordinates here, samples lie between them.
++				const float cap = !prim.desc.ABE || (attr[0].rgba >> 24) >= 0x80u ? 1.0f : 0.0f;
++				const float shift = half;
++				const float ax = float(pos[0].pos.x) - ux * cap + shift, ay = float(pos[0].pos.y) - uy * cap + shift;
++				const float bx = float(pos[1].pos.x) + ux * cap + shift, by = float(pos[1].pos.y) + uy * cap + shift;
++				pos[2] = pos[0];
++				attr[2] = attr[0];
++				if (!prim.desc.IIP)
++					attr[1].rgba = attr[2].rgba = attr[0].rgba;
++				pos[0].pos = ivec2(int(std::lround(ax + uy)), int(std::lround(ay - ux)));
++				pos[1].pos = ivec2(int(std::lround(bx + uy)), int(std::lround(by - ux)));
++				pos[2].pos = ivec2(int(std::lround(ax - uy)), int(std::lround(ay + ux)));
++				lo_pos = muglm::min(muglm::min(pos[0].pos, pos[1].pos), pos[2].pos);
++				hi_pos = muglm::max(muglm::max(pos[0].pos, pos[1].pos), pos[2].pos);
++				const ivec2 last = pos[1].pos + pos[2].pos - pos[0].pos;
++				lo_pos = muglm::min(lo_pos, last);
++				hi_pos = muglm::max(hi_pos, last);
++				true_line = true;
++			}
++		}
++	}
++
+ 	if (!quad && !is_line)
+ 	{
+ 		lo_pos = muglm::min(pos[2].pos, lo_pos);
+@@ -2623,6 +2992,33 @@ void GSInterface::drawing_kick_append()
  	else if (render_pass.is_potential_feedback || (render_pass.is_potential_channel_shuffle && quad))
  		compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, uv_bb, nullptr, nullptr);
  
@@ -635,7 +690,31 @@ index ea00016..26188bd 100644
  	render_pass.current_primitive_is_channel_shuffle = false;
  	if (quad && render_pass.is_potential_channel_shuffle)
  	{
-@@ -2814,7 +3161,22 @@ void GSInterface::drawing_kick_append()
+@@ -2704,10 +3100,13 @@ void GSInterface::drawing_kick_append()
+ 	else if (is_line)
+ 	{
+ 		prim_attr.state |= 1u << STATE_BIT_PARALLELOGRAM;
+-		prim_attr.state |= 1u << STATE_BIT_LINE;
++		if (!true_line)
++			prim_attr.state |= 1u << STATE_BIT_LINE;
+ 		// Lines always have less than full coverage, if using AA1, never write Z.
+ 		if ((prim_attr.state & (1u << STATE_BIT_MULTISAMPLE)) != 0)
+ 			prim_attr.state &= ~(1u << STATE_BIT_Z_WRITE);
++		if (true_line)
++			prim_attr.state &= ~(1u << STATE_BIT_MULTISAMPLE);
+ 	}
+ 
+ 	if (num_vertices == 1)
+@@ -2774,7 +3173,7 @@ void GSInterface::drawing_kick_append()
+ 			bb.z += x_offset;
+ 			bb.w += y_offset;
+ 
+-			for (uint32_t i = 0; i < num_vertices; i++)
++			for (uint32_t i = 0; i < (true_line ? 3 : num_vertices); i++)
+ 			{
+ 				pos[i].pos.x += x_offset << PGS_SUBPIXEL_BITS;
+ 				pos[i].pos.y += y_offset << PGS_SUBPIXEL_BITS;
+@@ -2814,7 +3213,22 @@ void GSInterface::drawing_kick_append()
  		// but this seems unlikely without solid proof that games care.
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
@@ -659,7 +738,7 @@ index ea00016..26188bd 100644
  
  		if (fb_instance.z_sensitive)
  		{
-@@ -2831,10 +3193,29 @@ void GSInterface::drawing_kick_append()
+@@ -2831,10 +3245,29 @@ void GSInterface::drawing_kick_append()
  	TRACE("Primitive", prim_attr);
  	TRACE("DRAW", render_pass.primitive_count);
  
@@ -689,7 +768,7 @@ index ea00016..26188bd 100644
  	// Commit this here as well. Need to do it after flushing state, since that may reset any tracking state.
  	render_pass.last_triangle_is_parallelogram_candidate = is_parallelogram_candidate;
  	if (render_pass.current_primitive_is_channel_shuffle)
-@@ -2986,6 +3367,1044 @@ void GSInterface::check_pending_transfer()
+@@ -2986,6 +3419,1044 @@ void GSInterface::check_pending_transfer()
  	}
  }
  
@@ -1734,7 +1813,7 @@ index ea00016..26188bd 100644
  void GSInterface::flush_pending_transfer(bool keep_alive)
  {
  	if (transfer_state.host_to_local_active &&
-@@ -3010,13 +4429,105 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3010,13 +4481,105 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  
  		bool copy_cpu = false;
  
@@ -1752,7 +1831,7 @@ index ea00016..26188bd 100644
 +			transfer_state.host_to_local_payload.size() >= transfer_state.required_qwords &&
 +			transfer_state.copy.trxreg.desc.RRW + transfer_state.copy.trxpos.desc.DSAX <= 2048 &&
 +			transfer_state.copy.trxreg.desc.RRH + transfer_state.copy.trxpos.desc.DSAY <= 2048 &&
-+			dst_rect.page_width * dst_rect.page_height <= 64;
++			dst_rect.page_width * dst_rect.page_height <= 128; // up to a whole picture (title)
 +		const uint64_t memo_key = (uint64_t(transfer_state.copy.bitbltbuf.bits) * 0x9E3779B97F4A7C15ull) ^
 +		                          (uint64_t(transfer_state.copy.trxpos.bits) * 0xC2B2AE3D27D4EB4Full) ^
 +		                          (uint64_t(transfer_state.copy.trxreg.bits) * 0x165667B19E3779F9ull);
@@ -1841,7 +1920,7 @@ index ea00016..26188bd 100644
  
  		// Can we resolve this on CPU timeline?
  		// Only bother with cases which are known to fix hazards.
-@@ -3140,6 +4651,25 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+@@ -3140,6 +4703,25 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  			renderer.copy_vram(transfer_state.copy, dst_rect);
  		}
  
@@ -1867,7 +1946,7 @@ index ea00016..26188bd 100644
  		// Very possible we just have to flush early and we never receive more image data until
  		// game kicks a new transfer.
  		transfer_state.last_flushed_qwords = uint32_t(transfer_state.host_to_local_payload.size());
-@@ -3186,6 +4716,20 @@ void GSInterface::init_transfer()
+@@ -3186,6 +4768,20 @@ void GSInterface::init_transfer()
  
  	auto XDIR = transfer_state.copy.trxdir.desc.XDIR;
  
@@ -1888,7 +1967,7 @@ index ea00016..26188bd 100644
  	if (XDIR == LOCAL_TO_LOCAL)
  	{
  		auto dst_rect = compute_page_rect(transfer_state.copy.bitbltbuf.desc.DBP,
-@@ -3222,9 +4766,19 @@ void GSInterface::init_transfer()
+@@ -3222,9 +4818,19 @@ void GSInterface::init_transfer()
  	}
  	else if (XDIR == LOCAL_TO_HOST)
  	{
@@ -1909,7 +1988,7 @@ index ea00016..26188bd 100644
  
  		transfer_state.fifo_readback.reserve(required_bytes);
  		transfer_state.fifo_readback_128b_offset = 0;
-@@ -3236,7 +4790,7 @@ void GSInterface::init_transfer()
+@@ -3236,7 +4842,7 @@ void GSInterface::init_transfer()
  										  transfer_state.copy.trxreg.desc.RRW,
  										  transfer_state.copy.trxreg.desc.RRH,
  										  transfer_state.copy.bitbltbuf.desc.SBW,
@@ -1918,7 +1997,7 @@ index ea00016..26188bd 100644
  
  		uint64_t host_timeline = tracker.get_host_read_timeline(src_rect);
  
-@@ -3246,10 +4800,14 @@ void GSInterface::init_transfer()
+@@ -3246,10 +4852,14 @@ void GSInterface::init_transfer()
  			return;
  		}
  
@@ -1936,7 +2015,7 @@ index ea00016..26188bd 100644
  			if (debug_mode.deterministic_timeline_query)
  				renderer.wait_timeline(host_timeline);
  		}
-@@ -3257,7 +4815,7 @@ void GSInterface::init_transfer()
+@@ -3257,7 +4867,7 @@ void GSInterface::init_transfer()
  
  		void *mapped = renderer.begin_host_vram_access();
  
@@ -1945,7 +2024,7 @@ index ea00016..26188bd 100644
  		{
  #define PSM_DISPATCH(psm) \
  		case psm: \
-@@ -3791,6 +5349,7 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
+@@ -3791,6 +5401,7 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
  	// We'll have to rely on our own tracking,
  	// but there are some edge cases where TEXFLUSH is a useful heuristic.
  	TRACE("TEXFLUSH", Reg64<DummyBits>{0});
@@ -1953,7 +2032,7 @@ index ea00016..26188bd 100644
  
  	// This is relevant for textures which are held during a render pass.
  	// If game never uses texflush, we should probably ignore any potential feedback hazards which are very unlikely to be real hazards.
-@@ -4193,6 +5752,7 @@ void GSInterface::setup_handlers()
+@@ -4193,6 +5804,7 @@ void GSInterface::setup_handlers()
  
  void *GSInterface::map_vram_write(size_t offset, size_t size)
  {
@@ -1961,7 +2040,7 @@ index ea00016..26188bd 100644
  	if (!size)
  		return nullptr;
  
-@@ -4239,6 +5799,7 @@ void GSInterface::end_vram_write(size_t offset, size_t size)
+@@ -4239,6 +5851,7 @@ void GSInterface::end_vram_write(size_t offset, size_t size)
  
  const void *GSInterface::map_vram_read(size_t offset, size_t size)
  {
@@ -1969,7 +2048,7 @@ index ea00016..26188bd 100644
  	if (!size)
  		return nullptr;
  
-@@ -4267,6 +5828,8 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+@@ -4267,6 +5880,8 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
  void GSInterface::flush()
  {
  	flush_pending_transfer(true);
@@ -1978,7 +2057,7 @@ index ea00016..26188bd 100644
  	uint64_t value = tracker.mark_submission_timeline();
  	renderer.flush_submit(value);
  	if (debug_mode.deterministic_timeline_query)
-@@ -4304,6 +5867,7 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+@@ -4304,6 +5919,7 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
  	assert(size % 16 == 0);
  	size /= 16;
  	auto &path = paths[path_index];
@@ -1986,7 +2065,7 @@ index ea00016..26188bd 100644
  
  	if (size == 0)
  		return;
-@@ -4340,10 +5904,13 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+@@ -4340,10 +5956,13 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
  		}
  		else
  		{
@@ -2003,7 +2082,7 @@ index ea00016..26188bd 100644
  				(this->*optimized_draw_handler[path_index])(&qwords[i], nloops_to_run);
  				i += nloops_to_run * nreg;
  				path.loop += nloops_to_run;
-@@ -4637,6 +6204,19 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
+@@ -4637,6 +6256,19 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
  {
  	auto info = info_;
  	auto ffmd = priv_registers.smode2.FFMD;
@@ -2024,7 +2103,7 @@ index ea00016..26188bd 100644
  	// Somewhat of a hack to avoid having to turn off force_progressive manually.
  	if (state_tracker.has_complex_scanmsk_timeout)
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..c4ebf37 100644
+index 9f05da8..a6617b9 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -4,17 +4,39 @@
@@ -2055,7 +2134,7 @@ index 9f05da8..c4ebf37 100644
 +	uint32_t zmax;
 +	uint32_t rgb;
 +	uint32_t fbp;            // frame buffer page
-+	bool textured, reads_frame; // reads_frame: the texture is a frame buffer
++	bool textured, reads_frame, line; // reads_frame: the texture is a frame buffer
 +	float x0, y0, x1, y1;    // pixels in the frame buffer
 +};
 +struct GSSpriteHookResult
@@ -2077,7 +2156,7 @@ index 9f05da8..c4ebf37 100644
  	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
  	// User is responsible for deinterlacing in whatever way is appropriate.
  	bool skip_deinterlace;
-@@ -264,6 +289,11 @@ public:
+@@ -264,6 +289,13 @@ public:
  
  	// GIF payload format.
  	void gif_transfer(uint32_t path, const void *data, size_t size);
@@ -2086,10 +2165,12 @@ index 9f05da8..c4ebf37 100644
 +	bool set_texture_pack(const char *path);
 +	void set_sprite_hook(GSSpriteHook hook) { sprite_hook = hook; }
 +	void set_sprite_hook_world(bool world) { sprite_hook_world.store(world, std::memory_order_relaxed); }
++	// 0 .. 1: how soft the frame is when it is copied to the shown buffer (behind menus).
++	void set_soft_frame(float strength, float picture) { soft_frame.store(strength, std::memory_order_relaxed); soft_picture.store(picture, std::memory_order_relaxed); }
  
  	// Manually tickle register state and perform any work associated with accessing said register.
  	void write_register(RegisterAddr addr, uint64_t payload);
-@@ -300,6 +330,7 @@ public:
+@@ -300,6 +332,7 @@ public:
  
  	FlushStats consume_flush_stats();
  	double get_accumulated_timestamps(TimestampType type) const;
@@ -2097,7 +2178,7 @@ index 9f05da8..c4ebf37 100644
  
  	void read_transfer_fifo(void *data, uint32_t num_128b_words);
  
-@@ -313,7 +344,14 @@ private:
+@@ -313,7 +346,14 @@ private:
  	void forget_in_render_pass_memoization();
  	void recycle_image_handle(Vulkan::ImageHandle image);
  	void flush_render_pass(FlushReason reason);
@@ -2112,7 +2193,7 @@ index 9f05da8..c4ebf37 100644
  
  	void mark_texture_state_dirty();
  	void mark_texture_state_dirty_with_flush();
-@@ -340,6 +378,138 @@ private:
+@@ -340,6 +380,140 @@ private:
  		uint32_t fifo_readback_128b_size = 0;
  	} transfer_state;
  
@@ -2241,6 +2322,8 @@ index 9f05da8..c4ebf37 100644
 +	uint64_t palette_unknown[8] = {};
 +	GSSpriteHook sprite_hook = nullptr;
 +	std::atomic<bool> sprite_hook_world{false};
++	std::atomic<float> soft_frame{0.0f};
++	std::atomic<float> soft_picture{0.0f}; // the same for a picture of a whole screen (title)
 +	uint32_t current_gif_path = 0;
 +	uint32_t num_texflush_writes = 0;
 +	uint32_t num_deferred_palettes = 0;
@@ -2251,7 +2334,7 @@ index 9f05da8..c4ebf37 100644
  	void flush_pending_transfer(bool keep_alive);
  	void check_pending_transfer();
  	void init_transfer();
-@@ -362,6 +532,7 @@ private:
+@@ -362,6 +536,7 @@ private:
  		std::vector<TEX0Bits> tex0_infos;
  
  		bool tex_infos_has_super_samples = false;
@@ -2259,7 +2342,7 @@ index 9f05da8..c4ebf37 100644
  
  		uint32_t clut_instance = 0;
  		uint32_t latest_clut_instance = 0;
-@@ -386,6 +557,7 @@ private:
+@@ -386,6 +561,7 @@ private:
  			uint32_t clut_instance;
  			uint32_t csa_mask;
  			PaletteUploadDescriptor upload;
@@ -3487,19 +3570,20 @@ index c06fd1d..7fc8491 100644
  
  	// If renderer flushes itself due to external memory pressure,
 diff --git a/gs/shaders/data_structures.h b/gs/shaders/data_structures.h
-index 62882ab..409d801 100644
+index 62882ab..4c12a4f 100644
 --- a/gs/shaders/data_structures.h
 +++ b/gs/shaders/data_structures.h
-@@ -106,6 +106,8 @@ struct TexInfo
+@@ -106,6 +106,9 @@ struct TexInfo
  
  CONSTEXPR int TEX_INFO_FORCE_SAMPLE_MAPPING = 0x1;
  CONSTEXPR int TEX_INFO_LONG_TERM_REFERENCE = 0x2;
 +CONSTEXPR int TEX_INFO_SWAPPED = 0x4; // a new, larger image; alpha mode in bits 8-15, fixed alpha in bits 16-23
 +CONSTEXPR int TEX_INFO_GLYPHS = 0x8; // letters (4-bit images in the upper part of a page): drawn with smooth outlines
++CONSTEXPR int TEX_INFO_SOFT_FRAME = 0x10; // the picture behind a menu: soft, strength in bits 8-15
  
  CONSTEXPR int PGS_FB_SWIZZLE_WIDTH_LOG2 = 3;
  CONSTEXPR int PGS_FB_SWIZZLE_HEIGHT_LOG2 = 3;
-@@ -401,6 +403,10 @@ CONSTEXPR int VARIANT_FLAG_HAS_PRIMITIVE_RANGE_BIT = 1 << 3;
+@@ -401,6 +404,10 @@ CONSTEXPR int VARIANT_FLAG_HAS_PRIMITIVE_RANGE_BIT = 1 << 3;
  CONSTEXPR int VARIANT_FLAG_HAS_SUPER_SAMPLE_REFERENCE_BIT = 1 << 4;
  CONSTEXPR int VARIANT_FLAG_FEEDBACK_DEPTH_BIT = 1 << 5;
  CONSTEXPR int VARIANT_FLAG_HAS_TEXTURE_ARRAY_BIT = 1 << 6;

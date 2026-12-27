@@ -304,8 +304,8 @@
         std::vector<Rectangle> tabAt, helpAt; // where they were drawn, for the mouse
         bool turns = true;                    // L1 and R1 go from page to page
     };
-    static const char *const kMenuTabs[2] = {"Display", "Cheats"};
-    static Look g_look{kMenuTabs, 2, 33.0f, 195, {}, {}, {}};
+    static const char *const kMenuTabs[3] = {"Display", "Cheats", "Mods"};
+    static Look g_look{kMenuTabs, 3, 33.0f, 195, {}, {}, {}};
 
     // The names of the pages between L1 and R1.
     static void drawTabs(Rectangle tabs, float u, float a, int current)
@@ -463,7 +463,7 @@
         g_look.helpAt.clear();
         for (const Hint &h : g_look.help.empty() ? kMenu : g_look.help)
         {
-            if (g_look.help.empty() && g_st.page == 1 && h.b == Btn::Triangle)
+            if (g_look.help.empty() && g_st.page >= 1 && h.b == Btn::Triangle)
                 continue;
             const float right = x;
             gameText(h.t, Vector2{x, cy}, fs, 1.0f, faded(Color{255, 255, 255, 255}, p.a));

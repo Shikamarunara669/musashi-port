@@ -68,6 +68,15 @@ std::atomic<bool (*)(uint8_t *, int)> g_ps2xLevelSet{nullptr};
 std::atomic<bool (*)(uint8_t *, float, int)> g_ps2xWideFn{nullptr};
 // Button signs shown now: 0 PlayStation (the game's own), 1 Xbox, 2 Nintendo.
 std::atomic<int> g_ps2xButtonStyle{0};
+// Mods the game offers (ps2x_mods.cpp carries them out, game_overrides.cpp names them); bit i of g_ps2xMods: mod i is on.
+struct Ps2xMod
+{
+    const char *name, *hint;
+};
+std::atomic<const Ps2xMod *> g_ps2xModList{nullptr};
+std::atomic<int> g_ps2xModCount{0};
+std::atomic<const char *> g_ps2xModCredit{nullptr};
+extern std::atomic<uint32_t> g_ps2xMods;
 std::atomic<int> g_ps2xCheatCount{0}; // set by the bridge at init: SSAA can change live
 
 namespace ps2xov
@@ -88,6 +97,7 @@ namespace ps2xov
         bool fps = false;
         bool frameGen = false; // a generated picture between two of the game's (screens above 60 Hz)
         uint32_t cheats = 0;  // bit i: cheat i of the game's list is on
+        uint32_t mods = 0;    // bit i: mod i is on
     };
 
     static const char *const kButtonNames[4] = {"auto", "playstation", "xbox", "nintendo"};
@@ -150,6 +160,7 @@ namespace ps2xov
                     else if (k == "vsync") g_set.vsync = (n != 0);
                     else if (k == "fps_counter") g_set.fps = (n != 0);
                     else if (k == "frame_generation") g_set.frameGen = (n != 0);
+                    else if (k == "mods") g_set.mods = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 16));
                     else if (k == "cheats") g_set.cheats = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 16));
                 }
                 std::fclose(f);
@@ -166,6 +177,7 @@ namespace ps2xov
                 }
                 g_ps2xPgsNewTextures.store(g_set.newTex);
                 g_ps2xGameBlur.store(g_set.blur);
+                g_ps2xMods.store(g_set.mods);
             }
             g_ps2xPgsSuperSampling.store(g_set.ssaa);
             g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
@@ -203,6 +215,7 @@ namespace ps2xov
             std::fprintf(f, "fps_counter = %d\n", g_set.fps ? 1 : 0);
             std::fprintf(f, "frame_generation = %d\n", g_set.frameGen ? 1 : 0);
             std::fprintf(f, "cheats = %x\n", g_set.cheats);
+            std::fprintf(f, "mods = %x\n", g_set.mods);
             std::fclose(f);
         }
     }
@@ -693,7 +706,8 @@ void main()
         double repeatAt = 0.0;
         int repeatDir = 0;         // -2 up, 2 down, -1 left, 1 right
         float anim = 0.0f;
-        int page = 0;              // 0 display settings, 1 cheats
+        int page = 0;              // 0 display settings, 1 cheats, 2 mods
+        int msel = 0;              // mods page: selected row (the mods, then Back)
         int csel = 0;              // cheats page: selected row (the cheats, Warp, then Back)
         int level = 0;             // level now (0: the row is hidden)
         int levelAdd = 1;          // cheats page: levels to add
@@ -843,6 +857,7 @@ void main()
         g_st.releaseGuard = false;
         g_st.sel = 0;
         g_st.csel = 0;
+        g_st.msel = 0;
         g_st.page = 0;
         g_st.pending = g_set;
         g_st.modes = availableModes(g_st.pending.winMode);
@@ -866,6 +881,7 @@ void main()
         g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4);
         g_ps2xPgsNewTextures.store(g_set.newTex);
         g_ps2xGameBlur.store(g_set.blur);
+        g_ps2xMods.store(g_set.mods);
     }
 
     // Applies every pending setting and saves the file.
@@ -989,14 +1005,16 @@ void main()
     }
 
     static void cheatsInput(int dir, bool fire);
+    static void modsInput(int dir, bool fire);
     static void input()
     {
         const double now = GetTime();
-        // L1 / R1 (Q / E): switch between the Display and Cheats pages.
+        // L1 / R1 (Q / E): switch between the Display, Cheats and Mods pages.
         if (IsKeyPressed(KEY_Q) || IsKeyPressed(KEY_E) || anyPadPressed(GAMEPAD_BUTTON_LEFT_TRIGGER_1) ||
             anyPadPressed(GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
         {
-            g_st.page = 1 - g_st.page;
+            const bool left = IsKeyPressed(KEY_Q) || anyPadPressed(GAMEPAD_BUTTON_LEFT_TRIGGER_1);
+            g_st.page = (g_st.page + (left ? 2 : 1)) % 3;
             g_st.anim = std::min(g_st.anim, 0.85f);
             return;
         }
@@ -1027,6 +1045,11 @@ void main()
         if (g_st.page == 1)
         {
             cheatsInput(dir, fire);
+            return;
+        }
+        if (g_st.page == 2)
+        {
+            modsInput(dir, fire);
             return;
         }
         if (fire)
@@ -1293,6 +1316,58 @@ void main()
         if (GetTime() < g_st.flashUntil)
             hint = g_st.flash.c_str();
         pageEnd(pg, hint);
+    }
+
+    // ---- mods: on and off at once, like the cheats
+    static int modCount() { return g_ps2xModList.load() ? std::min(31, g_ps2xModCount.load()) : 0; }
+    static void toggleMod(int i)
+    {
+        g_set.mods ^= 1u << i;
+        g_st.pending.mods = g_set.mods;
+        g_ps2xMods.store(g_set.mods);
+        save();
+        std::fprintf(stderr, "[mods] %s %s\n", g_ps2xModList.load()[i].name, ((g_set.mods >> i) & 1u) ? "on" : "off");
+    }
+
+    static void modsInput(int dir, bool fire)
+    {
+        const int n = modCount();
+        if (fire && (dir == 2 || dir == -2))
+            g_st.msel = (g_st.msel + dir / 2 + n + 1) % (n + 1);
+        else if (fire && g_st.msel < n)
+            toggleMod(g_st.msel);
+        const bool ok = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_X) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+        if (ok && g_st.msel < n)
+            toggleMod(g_st.msel);
+        else if (ok || IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_C) || IsKeyPressed(KEY_TAB) || IsKeyPressed(KEY_F2) ||
+                 anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || anyPadPressed(GAMEPAD_BUTTON_MIDDLE_LEFT))
+            closeMenu();
+    }
+
+    // The lines of the page, in the game and in the launcher.
+    static void modRows(const Page &pg, int sel)
+    {
+        const Ps2xMod *list = g_ps2xModList.load();
+        const int n = modCount();
+        const float mid = pg.panel.x + pg.panel.width * 0.5f;
+        if (n == 0)
+            gameText("No mods for this game yet", Vector2{mid, pageRowY(pg, 0)}, pg.u, 0.5f, kGrey);
+        for (int i = 0; i < n; ++i)
+        {
+            const bool on = ((g_set.mods >> i) & 1u) != 0u;
+            pageRow(pg, i, list[i].name, on ? "On" : "Off", i == sel, true, false, on ? 1 : 0);
+        }
+        if (const char *credit = g_ps2xModCredit.load())
+            gameText(credit, Vector2{mid, pageRowY(pg, std::max(1, n)) + pg.u * 0.25f}, pg.u * 0.85f, 0.5f, faded(Color{205, 212, 226, 255}, pg.a));
+    }
+
+    static void drawMods()
+    {
+        const int n = modCount(), rows = std::max(1, n) + 1;
+        const Page pg = pageBegin("Mods", rows);
+        modRows(pg, g_st.msel);
+        button(Rectangle{pg.panel.x + pg.panel.width * 0.5f - pg.u * 3.5f, pageRowY(pg, rows) + pg.u * 0.35f - pg.u * 0.85f, pg.u * 7.0f, pg.u * 1.7f}, "Back", g_st.msel == n);
+        pageEnd(pg, g_st.msel < n ? g_ps2xModList.load()[g_st.msel].hint : "Back to the game");
     }
 
     static void drawPrompt()
@@ -1802,6 +1877,8 @@ void main()
                 else if (key == "frame_generation") p.frameGen = n != 0;
                 else if (key == "button_icons") p.buttons = buttonsByName(val);
                 else if (key == "textures") p.newTex = val != "original";
+                else if (key == "mods") p.mods = static_cast<uint32_t>(std::strtoul(v, nullptr, 16));
+                else if (key == "cheats") p.cheats = static_cast<uint32_t>(std::strtoul(v, nullptr, 16));
             }
             std::fclose(f);
             std::remove(sets.c_str());
@@ -1952,6 +2029,8 @@ void main()
         {
             if (g_st.page == 1)
                 drawCheats();
+            else if (g_st.page == 2)
+                drawMods();
             else
                 drawMenu();
         }

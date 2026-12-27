@@ -7,15 +7,15 @@
 
 namespace ps2xov
 {
-    enum LauncherPage { L_PLAY, L_VIDEO, L_CONTROLS, L_CHEATS, L_PAGES };
-    static const char *const kLauncherTabs[L_PAGES] = {"Play", "Video", "Controls", "Cheats"};
+    enum LauncherPage { L_PLAY, L_VIDEO, L_CONTROLS, L_CHEATS, L_MODS, L_PAGES };
+    static const char *const kLauncherTabs[L_PAGES] = {"Play", "Video", "Controls", "Cheats", "Mods"};
     static const int kVideoRows[] = {I_TEX, I_MODE, I_RES, I_ASPECT, I_INTERNAL, I_SSAA, I_FILTER, I_HUD, I_BLUR, I_VSYNC, I_FGEN, I_FPS};
     static constexpr int kVideoCount = static_cast<int>(sizeof(kVideoRows) / sizeof(kVideoRows[0]));
 
     struct Launcher
     {
         Texture2D title{}, soft{};
-        int page = L_PLAY, sel[L_PAGES] = {1, 0, 0, 0}; // Play is chosen
+        int page = L_PLAY, sel[L_PAGES] = {1, 0, 0, 0, 0}; // Play is chosen
         float deep = 0.0f;                              // 0: the first page's sharp picture, 1: the soft one
         bool canUndo = false;
         bool again = false; // anti-aliasing was off when the graphics engine started: it can only be had by starting anew
@@ -105,9 +105,10 @@ namespace ps2xov
         Settings &p = g_st.pending;
         if (g_la.canUndo)
         {
-            const uint32_t cheats = p.cheats;
+            const uint32_t cheats = p.cheats, mods = p.mods;
             p = g_la.before;
             p.cheats = cheats;
+            p.mods = mods;
             g_la.canUndo = false;
             launcherCommit();
             return;
@@ -312,8 +313,18 @@ namespace ps2xov
         pageEnd(pg, n > 0 ? list[sel].hint : "");
     }
 
+    static void launcherModsPage()
+    {
+        const int n = modCount(), sel = g_la.sel[L_MODS];
+        const Page pg = pageBegin("Mods", std::max(1, n) + 1);
+        modRows(pg, sel);
+        for (int i = 0; i < n; ++i)
+            rowSpots(pg, i, i);
+        pageEnd(pg, n > 0 ? g_ps2xModList.load()[sel].hint : "");
+    }
+
     // ---- what the player does. Returns 1: start the game, 2: leave, 0: go on.
-    static int launcherRows() { return g_la.page == L_PLAY ? 3 : g_la.page == L_VIDEO ? kVideoCount + 1 : g_la.page == L_CONTROLS ? 1 : std::max(1, cheatCount()); }
+    static int launcherRows() { return g_la.page == L_PLAY ? 3 : g_la.page == L_VIDEO ? kVideoCount + 1 : g_la.page == L_CONTROLS ? 1 : std::max(1, g_la.page == L_MODS ? modCount() : cheatCount()); }
 
     static void launcherChange(int row, int dir)
     {
@@ -325,6 +336,12 @@ namespace ps2xov
                 g_st.pending.cheats = g_set.cheats;
                 save();
             }
+            return;
+        }
+        if (g_la.page == L_MODS)
+        {
+            if (row < modCount())
+                toggleMod(row);
             return;
         }
         if (g_la.page == L_VIDEO && row >= kVideoCount)
@@ -484,8 +501,10 @@ namespace ps2xov
             launcherVideoPage();
         else if (g_la.page == L_CONTROLS)
             launcherControlsPage();
-        else
+        else if (g_la.page == L_CHEATS)
             launcherCheatsPage();
+        else
+            launcherModsPage();
         if (dark > 0.0f)
             DrawRectangle(0, 0, static_cast<int>(W), static_cast<int>(H), Color{0, 0, 0, static_cast<unsigned char>(255.0f * std::min(1.0f, dark))});
     }
@@ -498,7 +517,7 @@ namespace ps2xov
         g_st.modes = availableModes(g_set.winMode);
         g_st.page = g_la.page;
         g_st.anim = 0.55f;
-        g_look = Look{kLauncherTabs, L_PAGES, 37.0f, 70, {}, {}, {}};
+        g_look = Look{kLauncherTabs, L_PAGES, 43.0f, 70, {}, {}, {}};
         SetExitKey(KEY_NULL);
         SetWindowTitle(name);
         launcherPictures();
@@ -560,7 +579,7 @@ namespace ps2xov
         SetTargetFPS(0); // see PaceDisplay
         SetWindowState(FLAG_WINDOW_RESIZABLE);
         SetExitKey(KEY_ESCAPE);
-        g_look = Look{kMenuTabs, 2, 33.0f, 195, {}, {}, {}};
+        g_look = Look{kMenuTabs, 3, 33.0f, 195, {}, {}, {}};
         g_st = State{};
         std::fprintf(stderr, "[launcher] %s\n", answer == 1 ? "play" : "left");
         g_la.again = answer == 1 && startedWith == 1 && g_set.ssaa != 1;

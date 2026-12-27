@@ -768,3 +768,11 @@ One command runs them all: console/regress.command (launch via .do_script). Outp
 - `src/lib/ps2x_setup.inl`: opens when `disc/` or the image beside the program is missing (Windows: ps2x_windows_launch.cpp runs `Musashi.exe --setup`, exit 78 = done; elsewhere main.cpp when started without arguments). Drop, choose or find the .iso (SLUS-20983 only), read it once from start to end, hard link (same drive) or copy it beside the program, unpack the 16 files the port opens, each checked by size and CRC-32. Nothing is compiled: the translated code is in the program.
 - `textures/menu/loading.png` (not in the repo): the nine running poses and the words as distance fields, `musashi/tools/loading_art.py` from a recording of the loading screen.
 - Tests: `dropreq` (path) in the PS2X_LIVE_SNAP folder is a dropped file; `musashi/windows/First start test.bat` goes into `test\` and tries everything in an empty folder.
+
+## Mods (27 Dec 2026)
+Five mods by GAME-BOZZA (github.com/gn754061-design/musashi-samurai-legend-arabic, MIT): Modern camera, Jump cancel, Modern sprint, Modern respawn, Stability fixes. Page Mods in the launcher and in the game's settings menu (SELECT), all Off by default, `mods` = hex bits in the ini.
+- `musashi/tools/mods_from_pnach.py` turns the author's .pnach files into `src/lib/musashi_mods.inl`. `ps2x_mods.cpp` carries out the machine code of the changed functions while a mod is on and gives the translated functions back when it is off. Switched between two frames, no restart.
+- Checked: 33,000 random runs of the untouched functions against the translated ones, no difference. In the game: fresh / on / off in the same spot, off = fresh for speed, L3, jump cancel and both camera axes.
+- Modern respawn makes real checkpoints (0x251100: place AND progress). Switching it off stops new ones; the last one stays until the next normal checkpoint. Do not undo only the place (game+0xF0).
+- Tests: `setreq` takes `mods = 1f` and `cheats = 0`, file `diereq` takes all HP, file `launcher` opens the launcher, `[modtest]` lines in test.log.
+- Keyboard: F = L3.

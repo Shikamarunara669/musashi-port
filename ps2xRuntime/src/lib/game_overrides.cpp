@@ -268,6 +268,15 @@ struct Ps2xCheat
     void (*apply)(uint8_t *rdram);
 };
 extern std::atomic<const Ps2xCheat *> g_ps2xCheats;
+struct Ps2xMod
+{
+    const char *name, *hint;
+};
+extern std::atomic<const Ps2xMod *> g_ps2xModList; // ps2x_overlay_menu.inl
+extern std::atomic<int> g_ps2xModCount;
+extern std::atomic<const char *> g_ps2xModCredit;
+void ps2xModsApply(uint8_t *rdram, PS2Runtime *runtime); // ps2x_mods.cpp
+extern std::atomic<uint32_t> g_ps2xMods;
 extern std::atomic<int> g_ps2xCheatCount;
 struct Ps2xWarp
 {
@@ -1276,6 +1285,55 @@ namespace
         }
     };
 
+    // Mods by GAME-BOZZA (gn754061-design), see musashi_mods.inl; same order as there.
+    const Ps2xMod kMusashiMods[] = {
+        {"Modern camera", "Right stick: camera turns the other way round"},
+        {"Jump cancel", "Jump out of an attack at any moment"},
+        {"Modern sprint", "Press L3 (F key) to run 1.5 times as fast"},
+        {"Modern respawn", "After dying: back to where you entered the place"},
+        {"Stability fixes", "Fewer freezes, and Musashi's room never blank"},
+    };
+
+    // Once per frame on the game's own thread: nothing of the functions a mod changes is under way then.
+    struct ModsHook
+    {
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        // Tests: what Musashi does, ten times a second. A file "diereq" in the test folder takes all his HP.
+        static void watch(uint8_t *rdram, const char *dir)
+        {
+            static uint32_t frame = 0u;
+            if (++frame % 6u != 0u)
+                return;
+            const auto word = [&](uint32_t a) { uint32_t v = 0u; if (a < 0x1FFFFFCu) std::memcpy(&v, rdram + a, 4); return v; };
+            const auto real = [&](uint32_t a) { const uint32_t v = word(a); float f; std::memcpy(&f, &v, 4); return f; };
+            const uint32_t player = word(0x2DC380u), game = word(0x2DD288u);
+            if (player < 0x100000u || game < 0x100000u)
+                return;
+            const std::string die = std::string(dir) + "/diereq";
+            if (FILE *f = std::fopen(die.c_str(), "r"))
+            {
+                std::fclose(f);
+                std::remove(die.c_str());
+                const float none = 0.0f;
+                std::memcpy(rdram + kMusashiStats + 4u, &none, 4);
+                std::fprintf(stderr, "[modtest] no HP left\n");
+            }
+            const uint32_t cam = word(player + 0x4A8u);
+            std::fprintf(stderr, "[modtest] mods %x state %u speed %.2f pace %.2f at %.2f %.2f %.2f cam %.2f %.2f scene %x anchor %x game %x hp %.0f\n",
+                         g_ps2xMods.load(), word(player + 0x534u), real(player + 0x120u), real(player + 0x1E0u), real(player + 0xC0u), real(player + 0xC4u),
+                         real(player + 0xC8u), cam ? real(cam + 0x230u) : 0.0f, cam ? real(cam + 0x234u) : 0.0f, word(game + 0xECu), word(game + 0xF0u),
+                         word(game + 0x74u) & 0xFFFFu, real(kMusashiStats + 4u));
+        }
+        static void call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+        {
+            ps2xModsApply(rdram, rt);
+            static const char *const test = std::getenv("PS2X_LIVE_SNAP");
+            if (test)
+                watch(rdram, test);
+            orig(rdram, ctx, rt);
+        }
+    };
+
     void applyMusashiIopHeapFree(PS2Runtime &runtime)
     {
         ps2_game_overrides::bindAddressHandler(runtime, 0x002AAF10u, "sceSifFreeIopHeap");
@@ -1289,11 +1347,17 @@ namespace
         g_ps2xOverlayAllowedFn.store(&musashiOverlayAllowed);
         g_ps2xCheatCount.store(static_cast<int>(sizeof(kMusashiCheats) / sizeof(kMusashiCheats[0])));
         g_ps2xCheats.store(kMusashiCheats);
+        g_ps2xModCount.store(static_cast<int>(sizeof(kMusashiMods) / sizeof(kMusashiMods[0])));
+        g_ps2xModCredit.store("Made by GAME-BOZZA (github.com/gn754061-design)");
+        g_ps2xModList.store(kMusashiMods);
         g_ps2xWarpCount.store(static_cast<int>(sizeof(kMusashiWarps) / sizeof(kMusashiWarps[0])));
         g_ps2xWarps.store(kMusashiWarps);
         g_ps2xWarpFn.store(&musashiWarp);
         g_ps2xLevelGet.store(&musashiLevel);
         g_ps2xWideFn.store(&musashiWideFrame);
+        ModsHook::orig = runtime.lookupFunction(0x0011FBC0u);
+        if (ModsHook::orig)
+            runtime.replaceFunction(0x0011FBC0u, &ModsHook::call);
         BlurHook<0x002454B0u>::install(runtime);
         HeapEndHook::orig = runtime.lookupFunction(0x00107038u);
         if (HeapEndHook::orig)

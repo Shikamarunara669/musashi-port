@@ -227,6 +227,8 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             clearBit(PAD_START);
         if (IsKeyDown(KEY_TAB))
             clearBit(PAD_SELECT);
+        if (IsKeyDown(KEY_F)) // the sprint mod
+            clearBit(PAD_L3);
     }
 
     {

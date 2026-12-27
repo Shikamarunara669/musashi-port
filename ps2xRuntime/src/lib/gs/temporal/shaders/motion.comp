@@ -1,0 +1,48 @@
+#version 450
+// For each pixel: where it was in the last frame (in pixels), and how little that can be trusted.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D curColor;
+layout(set = 0, binding = 1) uniform sampler2D prevColor;
+layout(set = 0, binding = 2) uniform sampler2D curDepth;
+layout(set = 0, binding = 3, std430) readonly buffer Field { uvec2 field[]; }; // what moves by itself: 2 x 16 bits motion in 1/64 pixels, depth
+layout(set = 0, binding = 4) uniform sampler2D shownColor; // with the HUD
+layout(set = 0, binding = 5, rg16f) writeonly uniform image2D outMotion;
+layout(set = 0, binding = 6, rg8) writeonly uniform image2D outReactive;
+layout(set = 0, binding = 7, r32f) writeonly uniform image2D outDepth;
+#include "common.h"
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size))) return;
+    float d = texelFetch(curDepth, at, 0).x;
+    if ((p.flags & 2u) != 0u)
+    {
+        vec3 a = abs(texelFetch(shownColor, at, 0).rgb - cur(at));
+        if (max(a.r, max(a.g, a.b)) > 2.5 / 255.0)
+        {
+            imageStore(outMotion, at, vec4(0.0));
+            imageStore(outReactive, at, vec4(0.0, 1.0, 0.0, 0.0));
+            imageStore(outDepth, at, vec4(0.999));
+            return;
+        }
+    }
+    vec2 best = cameraMotion(vec2(at), d);
+    uvec2 own = field[at.y * p.size.x + at.x];
+    if ((p.flags & 1u) != 0u && own.y != 0u && abs(float(own.y) - d * 65536.0) <= max(3.0, float(own.y) * 0.02))
+        best = vec2(ivec2(own.x << 16, own.x) >> 16) / 64.0;
+    imageStore(outMotion, at, vec4(best, 0.0, 0.0));
+    // Not explained by any motion: sparks, light, what just came into view. The new picture counts more there.
+    vec3 lo = vec3(1.0), hi = vec3(0.0);
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+        {
+            vec3 v = cur(at + ivec2(x, y));
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    vec3 q = prevAt(vec2(at), best);
+    vec3 o = max(vec3(0.0), max(lo - q, q - hi));
+    imageStore(outReactive, at, vec4(clamp((max(o.r, max(o.g, o.b)) - 0.06) * 3.0, 0.0, 0.8), 0.0, 0.0, 0.0));
+    imageStore(outDepth, at, vec4(d));
+}

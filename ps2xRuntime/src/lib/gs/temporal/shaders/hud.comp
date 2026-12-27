@@ -1,0 +1,20 @@
+#version 450
+// The generated picture gets its HUD, texts and speech bubbles from the finished one: they stand still, and thin letters over a
+// moving background would come out half see-through.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D finished;
+layout(set = 0, binding = 1) uniform sampler2D hud; // y = 1 where the HUD is, 512x448
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D between;
+layout(push_constant) uniform P { ivec2 size; } p;
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size))) return;
+    ivec2 low = textureSize(hud, 0), c = at * low / p.size;
+    float m = 0.0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+            m = max(m, texelFetch(hud, clamp(c + ivec2(x, y), ivec2(0), low - 1), 0).y);
+    if (m > 0.5)
+        imageStore(between, at, texelFetch(finished, at, 0));
+}

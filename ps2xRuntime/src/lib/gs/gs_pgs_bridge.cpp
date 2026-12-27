@@ -29,10 +29,16 @@
 #include "context.hpp"
 #include "device.hpp"
 #include "gs_interface.hpp"
+#include "temporal/gs_temporal.hpp"
 #include "thread_id.hpp"
 
 // Display settings (ps2x_overlay_menu.inl in ps2_runtime.cpp): SSAA rate and 2x high-resolution scanout.
 int ps2xSettingsStartupSuperSampling();
+extern std::atomic<int> g_ps2xPgsHalfRate;  // drawing: 0 every frame, 1 every second one, 2 by itself
+extern std::atomic<bool> g_ps2xPgsHalfNow;
+extern std::atomic<int> g_ps2xPgsUpscaler, g_ps2xPgsUpscale; // 0 or FSR 2, 3, 4; times 512x448
+extern std::atomic<bool> g_ps2xPgsNoFsr4;
+extern std::atomic<int> g_ps2xPgsAmdFrames; // AMD's generated frames: 0 no, 1 always, 2 while every second frame is left out
 extern std::atomic<int> g_ps2xPgsSuperSampling;
 extern std::atomic<bool> g_ps2xPgsHiResScanout, g_ps2xPgsQuadScanout, g_ps2xPgsStrong;
 extern std::atomic<bool> g_ps2xPgsNewTextures;
@@ -59,7 +65,8 @@ namespace
             Reg,
             Fifo,
             Vsync,
-            Stop
+            Stop,
+            Camera // 16 floats: world to screen (x, y with the offset 2048; z; w), for motion vectors
         } kind = Kind::Gif;
         uint32_t path = 3;
         uint32_t producer = 0; // 1: MTVU worker batch, 0: any other thread
@@ -206,6 +213,8 @@ namespace
         bool LatestFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, uint64_t &serial)
         {
             std::lock_guard<std::mutex> lock(m_frameMutex);
+            while (!m_ready.empty() && m_ready.front().generated) // nobody took it
+                m_ready.pop_front();
             if (m_ready.empty())
                 return false;
             // Oldest first, so that every frame of the game is shown once.
@@ -221,7 +230,23 @@ namespace
         bool WaitFrame(int ms)
         {
             std::unique_lock<std::mutex> lock(m_frameMutex);
-            return m_frameCv.wait_for(lock, std::chrono::milliseconds(ms), [this] { return !m_ready.empty(); });
+            return m_frameCv.wait_for(lock, std::chrono::milliseconds(ms), [this] { return HaveReal(); });
+        }
+        bool HaveReal() const // m_frameMutex
+        {
+            return std::any_of(m_ready.begin(), m_ready.end(), [](const Ready &r) { return !r.generated; });
+        }
+        // The generated picture that goes before the next one, if there is one.
+        bool TakeBetween(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
+        {
+            std::lock_guard<std::mutex> lock(m_frameMutex);
+            if (m_ready.empty() || !m_ready.front().generated)
+                return false;
+            rgba = std::move(m_ready.front().px);
+            width = m_ready.front().w;
+            height = m_ready.front().h;
+            m_ready.pop_front();
+            return true;
         }
 
         void SetSpriteHook(GSSpriteHook hook) { m_iface.set_sprite_hook(hook); }
@@ -559,6 +584,10 @@ namespace
                         }
                     }
                     break;
+                case Command::Kind::Camera:
+                    if (m_temporal)
+                        m_temporal->Camera(reinterpret_cast<const float *>(c.data.data()));
+                    break;
                 case Command::Kind::Stop:
                     return;
                 }
@@ -591,6 +620,23 @@ namespace
             info.quad_resolution_scanout = m_curQuad && m_curSuperSampling == 16;
             m_iface.flush();
             ParallelGS::ScanoutResult res = m_iface.vsync(info);
+            const bool leftOut = m_iface.shown_frame_left_out();
+            m_busyNow = m_iface.consume_gpu_busy_ms();
+            m_iface.set_half_rate(HalfRate());
+            const int upscaler = g_ps2xPgsUpscaler.load(std::memory_order_relaxed);
+            const int amd = g_ps2xPgsAmdFrames.load(std::memory_order_relaxed);
+            {
+                GsTemporal::Options o;
+                o.upscaler = upscaler == 2 ? GsTemporal::Upscaler::Fsr2 : upscaler == 3 ? GsTemporal::Upscaler::Fsr3 : upscaler == 4 ? GsTemporal::Upscaler::Fsr4 : GsTemporal::Upscaler::None;
+                o.scale = std::clamp(g_ps2xPgsUpscale.load(std::memory_order_relaxed), 2, 3);
+                o.generate = amd == 1 || (amd == 2 && m_half.on);
+                if (!m_temporal && (upscaler != 0 || amd != 0))
+                    m_temporal = std::make_unique<GsTemporal::Engine>(m_device, m_iface);
+                const bool use = o.upscaler != GsTemporal::Upscaler::None || o.generate;
+                m_iface.set_game_frame_listener(use ? m_temporal.get() : nullptr);
+                if (m_temporal)
+                    m_temporal->SetOptions(o);
+            }
             // Pictures of our own (button signs, the wide title): textures/menu/pictures.pak, whatever textures are chosen.
             if (!m_picturesTried && !g_ps2xPgsTexturePack.empty())
             {
@@ -608,11 +654,10 @@ namespace
             // SSAA changed in the settings menu: switch between frames.
             if (g_ps2xPgsDynamicSuperSampling.load(std::memory_order_relaxed))
             {
-                const int asked = g_ps2xPgsSuperSampling.load(std::memory_order_relaxed);
+                const int asked = upscaler != 0 ? 1 : g_ps2xPgsSuperSampling.load(std::memory_order_relaxed); // FSR does the edges
                 const int step = asked == 0 ? AutoSuperSampling() : 0;
                 if (asked != 0) // when it is switched on again it starts to measure from there
                 {
-                    m_iface.consume_gpu_busy_ms();
                     m_auto = {};
                     m_auto.t0 = std::chrono::steady_clock::now();
                 }
@@ -659,26 +704,54 @@ namespace
                              res.image ? res.image->get_height() : 0u, res.image ? int(res.image->get_format()) : -1,
                              res.internal_width, res.internal_height, (unsigned long long)m_lastSum);
             }
-            if (!res.image)
+            if (!res.image || leftOut)
                 return;
-            const uint32_t w = res.image->get_width(), h = res.image->get_height();
+            GsTemporal::Result made;
+            if (m_temporal)
+            {
+                made = m_temporal->Process(*res.image);
+                g_ps2xPgsNoFsr4.store(!m_temporal->Fsr4Works(), std::memory_order_relaxed);
+            }
+            // The GPU is three frames behind: wait for it and show those instead of dropping them, else a slow scene would
+            // never publish a frame at all.
+            for (;;)
+            {
+                Pending *oldest = nullptr;
+                int frames = 0;
+                for (auto &p : m_pendingRing)
+                    if (p.valid)
+                    {
+                        frames += !p.generated;
+                        if (!oldest || p.seq < oldest->seq)
+                            oldest = &p;
+                    }
+                if (frames < 3)
+                    break;
+                oldest->fence->wait();
+                PublishSlot(*oldest);
+            }
+            if (made.between)
+                ReadBack(*made.between, true);
+            ReadBack(made.picture ? *made.picture : *res.image, false);
+        }
+
+        void ReadBack(const Image &image, bool generated)
+        {
+            const uint32_t w = image.get_width(), h = image.get_height();
             BufferCreateInfo bi = {};
             bi.size = VkDeviceSize(w) * h * 4u;
             bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             bi.domain = BufferDomain::CachedHost;
-            // Ring of readbacks: the oldest unfinished slot is dropped rather than waited for.
-            Pending &slot = m_pendingRing[m_pendingNext];
-            m_pendingNext = (m_pendingNext + 1u) % kPendingSlots;
-            // The oldest readback is still in flight (the GPU is more than kPendingSlots frames behind): wait for
-            // it and show it instead of dropping it, else a slow scene would never publish a frame at all.
-            if (slot.valid && slot.fence)
-            {
-                slot.fence->wait();
-                PublishSlot(slot);
-            }
+            Pending *free = nullptr;
+            for (auto &p : m_pendingRing)
+                if (!p.valid)
+                    free = &p;
+            if (!free)
+                return;
+            Pending &slot = *free;
             slot.buffer = m_device.create_buffer(bi);
             auto cmd = m_device.request_command_buffer();
-            cmd->copy_image_to_buffer(*slot.buffer, *res.image, 0, {}, {w, h, 1}, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+            cmd->copy_image_to_buffer(*slot.buffer, image, 0, {}, {w, h, 1}, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
             cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                          VK_ACCESS_2_HOST_READ_BIT);
             slot.fence.reset();
@@ -687,6 +760,50 @@ namespace
             slot.h = h;
             slot.seq = ++m_pendingSeq;
             slot.valid = true;
+            slot.generated = generated;
+        }
+
+        // Every second frame only? Setting: never, always, or by itself, when the graphics chip cannot keep up at the lowest
+        // quality; back when it would have plenty of room for all of them. Called once a frame.
+        bool HalfRate()
+        {
+            auto &h = m_half;
+            const int want = g_ps2xPgsHalfRate.load(std::memory_order_relaxed);
+            bool on = want == 1 || (want == 2 && h.on);
+            h.busy += m_busyNow;
+            if (want == 2 && ++h.frames >= 15)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const double wall = std::chrono::duration<double, std::milli>(now - h.t0).count() / h.frames, busy = h.busy / h.frames;
+                h.t0 = now;
+                h.frames = 0;
+                h.busy = 0.0;
+                if (!on)
+                {
+                    h.votes = m_curSuperSampling == 1 && wall > 17.6 && busy > (g_ps2xPgsUpscaler.load(std::memory_order_relaxed) ? 9.0 : 14.0) ? // FSR's own time is not in it
+                                  h.votes + 1 : 0;
+                    if (h.votes >= 4) // a second at the lowest quality and still too slow
+                    {
+                        on = true;
+                        h.votes = 0;
+                        h.back = now + std::chrono::seconds(8);
+                        std::fprintf(stderr, "[halfrate] on: gpu %.1f ms, frame %.1f ms\n", busy, wall);
+                    }
+                }
+                else
+                {
+                    h.votes = wall < 17.2 && busy * 2.0 < 10.5 && now > h.back ? h.votes + 1 : 0; // busy = half of the frames
+                    if (h.votes >= 8)
+                    {
+                        on = false;
+                        h.votes = 0;
+                        std::fprintf(stderr, "[halfrate] off: gpu %.1f ms, frame %.1f ms\n", busy, wall);
+                    }
+                }
+            }
+            h.on = on;
+            g_ps2xPgsHalfNow.store(on, std::memory_order_relaxed);
+            return on;
         }
 
         // Automatic anti-aliasing: the highest of 1x, 2x and 4x that keeps 60 fps here. Called once a frame. The GPU lowers
@@ -698,7 +815,7 @@ namespace
             const int curStep = !m_curHiRes ? m_curSuperSampling : m_curSuperSampling == 2 ? 3 : m_curSuperSampling <= 4 ? 5 : m_curSuperSampling <= 8 ? 6 : 7;
             // A graphics card of its own: 8x and 16x too (steps 6 and 7), and no step back in loading screens.
             const bool strong = g_ps2xPgsStrong.load(std::memory_order_relaxed);
-            a.busy += m_iface.consume_gpu_busy_ms();
+            a.busy += m_busyNow;
             if (++a.frames < 8)
                 return curStep;
             const auto now = std::chrono::steady_clock::now();
@@ -709,6 +826,11 @@ namespace
             a.busy = 0.0;
             a.frames = 0;
             a.prims = 0;
+            if (m_half.on) // half of the frames are left out already: no room for more
+            {
+                a.calm = a.slow = a.since = 0;
+                return 1;
+            }
             // Steps: 1x, 2x, 3 = 2x shown at double resolution (a checkerboard with the gaps filled in), 5 = 4x shown
             // at double resolution. Plain 4x costs more than 3 and looks softer.
             const auto up = [](int v) { return v == 3 ? 5 : v + 1; };
@@ -807,7 +929,7 @@ namespace
                 return;
             std::lock_guard<std::mutex> lock(m_frameMutex);
             m_frameCv.notify_all();
-            if (m_ready.size() >= 3u) // the display is behind (hidden window)
+            while (std::count_if(m_ready.begin(), m_ready.end(), [](const Ready &r) { return !r.generated; }) >= 3) // the display is behind (hidden window)
                 m_ready.pop_front();
             m_ready.emplace_back();
             auto &m_frame = m_ready.back().px;
@@ -824,6 +946,7 @@ namespace
                 m_lastSum = sum;
             m_ready.back().w = pend.w;
             m_ready.back().h = pend.h;
+            m_ready.back().generated = pend.generated;
             ++m_frameSerial;
             pend.buffer.reset();
             pend.fence.reset();
@@ -849,9 +972,18 @@ namespace
             uint64_t prims = 0;
             int frames = 0, calm = 0, slow = 0, since = 0, logged = 0;
         } m_auto;
+        double m_busyNow = 0.0; // the graphics chip's work since the last vsync, ms
+        struct
+        {
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), back{};
+            double busy = 0.0;
+            int frames = 0, votes = 0;
+            bool on = false;
+        } m_half;
         Context m_ctx;
         Device m_device;
         ParallelGS::GSInterface m_iface;
+        std::unique_ptr<GsTemporal::Engine> m_temporal; // FSR 2 and 3, made when first wanted
         bool m_picturesTried = false;
         bool m_newTextures = false;
         struct Pending
@@ -861,10 +993,10 @@ namespace
             uint32_t w = 0, h = 0;
             uint64_t seq = 0;
             bool valid = false;
+            bool generated = false; // goes before the next real one
         };
-        static constexpr uint32_t kPendingSlots = 3;
+        static constexpr uint32_t kPendingSlots = 8;
         Pending m_pendingRing[kPendingSlots];
-        uint32_t m_pendingNext = 0;
         uint64_t m_pendingSeq = 0;
         uint64_t m_publishedSeq = 0;
 
@@ -873,6 +1005,7 @@ namespace
         {
             std::vector<uint8_t> px;
             uint32_t w = 0, h = 0;
+            bool generated = false;
         };
         std::deque<Ready> m_ready; // finished, not shown yet
         std::condition_variable m_frameCv;
@@ -1026,6 +1159,19 @@ namespace GSPgs
             g_bridge->SetSoftFrame(amount, picture);
     }
 
+    // The camera of the frame the game begins to build (game thread).
+    void Camera(const float *worldToScreen)
+    {
+        if (!g_bridge || !g_active.load(std::memory_order_relaxed))
+            return;
+        FlushThreadBatch();
+        Command c;
+        c.kind = Command::Kind::Camera;
+        const auto *b = reinterpret_cast<const uint8_t *>(worldToScreen);
+        c.data.assign(b, b + 64);
+        g_bridge->Push(std::move(c));
+    }
+
     uint32_t ReadFifoLate(uint8_t *dst, uint32_t bytes)
     {
         FlushThreadBatch();
@@ -1038,6 +1184,7 @@ namespace GSPgs
     }
 
     bool WaitFrame(int ms) { return g_bridge && g_bridge->WaitFrame(ms); }
+    bool TakeBetween(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height) { return g_bridge && g_bridge->TakeBetween(rgba, width, height); }
 }
 
 #else // !PS2X_WITH_PARALLEL_GS
@@ -1056,8 +1203,10 @@ namespace GSPgs
     void SetSpriteHook(bool (*)(const GSSpriteHookInfo &, GSSpriteHookResult &)) {}
     void SetSpriteHookWorld(bool) {}
     void SetSoftFrame(float, float) {}
+    void Camera(const float *) {}
     bool LatestFrame(std::vector<uint8_t> &, uint32_t &, uint32_t &, uint64_t &) { return false; }
     bool WaitFrame(int) { return false; }
+    bool TakeBetween(std::vector<uint8_t> &, uint32_t &, uint32_t &) { return false; }
 }
 
 #endif

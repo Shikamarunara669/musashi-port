@@ -1,3 +1,6 @@
+#ifdef PGS_WITH_TEMPORAL
+#include "gs_temporal.hpp"
+#endif
 #include <cmath>
 // Headless replayer for PS2X_PGS_RECORD streams: feeds the recorded GS traffic to paraLLEl-GS exactly like
 // gs_pgs_bridge.cpp does, times every record, and writes scanouts as PPM files.
@@ -221,6 +224,22 @@ int main(int argc, char **argv)
 		printf("selftest page112 word0 %08x word100 %08x\n", vr[112 * 2048], vr[112 * 2048 + 100]);
 		fflush(stdout);
 	}
+#ifdef PGS_WITH_TEMPORAL
+	// PGS_FSR=2 or 3, PGS_FSR_SCALE, PGS_FG=1
+	std::unique_ptr<GsTemporal::Engine> temporal;
+	if (getenv("PGS_FSR") || getenv("PGS_FG"))
+	{
+		temporal = std::make_unique<GsTemporal::Engine>(device, iface);
+		GsTemporal::Options to;
+		const int v = getenv("PGS_FSR") ? atoi(getenv("PGS_FSR")) : 0;
+		to.upscaler = v == 2 ? GsTemporal::Upscaler::Fsr2 : v == 3 ? GsTemporal::Upscaler::Fsr3 : GsTemporal::Upscaler::None;
+		if (getenv("PGS_FSR_SCALE")) to.scale = atoi(getenv("PGS_FSR_SCALE"));
+		if (getenv("PGS_SHARP")) to.sharpness = float(atof(getenv("PGS_SHARP")));
+		to.generate = getenv("PGS_FG") != nullptr;
+		temporal->SetOptions(to);
+		iface.set_game_frame_listener(temporal.get());
+	}
+#endif
 	GifPathNormalizer norm[4];
 	const bool useNorm = !getenv("PGS_NONORM");
 	unsigned stripped = 0;
@@ -292,6 +311,13 @@ int main(int argc, char **argv)
 			}
 			gifBytes += size;
 		}
+#ifdef PGS_WITH_TEMPORAL
+		else if (kind == 5 || (kind == 4 && size == 64))
+		{
+			if (temporal)
+				temporal->Camera(reinterpret_cast<const float *>(payload));
+		}
+#endif
 		else if (kind == 1)
 			iface.write_register(RegisterAddr(reg), value);
 		else if (kind == 3)
@@ -317,8 +343,19 @@ int main(int argc, char **argv)
 			info.anti_blur = true;
 			info.adapt_to_internal_horizontal_resolution = true;
 			info.high_resolution_scanout = getenv("PGS_HI") != nullptr; info.quad_resolution_scanout = getenv("PGS_HI4") != nullptr;
+			iface.set_half_rate(getenv("PGS_HALF") != nullptr);
 			iface.flush();
 			ScanoutResult res = iface.vsync(info);
+#ifdef PGS_WITH_TEMPORAL
+			GsTemporal::Result tr;
+			if (temporal && res.image && !iface.shown_frame_left_out())
+			{
+				tr = temporal->Process(*res.image);
+				if (dumpEvery && (vsyncs % dumpEvery) == 0 && vsyncs >= dumpFrom)
+					temporal->Debug(argv[2], vsyncs);
+			}
+#endif
+			if (getenv("PGS_HALF")) printf("vs %u left out %d\n", vsyncs, int(iface.shown_frame_left_out()));
 			uint64_t sum = 0;
 			unsigned w = 0, h = 0;
 			if (res.image && (dumpEvery && (vsyncs % dumpEvery) == 0 && vsyncs >= dumpFrom))

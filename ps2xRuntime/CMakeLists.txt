@@ -538,7 +538,13 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/parallel-gs/Granite/CMakeLists
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     endif()
     add_subdirectory(third_party/parallel-gs ${CMAKE_BINARY_DIR}/parallel-gs EXCLUDE_FROM_ALL)
-    target_link_libraries(ps2_runtime PRIVATE parallel-gs)
+    add_subdirectory(third_party/fidelityfx ${CMAKE_BINARY_DIR}/fidelityfx EXCLUDE_FROM_ALL)
+    add_subdirectory(src/lib/gs/temporal ${CMAKE_BINARY_DIR}/gs_temporal EXCLUDE_FROM_ALL)
+    target_link_libraries(ps2_runtime PRIVATE gs_temporal parallel-gs)
+    if(WIN32) # AMD's signed library with FSR 4 (binary, freely redistributable) goes beside the program
+        file(ARCHIVE_EXTRACT INPUT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/fidelityfx/bin/amd_fidelityfx_upscaler_vk.tar.xz
+            DESTINATION ${CMAKE_BINARY_DIR}/ps2xRuntime)
+    endif()
     target_compile_definitions(ps2_runtime PRIVATE PS2X_WITH_PARALLEL_GS=1)
     message(STATUS "paraLLEl-GS: enabled (PS2X_GS_PGS=1 to use)")
 else()

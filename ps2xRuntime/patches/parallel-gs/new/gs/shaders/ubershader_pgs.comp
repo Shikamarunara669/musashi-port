@@ -1576,7 +1576,12 @@ vec4 compute_combined_color(
 					if (perspective)
 						inset /= texture_info.data[flat_index].sizes.xy;
 					inset = min(inset, (hi - lo) * 0.5);
-					uv = clamp(uv, lo + inset, hi - inset);
+					vec2 first = lo + inset;
+					// A piece whose place on the sheet is given from the middle of a texel (the finished frame, copied in
+					// tiles) starts exactly there: half a texel further mixes its first row and column with the next.
+					if (!perspective && (flat_flags & TEX_INFO_SWAPPED) == 0)
+						first = min(first, max(lo, floor(lo) + 0.5));
+					uv = clamp(uv, first, hi - inset);
 				}
 			}
 		}

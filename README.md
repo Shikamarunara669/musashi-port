@@ -14,7 +14,7 @@ it, textures, music or saves. Not affiliated with Sony or Square Enix.
 - true 16:9 and 16:10, HUD size, display settings in the game (Select button)
 - languages: English, and French, German, Spanish and Italian read from your own European disc
 - mods by GAME-BOZZA and cheats, switched while playing
-- picture scaling, FSR 1 upscaling, frame generation for screens of 90 Hz or more
+- FSR 1, 2 and 3 on every system, FSR 4 on Windows with a card that supports it; frame generation (built-in or AMD FSR 3): 60 to 120 or 30 to 60
 - replacement texture packs (tools only, packs are not included)
 - buttons on the screen for Android
 - many runtime fixes: video, sound, memory card, timing, controllers

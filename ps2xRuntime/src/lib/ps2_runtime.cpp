@@ -479,13 +479,14 @@ namespace
     }
 }
 
-namespace GSPgs { bool WaitFrame(int ms); } // gs_pgs_bridge.cpp
+namespace GSPgs { bool WaitFrame(int ms); bool TakeBetween(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height); } // gs_pgs_bridge.cpp
 
 // The display follows the game: wait for the next finished frame, draw it, let V-Sync show it. A frame timer on top of
 // V-Sync missed several screen refreshes a second. Without new frames (loading, movies): 60 a second by timer.
 static bool s_newDisplayFrame = false;
 static bool s_displayLate = false;
 static uint32_t s_generated = 0u;
+static double s_frameEvery = 0.0;                    // seconds between two new pictures of the game
 static bool s_frameGen = false, s_frameCut = false; // frame generation runs; the picture shows another scene
 static void PaceDisplay()
 {
@@ -499,6 +500,8 @@ static void PaceDisplay()
     s_displayLate = clock::now() - waited < std::chrono::microseconds(400); // the next picture was there already
     if (s_newDisplayFrame)
     {
+        const double every = std::chrono::duration<double>(clock::now() - s_lastFrame).count();
+        s_frameEvery = every > 0.2 ? 0.0 : s_frameEvery * 0.8 + every * 0.2;
         s_lastFrame = clock::now();
         ++s_new;
     }
@@ -1037,7 +1040,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     {
         FitTexture(tex, width, height);
         UpdateTexture(tex, s_scratch.data());
-        if (s_frameGen && s_newDisplayFrame)
+        if (s_frameGen && s_newDisplayFrame && g_ps2xPgsAmdFrames.load(std::memory_order_relaxed) == 0)
             s_frameCut = ps2xfg::isCut(s_scratch.data(), width, height);
         SaveFrames(s_scratch, width, height);
     }
@@ -3192,6 +3195,7 @@ void PS2Runtime::run()
     Texture2D frameTex = LoadTextureFromImage(blank);
     Texture2D prevTex = LoadTextureFromImage(blank); // frame generation: the picture before
     bool s_frameGenRun = false;
+    std::vector<uint8_t> amdPicture; // AMD's frame generation runs on the GS thread and sends its pictures along
     UnloadImage(blank);
     // Display settings (ps2x_settings.ini next to the ELF): window mode, size, V-Sync.
     ps2xov::start(ps2xSettingsDir());
@@ -3275,16 +3279,26 @@ void PS2Runtime::run()
         PaceDisplay();
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
-        s_frameGen = ps2xov::g_set.frameGen && ps2xfg::possible();
-        ps2xov::holdVsync(s_frameGen && !ps2xfg::screenFast());
+        // Only every second frame is drawn (weak graphics chip): the one between is generated and shown first.
+        const bool halfRate = g_ps2xPgsHalfNow.load(std::memory_order_relaxed) && s_frameEvery > 0.024;
+        s_frameGen = halfRate || (ps2xov::g_set.frameGen == 1 && ps2xfg::possible());
+        ps2xov::holdVsync(s_frameGen && !halfRate && !ps2xfg::screenFast());
         const bool pushFrame = s_frameGen && s_newDisplayFrame;
+        uint32_t amdW = 0u, amdH = 0u;
+        const bool amdFrames = g_ps2xPgsAmdFrames.load(std::memory_order_relaxed) != 0;
+        const bool amdNow = amdFrames && s_newDisplayFrame && GSPgs::TakeBetween(amdPicture, amdW, amdH);
         if (pushFrame) // the last picture becomes the older one of the pair
             std::swap(frameTex, prevTex);
         UploadFrame(frameTex, this, presentWidth, presentHeight);
-        if (pushFrame && !s_frameCut && s_frameGenRun && !s_displayLate) // never at the cost of a picture of the game
+        if (pushFrame && (amdFrames ? amdNow : !s_frameCut && s_frameGenRun) && !s_displayLate) // never at the cost of a picture of the game
         {
             const auto t0 = std::chrono::steady_clock::now();
-            if (Texture2D *mid = ps2xfg::between(prevTex, frameTex))
+            if (amdNow)
+            {
+                FitTexture(prevTex, amdW, amdH);
+                UpdateTexture(prevTex, amdPicture.data());
+            }
+            if (Texture2D *mid = amdNow ? &prevTex : ps2xfg::between(prevTex, frameTex))
             {
                 BeginDrawing();
                 ClearBackground(BLACK);
@@ -3294,7 +3308,7 @@ void PS2Runtime::run()
                 ++s_generated;
                 ++ps2xov::g_generatedFrames;
                 // The game's own picture half a frame later.
-                std::this_thread::sleep_until(t0 + std::chrono::microseconds(7800));
+                std::this_thread::sleep_until(t0 + std::chrono::microseconds(halfRate ? 16200 : 7800));
             }
         }
         s_frameGenRun = s_frameGen && (pushFrame || s_frameGenRun);

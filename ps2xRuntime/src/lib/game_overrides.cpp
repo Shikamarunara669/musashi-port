@@ -315,8 +315,9 @@ struct GSSpriteHookResult
     uint32_t picture;
     float px0, py0, px1, py1, pu0, pv0, pu1, pv1, pw, ph;
     bool plain, soft;
+    bool two_d;
 };
-namespace GSPgs { bool Active(); void SetSoftFrame(float amount, float picture); void SetSpriteHookWorld(bool world); void SetSpriteHook(bool (*hook)(const GSSpriteHookInfo &, GSSpriteHookResult &)); }
+namespace GSPgs { bool Active(); void SetSoftFrame(float amount, float picture); void Camera(const float *worldToScreen); void SetSpriteHookWorld(bool world); void SetSpriteHook(bool (*hook)(const GSSpriteHookInfo &, GSSpriteHookResult &)); }
 namespace
 {
     // The rescue list has 28 people, but the game also fills in what comes after them (test entries of the developers, or two
@@ -565,6 +566,7 @@ namespace
     std::atomic<FILE *> g_musashiPieces{nullptr};
     std::atomic<int> g_musashiPiecesFrames{0};
 
+    bool s_musashi2d = false; // the HUD of this frame has begun (GS thread)
     bool musashiPlace(const GSSpriteHookInfo &s, GSSpriteHookResult &r);
 #include "musashi_pictures.inl"
     std::atomic<uint32_t> g_musashiPictures{0u};
@@ -572,6 +574,7 @@ namespace
     bool musashiSprite(const GSSpriteHookInfo &s, GSSpriteHookResult &r) // GS thread
     {
         const bool moved = musashiPlace(s, r);
+        r.two_d = s_musashi2d && s.fbp == 0u; // musashiPlace() fills r anew
         musashiSign(s, moved, r, g_ps2xButtonStyle.load(std::memory_order_relaxed));
         if (FILE *f = g_musashiPieces.load(std::memory_order_acquire))
         {
@@ -633,13 +636,25 @@ namespace
         }
         if (s.fbp == 0u && onFrame)
         {
-            twoD = false; // the world of the next frame
+            twoD = s_musashi2d = false; // the world of the next frame
             onFrame = false;
         }
         // With the blur off nothing reads the frame before the HUD. Its first part is always at the very front (z FFFF
         // and up); light and particles in the world are at a few hundred to a few thousand.
         if (!twoD && s.fbp == 0u && s.zmax >= 0xFFFFu)
             twoD = true;
+        // Except for speech bubbles: the game leaves whatever was in memory as the depth of their inside. They are known by
+        // their image (learned again whenever one shows up later in the frame) and their tint.
+        const bool fill = s.textured && (s.rgb == 0xFFF0E0u || s.rgb == 0xE0F0FFu);
+        static uint64_t fillImage = 0x11D30A600ull;
+        if (fill && s.fbp == 0u)
+        {
+            if (twoD)
+                fillImage = s.tex0 & 0x3FFFFFFFFull;
+            else
+                twoD = (s.tex0 & 0x3FFFFFFFFull) == fillImage;
+        }
+        s_musashi2d = twoD;
         const bool wide = g_musashiWide.load(std::memory_order_relaxed);
         const float hud = static_cast<float>(g_musashiHud.load(std::memory_order_relaxed)) * 0.01f;
         // The radar draws its round red mark for the place of the player and then the arrow right over it: bits of the
@@ -659,7 +674,6 @@ namespace
             return false;
         // Speech bubbles: a fan of tinted triangles, the leftmost first, then the outline and the text. The game puts them
         // next to the speaker: they shrink around their own middle, which is known from the frame before.
-        const bool fill = s.textured && (s.rgb == 0xFFF0E0u || s.rgb == 0xE0F0FFu);
         if (fill && !bubbleFill)
         {
             bubble = true;
@@ -816,6 +830,20 @@ namespace
             if (g_musashiWide.load(std::memory_order_relaxed))
                 ctx->f[12] *= g_musashiSqueeze.load(std::memory_order_relaxed);
             orig(rdram, ctx, rt);
+        }
+    };
+
+    // CWorldEnv::main (0x1241F0): the camera's matrices of the new frame; world to screen is at +0x80.
+    struct WorldEnvHook
+    {
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        static void call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+        {
+            const uint32_t env = getRegU32(ctx, 4) & 0x1FFFFFFu;
+            orig(rdram, ctx, rt);
+            float m[16];
+            std::memcpy(m, rdram + ((env + 0x80u) & 0x1FFFFFFu), sizeof(m));
+            GSPgs::Camera(m);
         }
     };
 
@@ -1461,6 +1489,9 @@ namespace
         if (HeapFullHook::orig)
             runtime.replaceFunction(0x00107F80u, &HeapFullHook::call);
         BlurHook<0x00245B30u>::install(runtime);
+        WorldEnvHook::orig = runtime.lookupFunction(0x001241F0u);
+        if (WorldEnvHook::orig)
+            runtime.replaceFunction(0x001241F0u, &WorldEnvHook::call);
         FrustumHook::orig = runtime.lookupFunction(0x00134EA8u);
         if (FrustumHook::orig)
             runtime.replaceFunction(0x00134EA8u, &FrustumHook::call);

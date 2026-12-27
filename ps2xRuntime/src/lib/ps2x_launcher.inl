@@ -9,7 +9,7 @@ namespace ps2xov
 {
     enum LauncherPage { L_PLAY, L_VIDEO, L_CONTROLS, L_CHEATS, L_MODS, L_LANG, L_PAGES };
     static const char *const kLauncherTabs[L_PAGES] = {"Play", "Video", "Controls", "Cheats", "Mods", "Languages"};
-    static const int kVideoRows[] = {I_TEX, I_MODE, I_RES, I_ASPECT, I_INTERNAL, I_SSAA, I_FILTER, I_HUD, I_BLUR, I_VSYNC, I_FGEN, I_FPS};
+    static const int kVideoRows[] = {I_TEX, I_MODE, I_RES, I_ASPECT, I_INTERNAL, I_SSAA, I_FILTER, I_HUD, I_BLUR, I_VSYNC, I_FGEN, I_FGKIND, I_FPS};
     static constexpr int kVideoCount = static_cast<int>(sizeof(kVideoRows) / sizeof(kVideoRows[0]));
 
     struct Launcher

@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..2c9dc84 100644
+index ea00016..725f42d 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -1,3 +1,13 @@
@@ -539,7 +539,7 @@ index ea00016..2c9dc84 100644
  	// Only consider feedbacks if we're actually Z sensitive, i.e. there is a depth buffer to read in the first place.
  	const bool equal_address_depth = tbp0 == ctx.zbuf.desc.ZBP * PGS_BLOCKS_PER_PAGE &&
  	                                 (inst.z_sensitive || state_is_z_sensitive());
-@@ -2479,14 +2742,27 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
+@@ -2479,14 +2742,31 @@ GSInterface::deduce_color_feedback_mode(const VertexPosition *pos, const VertexA
  	return FBFeedbackMode::Pixel;
  }
  
@@ -556,6 +556,9 @@ index ea00016..2c9dc84 100644
  	auto &prim = registers.prim;
  	auto &ctx = registers.ctx[prim.desc.CTXT];
  
++	if (!track_game_frame(ctx.frame.desc.FBP, prim.desc.TME != 0, ctx.tex0.desc.TBP0))
++		return;
++
 +	// Double resolution: the HUD, drawn right after the blur, gets a pass of its own with all samples.
 +	if (super_sampled_textures && render_pass.reads_own_frame && render_pass.primitive_count != 0 &&
 +	    !(prim.desc.TME && texture_is_own_frame(ctx.tex0.desc, ctx.frame.desc)))
@@ -564,10 +567,11 @@ index ea00016..2c9dc84 100644
  	VertexAttribute attr[3];
  	VertexPosition pos[3];
 +	GSSpriteHookResult own_picture = {};
++	bool two_d = false;
  
  	if (num_vertices == 1)
  	{
-@@ -2520,12 +2796,137 @@ void GSInterface::drawing_kick_append()
+@@ -2520,12 +2800,172 @@ void GSInterface::drawing_kick_append()
  		}
  	}
  
@@ -608,6 +612,7 @@ index ea00016..2c9dc84 100644
 +		}
 +		GSSpriteHookResult r = {};
 +		const bool moved = sprite_hook(info, r);
++		two_d = r.two_d;
 +		if (r.skip)
 +			return;
 +		if (r.picture != 0 && info.sprite && (pictures_ready >> r.picture & 1) != 0)
@@ -663,6 +668,40 @@ index ea00016..2c9dc84 100644
  	ivec2 lo_pos = muglm::min(pos[0].pos, pos[1].pos);
  	ivec2 hi_pos = muglm::max(pos[0].pos, pos[1].pos);
  
++	if (frame_listener)
++	{
++		const uint32_t fbp = ctx.frame.desc.FBP, tbp = ctx.tex0.desc.TBP0;
++		const uint32_t shown = priv_registers.pmode.EN1 ? priv_registers.dispfb1.FBP : priv_registers.dispfb2.FBP;
++		if (fbp == 0 || fbp == shown)
++		{
++			constexpr uint32_t n = num_vertices == 1 ? 2 : num_vertices;
++			ivec2 lo = lo_pos, hi = hi_pos;
++			uint32_t zmin = std::min<uint32_t>(pos[0].z, pos[1].z);
++			if (n == 3)
++			{
++				lo = muglm::min(lo, pos[2].pos);
++				hi = muglm::max(hi, pos[2].pos);
++				zmin = std::min<uint32_t>(zmin, pos[2].z);
++			}
++			const bool reads = prim.desc.TME && (tbp == 0 || texture_is_own_frame(ctx.tex0.desc, ctx.frame.desc));
++			if (fbp == 0)
++			{
++				track_world(lo, hi, zmin, reads, two_d);
++				if (n == 3 && !quad && current_gif_path == 1 && ctx.zbuf.desc.ZMSK == 0 && !reads)
++					frame_listener->world_triangle(pos, attr, prim.desc.TME ? ctx.tex0.bits : UINT64_MAX, prim.desc.FST == 0);
++			}
++			// Whole-screen rectangles and what reads the picture stay where they are.
++			const bool wide = quad && hi.x - lo.x >= (500 << PGS_SUBPIXEL_BITS);
++			if (!reads && !wide && (frame_jitter.x | frame_jitter.y) != 0)
++			{
++				for (uint32_t i = 0; i < n; i++)
++					pos[i].pos += frame_jitter;
++				lo_pos += frame_jitter;
++				hi_pos += frame_jitter;
++			}
++		}
++	}
++
  	// Take into account line expansion just to be safe.
  	constexpr bool is_line = !quad && num_vertices == 2;
  
@@ -705,7 +744,7 @@ index ea00016..2c9dc84 100644
  	if (!quad && !is_line)
  	{
  		lo_pos = muglm::min(pos[2].pos, lo_pos);
-@@ -2623,6 +3024,33 @@ void GSInterface::drawing_kick_append()
+@@ -2623,6 +3063,33 @@ void GSInterface::drawing_kick_append()
  	else if (render_pass.is_potential_feedback || (render_pass.is_potential_channel_shuffle && quad))
  		compute_uv_bb<quad, num_vertices, false>(attr, ctx, prim.desc, uv_bb, nullptr, nullptr);
  
@@ -739,7 +778,7 @@ index ea00016..2c9dc84 100644
  	render_pass.current_primitive_is_channel_shuffle = false;
  	if (quad && render_pass.is_potential_channel_shuffle)
  	{
-@@ -2688,6 +3116,12 @@ void GSInterface::drawing_kick_append()
+@@ -2688,6 +3155,12 @@ void GSInterface::drawing_kick_append()
  	prim_attr.tex = prim_state.tex;
  	prim_attr.tex2 = prim_state.tex2;
  	prim_attr.state = prim_state.state;
@@ -752,7 +791,7 @@ index ea00016..2c9dc84 100644
  	prim_attr.fbmsk = ctx.frame.desc.FBMSK;
  	prim_attr.fogcol = registers.fogcol.words[0];
  	prim_attr.alpha = (ctx.alpha.desc.FIX << ALPHA_AFIX_OFFSET) |
-@@ -2704,10 +3138,13 @@ void GSInterface::drawing_kick_append()
+@@ -2704,10 +3177,13 @@ void GSInterface::drawing_kick_append()
  	else if (is_line)
  	{
  		prim_attr.state |= 1u << STATE_BIT_PARALLELOGRAM;
@@ -767,7 +806,7 @@ index ea00016..2c9dc84 100644
  	}
  
  	if (num_vertices == 1)
-@@ -2774,7 +3211,7 @@ void GSInterface::drawing_kick_append()
+@@ -2774,7 +3250,7 @@ void GSInterface::drawing_kick_append()
  			bb.z += x_offset;
  			bb.w += y_offset;
  
@@ -776,7 +815,7 @@ index ea00016..2c9dc84 100644
  			{
  				pos[i].pos.x += x_offset << PGS_SUBPIXEL_BITS;
  				pos[i].pos.y += y_offset << PGS_SUBPIXEL_BITS;
-@@ -2814,7 +3251,22 @@ void GSInterface::drawing_kick_append()
+@@ -2814,7 +3290,22 @@ void GSInterface::drawing_kick_append()
  		// but this seems unlikely without solid proof that games care.
  		auto fb_rect = compute_fb_rect();
  		fb_rect.write_mask &= fb_instance.color_write_mask;
@@ -800,7 +839,7 @@ index ea00016..2c9dc84 100644
  
  		if (fb_instance.z_sensitive)
  		{
-@@ -2831,10 +3283,29 @@ void GSInterface::drawing_kick_append()
+@@ -2831,10 +3322,29 @@ void GSInterface::drawing_kick_append()
  	TRACE("Primitive", prim_attr);
  	TRACE("DRAW", render_pass.primitive_count);
  
@@ -830,22 +869,40 @@ index ea00016..2c9dc84 100644
  	// Commit this here as well. Need to do it after flushing state, since that may reset any tracking state.
  	render_pass.last_triangle_is_parallelogram_candidate = is_parallelogram_candidate;
  	if (render_pass.current_primitive_is_channel_shuffle)
-@@ -2986,6 +3457,1084 @@ void GSInterface::check_pending_transfer()
+@@ -2986,84 +3496,1254 @@ void GSInterface::check_pending_transfer()
  	}
  }
  
+-void GSInterface::flush_pending_transfer(bool keep_alive)
 +static uint64_t hash_palette_bytes(const std::vector<uint64_t> &data)
-+{
+ {
+-	if (transfer_state.host_to_local_active &&
+-	    transfer_state.host_to_local_payload.size() > transfer_state.last_flushed_qwords)
 +	uint64_t h = 0x9E3779B97F4A7C15ull ^ data.size();
 +	for (uint64_t v : data)
-+	{
+ 	{
+-#ifdef PARALLEL_GS_DEBUG
+-		if (transfer_state.copy.bitbltbuf.bits != registers.bitbltbuf.bits)
+-			LOGW("Mismatch in bitbltbuf state.\n");
+-		if (transfer_state.copy.trxpos.bits != registers.trxpos.bits)
+-			LOGW("Mismatch in trxpos state.\n");
+-		if (transfer_state.copy.trxreg.bits != registers.trxreg.bits)
+-			LOGW("Mismatch in trxreg state.\n");
+-#endif
 +		h ^= v;
 +		h *= 0xFF51AFD7ED558CCDull;
 +		h ^= h >> 32;
 +	}
 +	return h ? h : 1;
 +}
-+
+ 
+-		auto dst_rect = compute_page_rect(transfer_state.copy.bitbltbuf.desc.DBP,
+-										  transfer_state.copy.trxpos.desc.DSAX,
+-										  transfer_state.copy.trxpos.desc.DSAY,
+-		                                  transfer_state.copy.trxreg.desc.RRW,
+-		                                  transfer_state.copy.trxreg.desc.RRH,
+-		                                  transfer_state.copy.bitbltbuf.desc.DBW,
+-		                                  transfer_state.copy.bitbltbuf.desc.DPSM);
 +// Only whole CSM1 32-bit palettes at the start of a buffer: 256 colors (16x16) or 16 colors (8x2).
 +static bool is_palette_upload(const CopyDescriptor &copy, const PageRect &rect)
 +{
@@ -853,23 +910,36 @@ index ea00016..2c9dc84 100644
 +	return copy.bitbltbuf.desc.DPSM == PSMCT32 && copy.trxpos.desc.DSAX == 0 && copy.trxpos.desc.DSAY == 0 &&
 +	       ((w == 16 && h == 16) || (w == 8 && h == 2)) && rect.page_width == 1 && rect.page_height == 1;
 +}
-+
+ 
+-		bool copy_cpu = false;
 +bool GSInterface::try_defer_palette(const PageRect &rect, uint64_t key)
 +{
 +	if (!is_palette_upload(transfer_state.copy, rect))
 +		return false;
-+
+ 
+-		transfer_state.copy.host_data = transfer_state.host_to_local_payload.data();
+-		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
+-		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
+-		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
 +	auto &payload = transfer_state.host_to_local_payload;
 +	if (payload.size() != transfer_state.required_qwords)
 +		return false;
-+
+ 
+-		// This is an arbitrarily chosen value to deal with known problematic games.
+-		constexpr uint32_t CopyCacheHazardLimit = 400;
 +	DeferredPalette *slot = nullptr;
 +	for (auto &s : deferred_palettes)
 +		if (s.key == key)
 +			slot = &s;
 +	if (!slot)
 +		return false;
-+
+ 
+-		// Can we resolve this on CPU timeline?
+-		// Only bother with cases which are known to fix hazards.
+-		// Also, only bother with simple cases. No partial copies, etc ...
+-		if (dst_rect.page_width == 1 && dst_rect.page_height == 1 &&
+-		    transfer_state.copy.host_data_size_offset == 0 &&
+-		    transfer_state.copy.host_data_size == transfer_state.copy.host_data_size_required)
 +	const uint64_t id = hash_palette_bytes(payload);
 +	if (slot->pending && slot->content_id == id && slot->payload == payload)
 +		return true;
@@ -884,14 +954,22 @@ index ea00016..2c9dc84 100644
 +	{
 +		// Written for real by the caller; whatever was kept back here is overwritten completely.
 +		if (slot->pending)
-+		{
+ 		{
+-			if (transfer_state.copy.bitbltbuf.desc.DBP == state_tracker.last_cpu_compatible_cache_TBP0)
+-			{
+-				state_tracker.current_copy_cache_hazard_counter++;
 +			slot->pending = false;
 +			slot->content_id = 0;
 +			num_deferred_palettes--;
 +		}
 +		return false;
 +	}
-+
+ 
+-				if (state_tracker.max_copy_cache_hazard_counter < CopyCacheHazardLimit &&
+-				    state_tracker.current_copy_cache_hazard_counter == CopyCacheHazardLimit)
+-				{
+-					LOGI("Detected bad copy -> cache -> copy -> cache pattern. Injecting CPU wait workaround.\n");
+-				}
 +	if (!slot->pending)
 +	{
 +		slot->pending = true;
@@ -903,7 +981,17 @@ index ea00016..2c9dc84 100644
 +	slot->content_id = id;
 +	return true;
 +}
-+
+ 
+-				if (state_tracker.current_copy_cache_hazard_counter > state_tracker.max_copy_cache_hazard_counter)
+-				{
+-#ifdef PARALLEL_GS_DEBUG
+-					LOGW("Increasing copy cache limit to %u.\n", state_tracker.current_copy_cache_hazard_counter);
+-#endif
+-					state_tracker.max_copy_cache_hazard_counter = state_tracker.current_copy_cache_hazard_counter;
+-				}
+-			}
+-			else
+-				state_tracker.current_copy_cache_hazard_counter = 0;
 +// The palette in transfer_state is what VRAM holds at rect now.
 +void GSInterface::note_palette_written(const PageRect &rect, uint64_t key)
 +{
@@ -911,7 +999,9 @@ index ea00016..2c9dc84 100644
 +	static const bool enabled = getenv("PGS_NO_PALETTE_DEFER") == nullptr;
 +	if (!enabled || !is_palette_upload(transfer_state.copy, rect))
 +		return;
-+
+ 
+-			// Attempt a non-blocking write.
+-			copy_cpu = tracker.acquire_host_write(dst_rect, renderer.query_timeline());
 +	DeferredPalette *slot = nullptr;
 +	for (auto &s : deferred_palettes)
 +		if (s.key == key)
@@ -938,7 +1028,14 @@ index ea00016..2c9dc84 100644
 +	slot->content_id = hash_palette_bytes(slot->payload);
 +	slot->write_gen = tracker.get_write_gen(rect.base_page);
 +}
-+
+ 
+-			// Be conservative, we only want to do this for games that really need it.
+-			// We must have seen at least a case of N back-to-back copies which all triggered a hazard.
+-			// This is a hint that the game is doing something deeply questionable.
+-			// This number of barriers isn't all that bad on first frame (we want to avoid 1000+ barriers).
+-			// Once we've observed this case, we will start to stall in order to ensure fixed performance.
+-			bool heuristic_force_cpu_wait = state_tracker.max_copy_cache_hazard_counter >= CopyCacheHazardLimit &&
+-			                                state_tracker.current_copy_cache_hazard_counter > 4;
 +// Identifies the bytes a palette load would read as the game sees them; 0 when that is not known.
 +uint64_t GSInterface::get_palette_content_id(const PaletteUploadDescriptor &upload, const PageRect &rect) const
 +{
@@ -946,7 +1043,10 @@ index ea00016..2c9dc84 100644
 +	if (desc.CPSM != PSMCT32 || desc.CSM != TEX0Bits::CSM_LAYOUT_RECT || upload.csm1_mask != 0 ||
 +	    upload.csm2_x_scale != 1.0f || rect.page_width > 2 || rect.page_height != 1)
 +		return 0;
-+
+ 
+-			if (!copy_cpu && heuristic_force_cpu_wait)
+-			{
+-				if (!tracker.page_is_copy_cached_sensitive(dst_rect))
 +	const bool full = desc.PSM == PSMT8 || desc.PSM == PSMT8H;
 +	// Across two pages: such an upload is not kept as a palette but as any other picture.
 +	if (rect.page_width == 2)
@@ -969,7 +1069,10 @@ index ea00016..2c9dc84 100644
 +			bool replaced = false;
 +			if (!block_owner.empty())
 +				for (uint32_t b = 0; b < (s.copy.trxreg.desc.RRW == 16 ? 4u : 1u); b++)
-+				{
+ 				{
+-					// We want to avoid real race conditions. We'll just end up doing work out of order.
+-					uint64_t host_timeline = tracker.get_submitted_host_write_timeline(dst_rect);
+-					renderer.wait_timeline(host_timeline);
 +					const auto *owner = block_owner[(uint32_t(desc.CBP) + b) & 16383];
 +					replaced = replaced || (owner && (!owner->palette || owner->copy.bitbltbuf.desc.DBP != s.copy.bitbltbuf.desc.DBP ||
 +					                                  owner->copy.trxreg.desc.RRW != s.copy.trxreg.desc.RRW));
@@ -1912,13 +2015,30 @@ index ea00016..2c9dc84 100644
 +	}
 +}
 +
- void GSInterface::flush_pending_transfer(bool keep_alive)
- {
- 	if (transfer_state.host_to_local_active &&
-@@ -3010,13 +4559,105 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
- 
- 		bool copy_cpu = false;
- 
++void GSInterface::flush_pending_transfer(bool keep_alive)
++{
++	if (transfer_state.host_to_local_active &&
++	    transfer_state.host_to_local_payload.size() > transfer_state.last_flushed_qwords)
++	{
++#ifdef PARALLEL_GS_DEBUG
++		if (transfer_state.copy.bitbltbuf.bits != registers.bitbltbuf.bits)
++			LOGW("Mismatch in bitbltbuf state.\n");
++		if (transfer_state.copy.trxpos.bits != registers.trxpos.bits)
++			LOGW("Mismatch in trxpos state.\n");
++		if (transfer_state.copy.trxreg.bits != registers.trxreg.bits)
++			LOGW("Mismatch in trxreg state.\n");
++#endif
++
++		auto dst_rect = compute_page_rect(transfer_state.copy.bitbltbuf.desc.DBP,
++										  transfer_state.copy.trxpos.desc.DSAX,
++										  transfer_state.copy.trxpos.desc.DSAY,
++		                                  transfer_state.copy.trxreg.desc.RRW,
++		                                  transfer_state.copy.trxreg.desc.RRH,
++		                                  transfer_state.copy.bitbltbuf.desc.DBW,
++		                                  transfer_state.copy.bitbltbuf.desc.DPSM);
++
++		bool copy_cpu = false;
++
 +		// Redundant upload elimination: games that stream textures/CLUTs through a fixed VRAM slot often upload the
 +		// exact same bytes again and again (98% of uploads in light-burst effects here). If the destination pages
 +		// were not written by anything since our previous identical upload, VRAM already holds these bytes, so the
@@ -2010,19 +2130,65 @@ index ea00016..2c9dc84 100644
 +		}
 +
 +		content_own_write = content_identified;
- 		transfer_state.copy.host_data = transfer_state.host_to_local_payload.data();
- 		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
- 		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
- 		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
- 
- 		// This is an arbitrarily chosen value to deal with known problematic games.
--		constexpr uint32_t CopyCacheHazardLimit = 400;
++		transfer_state.copy.host_data = transfer_state.host_to_local_payload.data();
++		transfer_state.copy.host_data_size = transfer_state.host_to_local_payload.size() * sizeof(uint64_t);
++		transfer_state.copy.host_data_size_offset = transfer_state.last_flushed_qwords * sizeof(uint64_t);
++		transfer_state.copy.host_data_size_required = transfer_state.required_qwords * sizeof(uint64_t);
++
++		// This is an arbitrarily chosen value to deal with known problematic games.
 +		// PGS_COPY_HAZARD_LIMIT overrides (local experiment: huge = never force CPU waits).
 +		static const uint32_t CopyCacheHazardLimit = getenv("PGS_COPY_HAZARD_LIMIT") ? uint32_t(strtoul(getenv("PGS_COPY_HAZARD_LIMIT"), nullptr, 0)) : 400u;
++
++		// Can we resolve this on CPU timeline?
++		// Only bother with cases which are known to fix hazards.
++		// Also, only bother with simple cases. No partial copies, etc ...
++		if (dst_rect.page_width == 1 && dst_rect.page_height == 1 &&
++		    transfer_state.copy.host_data_size_offset == 0 &&
++		    transfer_state.copy.host_data_size == transfer_state.copy.host_data_size_required)
++		{
++			if (transfer_state.copy.bitbltbuf.desc.DBP == state_tracker.last_cpu_compatible_cache_TBP0)
++			{
++				state_tracker.current_copy_cache_hazard_counter++;
++
++				if (state_tracker.max_copy_cache_hazard_counter < CopyCacheHazardLimit &&
++				    state_tracker.current_copy_cache_hazard_counter == CopyCacheHazardLimit)
++				{
++					LOGI("Detected bad copy -> cache -> copy -> cache pattern. Injecting CPU wait workaround.\n");
++				}
++
++				if (state_tracker.current_copy_cache_hazard_counter > state_tracker.max_copy_cache_hazard_counter)
++				{
++#ifdef PARALLEL_GS_DEBUG
++					LOGW("Increasing copy cache limit to %u.\n", state_tracker.current_copy_cache_hazard_counter);
++#endif
++					state_tracker.max_copy_cache_hazard_counter = state_tracker.current_copy_cache_hazard_counter;
++				}
++			}
++			else
++				state_tracker.current_copy_cache_hazard_counter = 0;
++
++			// Attempt a non-blocking write.
++			copy_cpu = tracker.acquire_host_write(dst_rect, renderer.query_timeline());
++
++			// Be conservative, we only want to do this for games that really need it.
++			// We must have seen at least a case of N back-to-back copies which all triggered a hazard.
++			// This is a hint that the game is doing something deeply questionable.
++			// This number of barriers isn't all that bad on first frame (we want to avoid 1000+ barriers).
++			// Once we've observed this case, we will start to stall in order to ensure fixed performance.
++			bool heuristic_force_cpu_wait = state_tracker.max_copy_cache_hazard_counter >= CopyCacheHazardLimit &&
++			                                state_tracker.current_copy_cache_hazard_counter > 4;
++
++			if (!copy_cpu && heuristic_force_cpu_wait)
++			{
++				if (!tracker.page_is_copy_cached_sensitive(dst_rect))
++				{
++					// We want to avoid real race conditions. We'll just end up doing work out of order.
++					uint64_t host_timeline = tracker.get_submitted_host_write_timeline(dst_rect);
++					renderer.wait_timeline(host_timeline);
  
- 		// Can we resolve this on CPU timeline?
- 		// Only bother with cases which are known to fix hazards.
-@@ -3140,6 +4781,25 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
+ 					// Highly speculative, but if the only concern is a stray FB write, we assume that the ordering
+ 					// between these two is not important, since we'll be overwriting the value anyway.
+@@ -3140,6 +4820,25 @@ void GSInterface::flush_pending_transfer(bool keep_alive)
  			renderer.copy_vram(transfer_state.copy, dst_rect);
  		}
  
@@ -2048,7 +2214,7 @@ index ea00016..2c9dc84 100644
  		// Very possible we just have to flush early and we never receive more image data until
  		// game kicks a new transfer.
  		transfer_state.last_flushed_qwords = uint32_t(transfer_state.host_to_local_payload.size());
-@@ -3186,6 +4846,20 @@ void GSInterface::init_transfer()
+@@ -3186,6 +4885,20 @@ void GSInterface::init_transfer()
  
  	auto XDIR = transfer_state.copy.trxdir.desc.XDIR;
  
@@ -2069,7 +2235,7 @@ index ea00016..2c9dc84 100644
  	if (XDIR == LOCAL_TO_LOCAL)
  	{
  		auto dst_rect = compute_page_rect(transfer_state.copy.bitbltbuf.desc.DBP,
-@@ -3222,9 +4896,19 @@ void GSInterface::init_transfer()
+@@ -3222,9 +4935,19 @@ void GSInterface::init_transfer()
  	}
  	else if (XDIR == LOCAL_TO_HOST)
  	{
@@ -2090,7 +2256,7 @@ index ea00016..2c9dc84 100644
  
  		transfer_state.fifo_readback.reserve(required_bytes);
  		transfer_state.fifo_readback_128b_offset = 0;
-@@ -3236,7 +4920,7 @@ void GSInterface::init_transfer()
+@@ -3236,7 +4959,7 @@ void GSInterface::init_transfer()
  										  transfer_state.copy.trxreg.desc.RRW,
  										  transfer_state.copy.trxreg.desc.RRH,
  										  transfer_state.copy.bitbltbuf.desc.SBW,
@@ -2099,7 +2265,7 @@ index ea00016..2c9dc84 100644
  
  		uint64_t host_timeline = tracker.get_host_read_timeline(src_rect);
  
-@@ -3246,10 +4930,14 @@ void GSInterface::init_transfer()
+@@ -3246,10 +4969,14 @@ void GSInterface::init_transfer()
  			return;
  		}
  
@@ -2117,7 +2283,7 @@ index ea00016..2c9dc84 100644
  			if (debug_mode.deterministic_timeline_query)
  				renderer.wait_timeline(host_timeline);
  		}
-@@ -3257,7 +4945,7 @@ void GSInterface::init_transfer()
+@@ -3257,7 +4984,7 @@ void GSInterface::init_transfer()
  
  		void *mapped = renderer.begin_host_vram_access();
  
@@ -2126,7 +2292,7 @@ index ea00016..2c9dc84 100644
  		{
  #define PSM_DISPATCH(psm) \
  		case psm: \
-@@ -3791,6 +5479,7 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
+@@ -3791,6 +5518,7 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
  	// We'll have to rely on our own tracking,
  	// but there are some edge cases where TEXFLUSH is a useful heuristic.
  	TRACE("TEXFLUSH", Reg64<DummyBits>{0});
@@ -2134,7 +2300,7 @@ index ea00016..2c9dc84 100644
  
  	// This is relevant for textures which are held during a render pass.
  	// If game never uses texflush, we should probably ignore any potential feedback hazards which are very unlikely to be real hazards.
-@@ -4193,6 +5882,7 @@ void GSInterface::setup_handlers()
+@@ -4193,6 +5921,7 @@ void GSInterface::setup_handlers()
  
  void *GSInterface::map_vram_write(size_t offset, size_t size)
  {
@@ -2142,7 +2308,7 @@ index ea00016..2c9dc84 100644
  	if (!size)
  		return nullptr;
  
-@@ -4239,6 +5929,7 @@ void GSInterface::end_vram_write(size_t offset, size_t size)
+@@ -4239,6 +5968,7 @@ void GSInterface::end_vram_write(size_t offset, size_t size)
  
  const void *GSInterface::map_vram_read(size_t offset, size_t size)
  {
@@ -2150,7 +2316,7 @@ index ea00016..2c9dc84 100644
  	if (!size)
  		return nullptr;
  
-@@ -4267,6 +5958,8 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
+@@ -4267,6 +5997,8 @@ const void *GSInterface::map_vram_read(size_t offset, size_t size)
  void GSInterface::flush()
  {
  	flush_pending_transfer(true);
@@ -2159,7 +2325,7 @@ index ea00016..2c9dc84 100644
  	uint64_t value = tracker.mark_submission_timeline();
  	renderer.flush_submit(value);
  	if (debug_mode.deterministic_timeline_query)
-@@ -4304,6 +5997,7 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+@@ -4304,6 +6036,7 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
  	assert(size % 16 == 0);
  	size /= 16;
  	auto &path = paths[path_index];
@@ -2167,7 +2333,7 @@ index ea00016..2c9dc84 100644
  
  	if (size == 0)
  		return;
-@@ -4340,10 +6034,13 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
+@@ -4340,10 +6073,13 @@ void GSInterface::gif_transfer(uint32_t path_index, const void *data, size_t siz
  		}
  		else
  		{
@@ -2184,8 +2350,99 @@ index ea00016..2c9dc84 100644
  				(this->*optimized_draw_handler[path_index])(&qwords[i], nloops_to_run);
  				i += nloops_to_run * nreg;
  				path.loop += nloops_to_run;
-@@ -4637,6 +6334,19 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
+@@ -4633,10 +6369,110 @@ void GSInterface::register_backbuffer_promotion_fbp(uint32_t fbp)
+ 	num_promoted_backbuffers++;
+ }
+ 
++// Frame buffer 0 only. Coordinates in 1/16 pixels.
++void GSInterface::track_world(const ivec2 &lo, const ivec2 &hi, uint32_t zmin, bool reads_frame, bool two_d)
++{
++	const auto &ctx = registers.ctx[registers.prim.desc.CTXT];
++	if (current_gif_path == 1)
++	{
++		world_info.fbp = ctx.frame.desc.FBP;
++		world_info.fbw = ctx.frame.desc.FBW;
++		world_info.psm = ctx.frame.desc.PSM;
++		if (ctx.zbuf.desc.ZMSK == 0)
++		{
++			world_info.zbp = ctx.zbuf.desc.ZBP;
++			world_info.zpsm = ctx.zbuf.desc.PSM | 0x30u;
++		}
++		world_info.ofx = int(ctx.xyoffset.desc.OFX);
++		world_info.ofy = int(ctx.xyoffset.desc.OFY);
++		world_pending = true;
++		return;
++	}
++	const ivec2 size = hi - lo;
++	// Fades, tints, blurs of the whole picture belong to the world.
++	if (reads_frame || (size.x >= (256 << PGS_SUBPIXEL_BITS) && size.y >= (224 << PGS_SUBPIXEL_BITS)))
++	{
++		world_pending = world_info.fbw != 0;
++		return;
++	}
++	if (!world_pending || (zmin < 0xffffu && !two_d))
++		return;
++	world_pending = false;
++	tracker.flush_render_pass(FlushReason::SubmissionFlush);
++	flush();
++	frame_listener->world_finished(world_info);
++}
++
++bool GSInterface::track_game_frame(uint32_t fbp, bool textured, uint32_t tbp)
++{
++	const uint32_t shown = priv_registers.pmode.EN1 ? priv_registers.dispfb1.FBP : priv_registers.dispfb2.FBP;
++	if (shown != 0 && fbp == shown)
++	{
++		if (textured && tbp == 0)
++		{
++			if (!game_frame.copied && !game_frame.skip && frame_listener)
++			{
++				if (world_pending)
++				{
++					world_pending = false;
++					tracker.flush_render_pass(FlushReason::SubmissionFlush);
++					flush();
++					frame_listener->world_finished(world_info);
++				}
++				if (frame_listener->wants_finished_frame())
++				{
++					tracker.flush_render_pass(FlushReason::SubmissionFlush);
++					flush();
++					frame_listener->frame_finished(world_info);
++				}
++				frame_listener->frame_copied();
++			}
++			game_frame.copied = true;
++		}
++	}
++	else if (game_frame.copied)
++	{
++		game_frame.copied = false;
++		game_frame.skip = half_rate && !game_frame.skip;
++		game_frame.vsyncs = 0;
++		game_frame.index++;
++		world_pending = false;
++		if (frame_listener && !game_frame.skip)
++			frame_jitter = frame_listener->frame_begins();
++		else if (!frame_listener)
++			frame_jitter = ivec2(0);
++	}
++	if (game_frame.skip)
++		return false;
++	if (fbp == shown)
++		game_frame.redrawn = true;
++	return true;
++}
++
+ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
  {
++	// Loading screens, films: no frames of the kind above any more.
++	const bool playing = ++game_frame.vsyncs <= 3;
++	if (!playing)
++		game_frame.skip = false;
++	game_frame.left_out = half_rate && playing && !game_frame.redrawn;
++	game_frame.redrawn = false;
++
  	auto info = info_;
  	auto ffmd = priv_registers.smode2.FFMD;
 +	trim_content();
@@ -2205,10 +2462,10 @@ index ea00016..2c9dc84 100644
  	// Somewhat of a hack to avoid having to turn off force_progressive manually.
  	if (state_tracker.has_complex_scanmsk_timeout)
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index 9f05da8..13347ae 100644
+index 9f05da8..f3e7913 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
-@@ -4,17 +4,48 @@
+@@ -4,17 +4,49 @@
  // SPDX-License-Identifier: LGPL-3.0+
  
  #pragma once
@@ -2251,13 +2508,14 @@ index 9f05da8..13347ae 100644
 +	uint32_t picture;
 +	float px0, py0, px1, py1, pu0, pv0, pu1, pv1, pw, ph;
 +	bool plain, soft;        // plain: its own colors, only the transparency of the game's piece
++	bool two_d;              // part of the HUD, whatever its depth says
 +};
 +using GSSpriteHook = bool (*)(const GSSpriteHookInfo &, GSSpriteHookResult &);
 +
  namespace ParallelGS
  {
  struct ContextState
-@@ -192,6 +223,9 @@ struct VSyncInfo
+@@ -192,6 +224,9 @@ struct VSyncInfo
  	// For best results, force_progressive must also be used.
  	bool high_resolution_scanout;
  
@@ -2267,7 +2525,36 @@ index 9f05da8..13347ae 100644
  	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
  	// User is responsible for deinterlacing in whatever way is appropriate.
  	bool skip_deinterlace;
-@@ -264,6 +298,14 @@ public:
+@@ -248,6 +283,28 @@ public:
+ 	virtual bool on_label(uint64_t payload) = 0;
+ };
+ 
++// The game's frame: the world (path 1) and full-screen effects into frame buffer 0, then the HUD, then the copy.
++struct GameFrameInfo
++{
++	uint32_t fbp, fbw, psm, zbp, zpsm;
++	int ofx, ofy; // XYOFFSET, 1/16 pixels
++};
++class GameFrameListener
++{
++public:
++	virtual ~GameFrameListener() = default;
++	// Returns the offset of this frame's picture in 1/16 pixels.
++	virtual muglm::ivec2 frame_begins() = 0;
++	// Everything so far is submitted: the world without the HUD is in VRAM. Can come again in the same frame.
++	virtual void world_finished(const GameFrameInfo &info) = 0;
++	// The same once more with the HUD in it, if wanted.
++	virtual bool wants_finished_frame() = 0;
++	virtual void frame_finished(const GameFrameInfo &info) = 0;
++	virtual void frame_copied() = 0;
++	// A triangle of the world that writes depth, where the game put it. tex0 is UINT64_MAX without a texture (outlines).
++	virtual void world_triangle(const VertexPosition *pos, const VertexAttribute *attr, uint64_t tex0, bool perspective) = 0;
++};
++
+ class GSInterface final
+ {
+ public:
+@@ -264,6 +321,23 @@ public:
  
  	// GIF payload format.
  	void gif_transfer(uint32_t path, const void *data, size_t size);
@@ -2279,10 +2566,19 @@ index 9f05da8..13347ae 100644
 +	void set_sprite_hook_world(bool world) { sprite_hook_world.store(world, std::memory_order_relaxed); }
 +	// 0 .. 1: how soft the frame is when it is copied to the shown buffer (behind menus).
 +	void set_soft_frame(float strength, float picture) { soft_frame.store(strength, std::memory_order_relaxed); soft_picture.store(picture, std::memory_order_relaxed); }
++
++	// Weak graphics chips: only every second frame of the game is drawn (the pictures between them are generated later).
++	// For upscalers that collect a picture over several frames, see game_frame_listener.
++	void set_game_frame_listener(GameFrameListener *listener) { frame_listener = listener; }
++	const Vulkan::Buffer &get_vram_buffer() const { return renderer.get_vram_buffer(); }
++	// A frame of the game = everything up to the copy of the frame (FBP 0) into the shown buffer and what is drawn there.
++	void set_half_rate(bool half) { half_rate = half; }
++	// After vsync(): the shown picture is still the one from before, because its frame was left out.
++	bool shown_frame_left_out() const { return game_frame.left_out; }
  
  	// Manually tickle register state and perform any work associated with accessing said register.
  	void write_register(RegisterAddr addr, uint64_t payload);
-@@ -300,6 +342,7 @@ public:
+@@ -300,6 +374,7 @@ public:
  
  	FlushStats consume_flush_stats();
  	double get_accumulated_timestamps(TimestampType type) const;
@@ -2290,7 +2586,7 @@ index 9f05da8..13347ae 100644
  
  	void read_transfer_fifo(void *data, uint32_t num_128b_words);
  
-@@ -313,7 +356,14 @@ private:
+@@ -313,7 +388,14 @@ private:
  	void forget_in_render_pass_memoization();
  	void recycle_image_handle(Vulkan::ImageHandle image);
  	void flush_render_pass(FlushReason reason);
@@ -2305,7 +2601,7 @@ index 9f05da8..13347ae 100644
  
  	void mark_texture_state_dirty();
  	void mark_texture_state_dirty_with_flush();
-@@ -340,6 +390,143 @@ private:
+@@ -340,6 +422,158 @@ private:
  		uint32_t fifo_readback_128b_size = 0;
  	} transfer_state;
  
@@ -2436,6 +2732,21 @@ index 9f05da8..13347ae 100644
 +	uint64_t get_blocks_content_id(uint32_t first, uint32_t count) const;
 +	uint64_t palette_unknown[8] = {};
 +	GSSpriteHook sprite_hook = nullptr;
++	bool half_rate = false;
++	struct
++	{
++		bool copied = false;   // the frame went to the shown buffer: what comes next elsewhere is the next one
++		bool skip = false;     // this frame is not drawn
++		bool redrawn = false;  // something was drawn into the shown buffer since the last vsync
++		bool left_out = false;
++		uint32_t index = 0, vsyncs = 0;
++	} game_frame;
++	bool track_game_frame(uint32_t fbp, bool textured, uint32_t tbp); // false: do not draw
++	GameFrameListener *frame_listener = nullptr;
++	GameFrameInfo world_info = {};
++	bool world_pending = false; // drawn, not reported yet
++	muglm::ivec2 frame_jitter = muglm::ivec2(0);
++	void track_world(const muglm::ivec2 &lo, const muglm::ivec2 &hi, uint32_t zmin, bool reads_frame, bool two_d);
 +	std::atomic<bool> sprite_hook_world{false};
 +	std::atomic<float> soft_frame{0.0f};
 +	std::atomic<float> soft_picture{0.0f}; // the same for a picture of a whole screen (title)
@@ -2449,7 +2760,7 @@ index 9f05da8..13347ae 100644
  	void flush_pending_transfer(bool keep_alive);
  	void check_pending_transfer();
  	void init_transfer();
-@@ -362,6 +549,7 @@ private:
+@@ -362,6 +596,7 @@ private:
  		std::vector<TEX0Bits> tex0_infos;
  
  		bool tex_infos_has_super_samples = false;
@@ -2457,7 +2768,7 @@ index 9f05da8..13347ae 100644
  
  		uint32_t clut_instance = 0;
  		uint32_t latest_clut_instance = 0;
-@@ -386,6 +574,7 @@ private:
+@@ -386,6 +621,7 @@ private:
  			uint32_t clut_instance;
  			uint32_t csa_mask;
  			PaletteUploadDescriptor upload;
@@ -3375,7 +3686,7 @@ index dbe032d..7136211 100644
  			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
  			            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
-index d9acc50..a889433 100644
+index d9acc50..86c95ad 100644
 --- a/gs/gs_renderer.hpp
 +++ b/gs/gs_renderer.hpp
 @@ -4,6 +4,7 @@
@@ -3403,7 +3714,15 @@ index d9acc50..a889433 100644
  
  	// Cache management mostly on GPUs that need it.
  	void *begin_host_vram_access();
-@@ -339,6 +343,8 @@ private:
+@@ -321,6 +325,7 @@ public:
+ 	SuperSampling get_max_supported_super_sampling() const;
+ 
+ 	void set_field_aware_super_sampling(bool enable);
++	const Vulkan::Buffer &get_vram_buffer() const { return *buffers.gpu; }
+ 
+ private:
+ 	PageTracker &tracker;
+@@ -339,6 +344,8 @@ private:
  	std::thread timeline_thread;
  	uint64_t last_submitted_timeline = 0;
  	std::atomic<uint64_t> timeline_value;
@@ -3412,7 +3731,7 @@ index d9acc50..a889433 100644
  	std::condition_variable timeline_cond;
  	std::mutex timeline_lock;
  
-@@ -537,6 +543,15 @@ private:
+@@ -537,6 +544,15 @@ private:
  
  	// Slangmosh
  	Shaders<> shaders;
@@ -3428,7 +3747,7 @@ index d9acc50..a889433 100644
  	Vulkan::Program *blit_quad = nullptr;
  	Vulkan::Program *sample_quad[2] = {};
  	Vulkan::Program *weave_quad = nullptr;
-@@ -554,6 +569,13 @@ private:
+@@ -554,6 +570,13 @@ private:
  	// Small slab allocator basically.
  	std::vector<Vulkan::ImageHandle> recycled_image_pool[7][11][11];
  	std::vector<Vulkan::ImageHandle> super_sampled_recycled_image_pool[11][11];
@@ -3900,13 +4219,20 @@ index 2572b20..0c46a04 100644
  	this->ubershader[1][0] = device.request_program(spirv_bank + 69986, 90448, &layout);
  	layout.unserialize(reflection_bank + 3132, 348);
 diff --git a/sandbox/CMakeLists.txt b/sandbox/CMakeLists.txt
-index 9e1949c..75e3465 100644
+index 9e1949c..6a7de32 100644
 --- a/sandbox/CMakeLists.txt
 +++ b/sandbox/CMakeLists.txt
-@@ -6,3 +6,6 @@
+@@ -6,3 +6,13 @@
  add_granite_offline_tool(parallel-gs-sandbox gs_test.cpp)
  target_link_libraries(parallel-gs-sandbox PRIVATE parallel-gs parallel-gs-dump)
  
 +
 +add_granite_offline_tool(pgs-replay pgs_replay.cpp)
 +target_link_libraries(pgs-replay PRIVATE parallel-gs)
++# With the port's FSR (-DPGS_PORT_DIR=<ps2xRuntime>).
++if(PGS_PORT_DIR)
++    add_subdirectory(${PGS_PORT_DIR}/third_party/fidelityfx ${CMAKE_BINARY_DIR}/fidelityfx)
++    add_subdirectory(${PGS_PORT_DIR}/src/lib/gs/temporal ${CMAKE_BINARY_DIR}/gs_temporal)
++    target_link_libraries(pgs-replay PRIVATE gs_temporal)
++    target_compile_definitions(pgs-replay PRIVATE PGS_WITH_TEMPORAL=1)
++endif()

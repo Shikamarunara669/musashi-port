@@ -1,0 +1,39 @@
+#version 450
+// GS memory -> pictures: the frame without the HUD, and its depth (0 far, 1 near).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Vram { uint vram[]; };
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D outColor;
+layout(set = 0, binding = 2, r32f) writeonly uniform image2D outDepth;
+layout(push_constant) uniform P { ivec2 size; uint fbp, fbw, psm, zbp, zpsm; } p;
+// Word of a 32-bit (or 24-bit) pixel; `flip` is 0x18 for depth, whose blocks lie in another order.
+uint word(uvec2 at, uint page, uint flip)
+{
+    page += (at.y >> 5) * p.fbw + (at.x >> 6);
+    uvec2 b = (at & uvec2(63u, 31u)) >> 3;
+    uint block = ((b.x & 1u) | (b.y & 1u) << 1 | (b.x & 2u) << 1 | (b.y & 2u) << 2 | (b.x & 4u) << 2) ^ flip;
+    uint pixel = (at.x & 1u) | (at.y & 1u) << 1 | (at.x & 2u) << 1 | (at.x & 4u) << 1;
+    return (page * 2048u + block * 64u + ((at.y & 7u) >> 1) * 16u + pixel) & 0xfffffu;
+}
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size))) return;
+    uint c = vram[word(uvec2(at), p.fbp, 0u)]; // 24 and 32 bits lie the same way
+    imageStore(outColor, at, vec4(unpackUnorm4x8(c).rgb, 1.0));
+    uint z;
+    if (p.zpsm == 0x3Au || p.zpsm == 0x32u) // 16 bits, two orders of blocks; this game has 0x3A
+    {
+        uvec2 b = uvec2(at & 63) >> uvec2(4, 3);
+        uint block = p.zpsm == 0x3Au ? (b.y & 1u) | (b.x & 1u) << 1 | (b.y & 4u) | (b.y & 2u) << 2 | (b.x & 2u) << 3
+                                     : (b.y & 1u) | (b.x & 1u) << 1 | (b.y & 2u) << 1 | (b.x & 2u) << 2 | (b.y & 4u) << 2;
+        uint half_ = (at.x & 8) >> 3 | (at.x & 1) << 1 | (at.y & 1) << 2 | (at.x & 2) << 2 | (at.x & 4) << 2;
+        half_ += ((p.zbp + uint(at.y >> 6) * p.fbw + uint(at.x >> 6)) * 32u + (block ^ 0x18u)) * 128u + (uint(at.y & 7) >> 1) * 32u;
+        z = vram[(half_ >> 1) & 0xfffffu] >> ((half_ & 1u) * 16u) & 0xffffu;
+    }
+    else
+    {
+        z = vram[word(uvec2(at), p.zbp, 0x18u)];
+        if (p.zpsm == 0x31u) z &= 0xffffffu;
+    }
+    imageStore(outDepth, at, vec4(min(float(z) / 65536.0, 1.0)));
+}

@@ -32,6 +32,11 @@ std::atomic<bool> g_ps2xOverlayOpen{false};
 std::atomic<bool> g_ps2xOverlayPromptVisible{false};
 std::atomic<bool (*)(const uint8_t *)> g_ps2xOverlayAllowedFn{nullptr};
 std::atomic<int> g_ps2xPgsSuperSampling{1};
+std::atomic<int> g_ps2xPgsHalfRate{0};       // drawing: 0 every frame, 1 every second one, 2 by itself
+std::atomic<int> g_ps2xPgsUpscaler{0}, g_ps2xPgsUpscale{2}; // FSR 2, 3 or 4 on the graphics chip (gs_pgs_bridge.cpp); times 512x448
+std::atomic<bool> g_ps2xPgsNoFsr4{false};    // tried, does not run on this graphics chip
+std::atomic<int> g_ps2xPgsAmdFrames{0};      // AMD's generated frames: 0 no, 1 always, 2 while every second frame is left out
+std::atomic<bool> g_ps2xPgsHalfNow{false};  // every second one now (gs_pgs_bridge.cpp)
 std::atomic<bool> g_ps2xPgsHiResScanout{false};
 std::atomic<bool> g_ps2xPgsQuadScanout{false}; // 2048x1792: every sample of 16x is a pixel
 std::atomic<bool> g_ps2xPgsNewTextures{false};
@@ -92,10 +97,14 @@ namespace ps2xov
         int buttons = 0;      // button signs: 0 those of the connected controller, 1 PlayStation, 2 Xbox, 3 Nintendo
         bool blur = false;    // the game's own background blur
         bool newTex = true;   // the textures of the pack, if there is one
-        int filter = 2;       // 0 sharp (nearest), 1 smooth (bilinear), 2 FSR 1.0 (EASU upscale + RCAS sharpen)
+        int filter = 2;       // 0 sharp (nearest), 1 smooth (bilinear), 2 FSR 1.0 (EASU upscale + RCAS sharpen), 3 FSR 2, 4 FSR 3, 5 FSR 4 (from many pictures)
+        int fsrScale = 2;     // FSR 2 to 4: 2 or 3 times 512x448
         bool vsync = true;
         bool fps = false;
-        bool frameGen = false; // a generated picture between two of the game's (screens above 60 Hz)
+        // Generated pictures. 1: between two of the game's 60 (screens above 60 Hz). 3: only every second frame is drawn and
+        // the others are generated (weak graphics chips). 2: that, but only while the chip is too slow for all of them.
+        int frameGen = 2;
+        bool amdFrames = false; // by AMD FSR 3, with the game's real movement, instead of the runtime's own way
         uint32_t cheats = 0;  // bit i: cheat i of the game's list is on
         uint32_t mods = 0;    // bit i: mod i is on
         int language = 0;     // 0 English, 1 French, 2 German, 3 Spanish, 4 Italian (ps2x_language.cpp)
@@ -140,6 +149,27 @@ namespace ps2xov
         return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
     }
 
+    static const char *const kFilterNames[6] = {"sharp", "smooth", "fsr", "fsr2", "fsr3", "fsr4"};
+#ifdef _WIN32
+    static constexpr int kFilters = 6;
+#else
+    static constexpr int kFilters = 5; // AMD's library with FSR 4 is for Windows
+#endif
+    static int filterByName(const std::string &name)
+    {
+        for (int i = 0; i < 6; ++i)
+            if (name == kFilterNames[i])
+                return std::min(i, kFilters - 1);
+        return 2;
+    }
+    static void passFrames() // upscaling and frame generation, for the GS thread
+    {
+        g_ps2xPgsHalfRate.store(g_set.frameGen >= 2 ? (g_set.frameGen == 3 ? 1 : 2) : 0);
+        g_ps2xPgsUpscaler.store(g_set.filter >= 3 ? g_set.filter - 1 : 0);
+        g_ps2xPgsUpscale.store(g_set.fsrScale);
+        g_ps2xPgsAmdFrames.store(!g_set.amdFrames || g_set.frameGen == 0 ? 0 : g_set.frameGen == 1 ? 1 : 2);
+    }
+
     static int realInternal(int requested, int ssaa);
     static void load(const std::string &dir)
     {
@@ -166,10 +196,12 @@ namespace ps2xov
                     else if (k == "button_icons") g_set.buttons = buttonsByName(v);
                     else if (k == "background_blur") g_set.blur = (v == "original");
                     else if (k == "textures") g_set.newTex = (v != "original");
-                    else if (k == "filter") g_set.filter = (v == "sharp") ? 0 : (v == "smooth") ? 1 : 2;
+                    else if (k == "filter") g_set.filter = filterByName(v);
+                    else if (k == "fsr_scale") g_set.fsrScale = n >= 3 ? 3 : 2;
+                    else if (k == "frame_generator") g_set.amdFrames = v == "fsr3";
                     else if (k == "vsync") g_set.vsync = (n != 0);
                     else if (k == "fps_counter") g_set.fps = (n != 0);
-                    else if (k == "frame_generation") g_set.frameGen = (n != 0);
+                    else if (k == "frame_generation") g_set.frameGen = std::max(0, std::min(3, static_cast<int>(n)));
                     else if (k == "mods") g_set.mods = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 16));
                     else if (k == "language") g_set.language = languageByCode(v);
                     else if (k == "cheats") g_set.cheats = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 16));
@@ -192,6 +224,7 @@ namespace ps2xov
                 g_ps2xLanguage.store(g_set.language);
             }
             g_ps2xPgsSuperSampling.store(g_set.ssaa);
+            passFrames();
             g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
         g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4); });
     }
@@ -222,10 +255,12 @@ namespace ps2xov
             std::fprintf(f, "button_icons = %s\n", kButtonNames[g_set.buttons]);
             std::fprintf(f, "background_blur = %s\n", g_set.blur ? "original" : "off");
             std::fprintf(f, "textures = %s\n", g_set.newTex ? "new" : "original");
-            std::fprintf(f, "filter = %s\n", g_set.filter == 0 ? "sharp" : g_set.filter == 1 ? "smooth" : "fsr");
+            std::fprintf(f, "filter = %s\n", kFilterNames[g_set.filter]);
+            std::fprintf(f, "fsr_scale = %d\n", g_set.fsrScale);
             std::fprintf(f, "vsync = %d\n", g_set.vsync ? 1 : 0);
             std::fprintf(f, "fps_counter = %d\n", g_set.fps ? 1 : 0);
-            std::fprintf(f, "frame_generation = %d\n", g_set.frameGen ? 1 : 0);
+            std::fprintf(f, "frame_generation = %d\n", g_set.frameGen);
+            std::fprintf(f, "frame_generator = %s\n", g_set.amdFrames ? "fsr3" : "own");
             std::fprintf(f, "cheats = %x\n", g_set.cheats);
             std::fprintf(f, "mods = %x\n", g_set.mods);
             std::fprintf(f, "language = %s\n", kLanguageCodes[g_set.language]);
@@ -704,7 +739,7 @@ void main()
         I_ASPECT,
         I_HUD, I_BUTTONS, I_TEX, I_BLUR,
         I_VSYNC,
-        I_FGEN,
+        I_FGEN, I_FGKIND,
         I_FPS,
         I_APPLY,  // button row: Apply | Back
         I_BACK,
@@ -863,7 +898,7 @@ void main()
     static bool sameSettings(const Settings &a, const Settings &b)
     {
         return a.winMode == b.winMode && a.resW == b.resW && a.resH == b.resH && a.internalRes == b.internalRes &&
-               a.ssaa == b.ssaa && a.aspect == b.aspect && a.hud == b.hud && a.buttons == b.buttons && a.newTex == b.newTex && a.blur == b.blur && a.filter == b.filter && a.vsync == b.vsync && a.frameGen == b.frameGen && a.fps == b.fps;
+               a.ssaa == b.ssaa && a.aspect == b.aspect && a.hud == b.hud && a.buttons == b.buttons && a.newTex == b.newTex && a.blur == b.blur && a.filter == b.filter && a.vsync == b.vsync && a.frameGen == b.frameGen && a.amdFrames == b.amdFrames && a.fsrScale == b.fsrScale && a.fps == b.fps;
     }
 
     static void openMenu()
@@ -892,6 +927,7 @@ void main()
     static void passOn() // the settings other parts of the runtime read
     {
         g_ps2xPgsSuperSampling.store(g_set.ssaa);
+        passFrames();
         g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
         g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4);
         g_ps2xPgsNewTextures.store(g_set.newTex);
@@ -941,6 +977,11 @@ void main()
             }
             break;
         case I_INTERNAL:
+            if (p.filter >= 3)
+            {
+                p.fsrScale = dir > 0 ? 3 : 2;
+                break;
+            }
             if (p.ssaa == 0) // automatic: chosen while playing
                 break;
             p.internalRes = dir > 0 ? std::min(p.internalRes * 2, maxSS >= 16 ? 4 : 2) : std::max(1, p.internalRes / 2);
@@ -952,6 +993,8 @@ void main()
             break;
         case I_SSAA:
         {
+            if (p.filter >= 3) // done by FSR
+                break;
             static const int kRates[] = {0, 1, 2, 4, 8, 16};
             int i = 0;
             while (i < 5 && kRates[i] != p.ssaa)
@@ -967,7 +1010,7 @@ void main()
             break;
         }
         case I_FILTER:
-            p.filter = (p.filter + dir + 3) % 3;
+            p.filter = (p.filter + dir + kFilters) % kFilters;
             break;
         case I_ASPECT:
         {
@@ -999,7 +1042,11 @@ void main()
             p.vsync = !p.vsync;
             break;
         case I_FGEN:
-            p.frameGen = !p.frameGen;
+            p.frameGen = (p.frameGen + dir + 4) % 4;
+            break;
+        case I_FGKIND:
+            if (p.frameGen != 0)
+                p.amdFrames = !p.amdFrames;
             break;
         case I_FPS:
             p.fps = !p.fps;
@@ -1124,7 +1171,9 @@ void main()
         {
             label = "Internal resolution";
             static char ib[64];
-            if (p.ssaa == 0)
+            if (p.filter >= 3)
+                std::snprintf(ib, sizeof(ib), "FSR  (%d x %d)", 512 * p.fsrScale, 448 * p.fsrScale);
+            else if (p.ssaa == 0)
             {
                 std::snprintf(ib, sizeof(ib), "Auto  (up to %s)", g_ps2xPgsStrong.load() ? "2048 x 1792" : "1024 x 896");
                 enabled = false;
@@ -1132,11 +1181,16 @@ void main()
             else
                 std::snprintf(ib, sizeof(ib), "%dx  (%d x %d)", realP, 512 * realP, 448 * realP);
             value = ib;
-            changed = p.internalRes != s.internalRes;
+            changed = p.internalRes != s.internalRes || p.fsrScale != s.fsrScale;
             break;
         }
-        case I_SSAA: label = "Anti-aliasing"; value = ssaaName(p.ssaa); changed = p.ssaa != s.ssaa; break;
-        case I_FILTER: label = "Upscaling"; value = p.filter == 0 ? "Sharp pixels" : p.filter == 1 ? "Smooth" : "FSR 1.0"; changed = p.filter != s.filter; break;
+        case I_SSAA:
+            label = "Anti-aliasing";
+            if (p.filter >= 3) { value = p.filter == 3 ? "FSR 2" : p.filter == 4 ? "FSR 3" : "FSR 4"; enabled = false; }
+            else value = ssaaName(p.ssaa);
+            changed = p.ssaa != s.ssaa;
+            break;
+        case I_FILTER: label = "Upscaling"; value = p.filter == 0 ? "Sharp pixels" : p.filter == 1 ? "Smooth" : p.filter == 2 ? "FSR 1" : p.filter == 3 ? "FSR 2" : p.filter == 4 ? "FSR 3" : "FSR 4"; changed = p.filter != s.filter; break;
         case I_ASPECT: label = "Aspect ratio"; value = p.aspect == 1 ? "16:9 Stretched" : p.aspect == 2 ? "Fill window" : p.aspect == 3 ? "16:9 Wide" : p.aspect == 4 ? "16:10 Wide" : "4:3 Original"; changed = p.aspect != s.aspect; break;
         case I_HUD:
             label = "HUD size";
@@ -1161,7 +1215,13 @@ void main()
             break;
         case I_BLUR: label = "Background blur"; value = p.blur ? "Original" : "Off"; changed = p.blur != s.blur; break;
         case I_VSYNC: label = "V-Sync"; value = p.vsync ? "On" : "Off"; changed = p.vsync != s.vsync; break;
-        case I_FGEN: label = "Frame generation"; value = p.frameGen ? "On  (120 fps)" : "Off"; changed = p.frameGen != s.frameGen; break;
+        case I_FGEN: label = "Frame generation"; value = p.frameGen == 1 ? "60 to 120 fps" : p.frameGen == 2 ? "When too slow" : p.frameGen == 3 ? "30 to 60 fps" : "Off"; changed = p.frameGen != s.frameGen; break;
+        case I_FGKIND:
+            label = "Frame generator";
+            if (p.frameGen == 0) { value = "Off"; enabled = false; }
+            else value = p.amdFrames ? "AMD FSR 3" : "Built-in";
+            changed = p.amdFrames != s.amdFrames;
+            break;
         case I_FPS: label = "FPS counter"; value = p.fps ? "On" : "Off"; changed = p.fps != s.fps; break;
         }
         return line;
@@ -1174,16 +1234,17 @@ void main()
         {
         case I_MODE: hint = "Window, fullscreen or borderless"; break;
         case I_RES: hint = p.winMode == 1 ? "Screen mode used in fullscreen" : "Window size"; break;
-        case I_INTERNAL: hint = p.ssaa == 0 ? "The highest that keeps 60 fps" : p.internalRes == 4 ? "Four times the width and height: the sharpest" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
-        case I_SSAA: hint = p.ssaa == 0 ? "The best that keeps 60 fps in each place" : p.ssaa > 1 ? "Smoother edges; each step costs GPU time" : "No anti-aliasing (fastest)"; break;
-        case I_FILTER: hint = p.filter == 2 ? "AMD FSR 1.0: edge-aware upscale + sharpening" : p.filter == 1 ? "Bilinear blending" : "Crisp pixels, no blending"; break;
+        case I_INTERNAL: hint = p.filter >= 3 ? "The game is drawn at 512 x 448, FSR makes the rest" : p.ssaa == 0 ? "The highest that keeps 60 fps" : p.internalRes == 4 ? "Four times the width and height: the sharpest" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
+        case I_SSAA: hint = p.filter >= 3 ? "FSR smooths the edges itself" : p.ssaa == 0 ? "The best that keeps 60 fps in each place" : p.ssaa > 1 ? "Smoother edges; each step costs GPU time" : "No anti-aliasing (fastest)"; break;
+        case I_FILTER: hint = p.filter == 5 ? (g_ps2xPgsNoFsr4.load() ? "Your graphics card cannot do FSR 4: FSR 3 is used" : "AMD FSR 4: the best picture; Radeon RX 6000 and newer") : p.filter == 4 ? "AMD FSR 3.1: many small pictures make a sharp one; for slower devices" : p.filter == 3 ? "AMD FSR 2.3: lighter than FSR 3" : p.filter == 2 ? "AMD FSR 1.0: edge-aware upscale + sharpening" : p.filter == 1 ? "Bilinear blending" : "Crisp pixels, no blending"; break;
         case I_ASPECT: hint = p.aspect == 4 ? "For 16:10 screens like MacBooks: more at the sides, nothing stretched" : p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
         case I_HUD: hint = "Health dials and radar"; break;
         case I_BUTTONS: hint = p.buttons == 0 ? "Those of the controller you use" : "Shown in the game's texts and menus"; break;
         case I_TEX: hint = g_ps2xPgsTexturePack.empty() ? "The texture pack is not there" : p.newTex ? "Repainted in four times the size" : "The PS2's own textures"; break;
         case I_BLUR: hint = "Off: no ghost images"; break;
         case I_VSYNC: hint = "On avoids tearing"; break;
-        case I_FGEN: hint = ps2xfg::screenFast() ? "Smoother; controls half a frame later" : ps2xfg::possible() ? "This screen is too slow to show them all" : "No effect on this 60 Hz screen"; break;
+        case I_FGEN: hint = p.frameGen == 0 ? "Only the pictures the game draws" : p.frameGen >= 2 ? "Half the work for the graphics chip" : ps2xfg::screenFast() ? "Smoother; controls half a frame later" : ps2xfg::possible() ? "This screen is too slow to show them all" : "No effect on this 60 Hz screen"; break;
+        case I_FGKIND: hint = p.frameGen == 0 ? "Frame generation is off" : p.amdFrames ? "Knows how everything in the game moves" : "Compares the finished pictures"; break;
         case I_FPS: hint = "Frame rates: game, generated, display"; break;
         default: break;
         }
@@ -1430,7 +1491,7 @@ void main()
         ensureFonts(static_cast<int>(u * 1.1f));
         loadSkin();
         char buf[96];
-        if (g_set.frameGen)
+        if (g_set.frameGen == 1 || g_ps2xPgsHalfNow.load(std::memory_order_relaxed))
             std::snprintf(buf, sizeof(buf), "Game %.0f   Generated %.0f   Display %.0f", gameFps, madeFps, shownFps);
         else
             std::snprintf(buf, sizeof(buf), "Game %.0f   Display %.0f", gameFps, shownFps);
@@ -1614,7 +1675,7 @@ void main()
         if (g_set.filter == 1 && !shrinks)
             return nullptr;
         const float area = static_cast<float>(ow) * static_cast<float>(oh);
-        if (g_set.filter == 2 && area > kMaxScalerPixels)
+        if (g_set.filter >= 2 && area > kMaxScalerPixels)
         {
             const float k = std::sqrt(kMaxScalerPixels / area);
             ow = static_cast<int>(static_cast<float>(ow) * k);
@@ -1653,7 +1714,7 @@ void main()
             SetShaderValue(g_fsr.easu, g_fsr.easuInSize, inSize, SHADER_UNIFORM_VEC2);
             pass(tex, false, g_fsr.rt, &g_fsr.easu);
         }
-        if (g_set.filter != 2)
+        if (g_set.filter < 2)
             return &g_fsr.rt.texture;
         const float sharp = 0.87f; // RCAS sharpness exp2(-0.2 stops)
         SetShaderValue(g_fsr.rcas, g_fsr.rcasSharp, &sharp, SHADER_UNIFORM_FLOAT);
@@ -1887,10 +1948,12 @@ void main()
                 else if (key == "internal_resolution") p.internalRes = n >= 4 ? 4 : std::max(1, std::min(2, n));
                 else if (key == "ssaa") p.ssaa = val == "auto" ? 0 : n;
                 else if (key == "aspect") p.aspect = val == "16:9" ? 1 : val == "fill" ? 2 : val == "wide" ? 3 : val == "wide16:10" ? 4 : 0;
-                else if (key == "filter") p.filter = val == "sharp" ? 0 : val == "smooth" ? 1 : 2;
+                else if (key == "filter") p.filter = filterByName(val);
+                else if (key == "fsr_scale") p.fsrScale = n >= 3 ? 3 : 2;
+                else if (key == "frame_generator") p.amdFrames = val == "fsr3";
                 else if (key == "vsync") p.vsync = n != 0;
                 else if (key == "hud_size") p.hud = n;
-                else if (key == "frame_generation") p.frameGen = n != 0;
+                else if (key == "frame_generation") p.frameGen = std::max(0, std::min(3, static_cast<int>(n)));
                 else if (key == "button_icons") p.buttons = buttonsByName(val);
                 else if (key == "textures") p.newTex = val != "original";
                 else if (key == "mods") p.mods = static_cast<uint32_t>(std::strtoul(v, nullptr, 16));

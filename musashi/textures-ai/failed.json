@@ -138,5 +138,50 @@
   "no": 995,
   "why": "plain pale wall: too many cracks (half strength now)",
   "state": "half"
+ },
+ "f1bb2582cef3af3b": {
+  "no": 1023,
+  "why": "braided wood band (third size): turned into square blocks",
+  "state": "present version"
+ },
+ "e4ab6999e96b7670": {
+  "no": 1034,
+  "why": "hanging leaves: square patches",
+  "state": "present version"
+ },
+ "a2d67b0dc9bd61cf": {
+  "no": 1035,
+  "why": "lamp glow and basket: basket weave became blocks",
+  "state": "present version"
+ },
+ "63428b68ac00b8be": {
+  "no": 1026,
+  "why": "carved wooden shapes: ragged stepped edges",
+  "state": "present version"
+ },
+ "5d273ef8d90da0ee": {
+  "no": 1042,
+  "why": "carved wooden spiral and shapes: ragged, spiral broken up",
+  "state": "present version"
+ },
+ "ef92c305e289bb44": {
+  "no": 1045,
+  "why": "carved wooden shapes: ragged stepped edges",
+  "state": "present version"
+ },
+ "773ec633c3208677": {
+  "no": 1057,
+  "why": "night sky with moon: rings around the moon",
+  "state": "present version"
+ },
+ "dfb90cc2c6e8d999": {
+  "no": 1235,
+  "why": "glass panes: a shard drawn into the reflection",
+  "state": "present version"
+ },
+ "dd1a1a72b5f72186": {
+  "no": 1246,
+  "why": "green floor tiles: bright tile borders lost",
+  "state": "present version"
  }
 }

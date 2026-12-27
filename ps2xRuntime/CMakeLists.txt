@@ -453,14 +453,23 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
+# The program without any of the game's code: launcher, setup and runtime. The code comes from a library the program makes
+# on the player's computer from the player's disc (gamelib/, musashi/tools/make_game.py).
+option(PS2X_GAME_LIBRARY "Take the translated game from a library at run time" OFF)
+if(PS2X_GAME_LIBRARY)
+    set(RUNNER_SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/ps2x_game_host.cpp")
+    set_source_files_properties(src/lib/ps2x_game_host.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON SKIP_UNITY_BUILD_INCLUSION ON)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_GAME_LIBRARY=1)
+else()
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
 )
+endif()
 
 set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 
-if(EXISTS "${RUNNER_MAIN_CPP}")
+if(EXISTS "${RUNNER_MAIN_CPP}" AND NOT PS2X_GAME_LIBRARY)
     list(APPEND RUNNER_SRC_FILES "${RUNNER_MAIN_CPP}")
 elseif(EXISTS "${ROOT_MAIN_CPP}")
     list(APPEND RUNNER_SRC_FILES "${ROOT_MAIN_CPP}")
@@ -494,7 +503,7 @@ if(PS2X_ENABLE_RUNNER_PCH)
     foreach(PS2X_RUNNER_GENERATED_HEADER IN ITEMS
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_functions.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_stubs.h")
-        if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}")
+        if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}" AND NOT PS2X_GAME_LIBRARY)
             list(APPEND PS2X_RUNNER_PCH_HEADERS "${PS2X_RUNNER_GENERATED_HEADER}")
         endif()
     endforeach()
@@ -561,7 +570,7 @@ target_link_libraries(ps2EntryRunner
 # Recompiled code modules (DLLs) of a game, one source each (Musashi: console/tools/dll_build.py). A library of their own:
 # adding files to src/runner would reshuffle its unity batches and rebuild the whole game.
 file(GLOB PS2X_DLL_SRC_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/dlls/*.cpp")
-if(PS2X_DLL_SRC_FILES)
+if(PS2X_DLL_SRC_FILES AND NOT PS2X_GAME_LIBRARY)
     add_library(ps2x_game_dlls STATIC ${PS2X_DLL_SRC_FILES})
     target_link_libraries(ps2x_game_dlls PRIVATE ps2_runtime)
     target_link_libraries(ps2EntryRunner PRIVATE ps2x_game_dlls)

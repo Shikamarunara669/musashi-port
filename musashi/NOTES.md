@@ -807,3 +807,11 @@ French, German, Spanish, Italian from the player's own European disc (SLES-53521
 - Speech bubbles have garbage z: the start of the 2D part is recognised by their fill picture (`fillImage`). Tile seams (see-through rows in letters) came from the 0.5 texel inset in ubershader_pgs.comp.
 - Granite named VK_SHADER_STAGE_ALL for its bindless sets: lavapipe writes one slot per stage bit, past its own memory (random crashes and hangs). Now graphics + compute, in `granite.patch`.
 - Checked on the PC: 160 places at 60 fps (first 80 FSR 3 + generated frames, last 80 FSR 4). Not run yet on Mac, Android, Steam Deck or an Nvidia card. DLSS waits for an RTX card to test on.
+
+## Launcher without game code (28 Dec 2026)
+- `-DPS2X_GAME_LIBRARY=ON`: ps2EntryRunner without src/runner and src/dlls. `src/lib/ps2x_game_host.cpp` opens `game/musashi_game_<n>.dll|so|dylib` and copies its function table; interface `gamelib/game_api.h`, C functions only, because the library is built by Zig's clang (Windows: mingw ABI) and the program by clang-cl. Raise `kBuild` in ps2x_builder.inl when R5900Context, VU1State or the API change.
+- `musashi/tools/make_game.py`: from_disc.py, then about 80 pieces of 2.5 MB plus one per module, compiled with `zig c++`. RX 7900 XT PC: compiling 5.5 min on all threads. Same speed in the game (60 fps, tour).
+- `musashi/tools/from_disc.py`: disc image to all generated code, identical to the code of the tested builds (44,989 functions, 24 modules, 3 vector programs). `musashi/config/functions.csv.gz` is the address map. ps2_recomp writes one file (PS2X_RECOMP_PACK) because virus scanners slow down 45,000 small ones (disc to code on Windows: 10 min before, 2.5 min now).
+- `ps2xRuntime/launcher/menu` is drawn by `musashi/tools/launcher_art.py`; nothing comes from the game. `pack_launcher.sh` stops when it finds anything of the game.
+- HD textures: `ps2x_textures.inl` takes a stored .zip or new.pak from the player's computer. Nothing is downloaded.
+- Tests: `Launcher test.bat` logic: `Musashi.exe --setup` with PS2X_LIVE_SNAP, `dropreq`, `uireq`, `texreq`.

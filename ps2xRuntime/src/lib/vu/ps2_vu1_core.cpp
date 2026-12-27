@@ -2468,7 +2468,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 
 // ---- generated VU1 programs (musashi/tools/vu1gen.py). They come from the game, so they are not in the
 // repository; without them the VU interpreter runs instead.
-#if __has_include("vu1c_b28250a155671b4f.inc") && __has_include("vu1c_e2b76fbd360e40ff.inc")
+#if defined(PS2X_GAME_LIBRARY)
+VuCompiledFn ps2xGameVu(uint64_t hash, int unit); // src/lib/ps2x_game_host.cpp: they are in the game library
+#elif __has_include("vu1c_b28250a155671b4f.inc") && __has_include("vu1c_e2b76fbd360e40ff.inc")
 #define PS2X_HAVE_VU1C 1
 #include "vu1c_b28250a155671b4f.inc"
 #include "vu1c_e2b76fbd360e40ff.inc"
@@ -2476,6 +2478,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 static VuCompiledFn vu1CompiledLookup(uint64_t hash)
 {
     (void)hash;
+#ifdef PS2X_GAME_LIBRARY
+    return ps2xGameVu(hash, 1);
+#endif
 #ifdef PS2X_HAVE_VU1C
     if (hash == 0xb28250a155671b4full)
         return &vu1c_b28250a155671b4f::run;
@@ -2486,7 +2491,7 @@ static VuCompiledFn vu1CompiledLookup(uint64_t hash)
 }
 
 // ---- generated VU0 programs (tools/vu1gen.py --vu0)
-#if __has_include("vu0c_registry.inc")
+#if !defined(PS2X_GAME_LIBRARY) && __has_include("vu0c_registry.inc")
 #include "vu0c_registry.inc" // includes the vu0c_*.inc files and defines VU0_COMPILED_TABLE
 #endif
 #ifndef VU0_COMPILED_TABLE
@@ -2495,6 +2500,9 @@ static VuCompiledFn vu1CompiledLookup(uint64_t hash)
 static VuCompiledFn vu0CompiledLookup(uint64_t hash)
 {
     (void)hash;
+#ifdef PS2X_GAME_LIBRARY
+    return ps2xGameVu(hash, 0);
+#endif
     VU0_COMPILED_TABLE
     return nullptr;
 }

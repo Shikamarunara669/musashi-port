@@ -171,6 +171,10 @@ bool ps2xWindowsLaunch(int argc); // ps2x_windows_launch.cpp
 
 #if !defined(PLATFORM_VITA)
 int ps2xLauncher(const char *name); // ps2_runtime.cpp
+#if defined(PS2X_GAME_LIBRARY)
+std::string ps2xLoadGame(const std::filesystem::path &file); // src/lib/ps2x_game_host.cpp
+std::filesystem::path ps2xGameFile(const std::filesystem::path &dir); // ps2_runtime.cpp
+#endif
 bool ps2xSetup(const std::filesystem::path &dir);
 bool ps2xSetupReady(const std::filesystem::path &dir, std::filesystem::path &image);
 #if !defined(_WIN32)
@@ -360,6 +364,14 @@ int main(int argc, char *argv[])
         {
             windowTitle += elfName;
         }
+
+#if defined(PS2X_GAME_LIBRARY)
+        if (const std::string bad = ps2xLoadGame(ps2xGameFile(std::filesystem::absolute(pathObj).parent_path().parent_path())); !bad.empty())
+        {
+            std::cerr << "[main] " << bad << std::endl;
+            return 1;
+        }
+#endif
 
         PS2Runtime runtime;
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)

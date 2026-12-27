@@ -1,0 +1,4 @@
+paraLLEl-GS and Granite (Hans-Kristian Arntzen), LGPLv3+ / MIT: https://github.com/Arntzen-Software/parallel-gs, with the changes in ps2xRuntime/patches/parallel-gs of the source.
+raylib, zlib licence: https://www.raylib.com . Dear ImGui, MIT. sse2neon, MIT. FFmpeg, LGPL 2.1+: https://ffmpeg.org (only its MPEG-2 decoder is used).
+Python, PSF licence: https://www.python.org . Mods by GAME-BOZZA, MIT: https://github.com/gn754061-design/musashi-samurai-legend-arabic
+Full source of this program, GPL: https://github.com/Shikamarunara669/musashi-port

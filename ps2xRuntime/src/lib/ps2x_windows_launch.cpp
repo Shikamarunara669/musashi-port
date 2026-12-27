@@ -12,6 +12,8 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <atomic>
+#include <functional>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -32,16 +34,16 @@ namespace fs = std::filesystem;
 bool ps2xSetupReady(const fs::path &dir, fs::path &image); // ps2_runtime.cpp
 
 // For the setup: the usual "open file" window, and where a disc image may lie.
-bool ps2xPickDiscImage(void *window, fs::path &out)
+bool ps2xPickDiscImage(void *window, fs::path &out, bool textures)
 {
     std::wstring name(32768, L'\0');
     OPENFILENAMEW o{};
     o.lStructSize = sizeof(o);
     o.hwndOwner = static_cast<HWND>(window);
-    o.lpstrFilter = L"Disc image (*.iso)\0*.iso\0All files\0*.*\0";
+    o.lpstrFilter = textures ? L"Texture pack (*.zip;*.pak)\0*.zip;*.pak\0All files\0*.*\0" : L"Disc image (*.iso)\0*.iso\0All files\0*.*\0";
     o.lpstrFile = name.data();
     o.nMaxFile = static_cast<DWORD>(name.size());
-    o.lpstrTitle = L"Musashi: Samurai Legend - choose your disc image";
+    o.lpstrTitle = textures ? L"HD textures - choose the texture pack" : L"Musashi: Samurai Legend - choose your disc image";
     o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_EXPLORER;
     if (!GetOpenFileNameW(&o))
         return false;
@@ -68,6 +70,69 @@ std::vector<fs::path> ps2xSearchRoots()
             roots.emplace_back(root);
     }
     return roots;
+}
+
+// Runs a program without a window and hands over what it prints, line by line. It and everything it started end together
+// when "stop" becomes true. Returns its exit code, -1: could not be started.
+int ps2xRunTool(const std::vector<fs::path> &args, const std::atomic<bool> &stop, const std::function<void(const std::string &)> &line)
+{
+    std::wstring cmd;
+    for (const fs::path &a : args)
+        cmd += (cmd.empty() ? L"\"" : L" \"") + a.wstring() + L"\"";
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE in = nullptr, out = nullptr;
+    if (!CreatePipe(&in, &out, &sa, 0))
+        return -1;
+    SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0);
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+    limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE; // also when this program ends
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = out;
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(args[0].c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
+    CloseHandle(out);
+    if (!ok)
+    {
+        CloseHandle(in);
+        CloseHandle(job);
+        return -1;
+    }
+    AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    std::string rest;
+    char buf[4096];
+    for (;;)
+    {
+        if (stop.load())
+            TerminateJobObject(job, 1);
+        DWORD there = 0, n = 0;
+        if (!PeekNamedPipe(in, nullptr, 0, nullptr, &there, nullptr))
+            break;
+        if (there == 0)
+        {
+            Sleep(30);
+            continue;
+        }
+        if (!ReadFile(in, buf, sizeof(buf), &n, nullptr) || n == 0)
+            break;
+        rest.append(buf, n);
+        for (size_t at; (at = rest.find('\n')) != std::string::npos; rest.erase(0, at + 1))
+            line(rest.substr(0, at > 0 && rest[at - 1] == '\r' ? at - 1 : at));
+    }
+    if (!rest.empty())
+        line(rest);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(in);
+    CloseHandle(job);
+    return static_cast<int>(code);
 }
 
 static void setDefault(const wchar_t *name, const std::wstring &value)

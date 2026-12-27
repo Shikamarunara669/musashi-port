@@ -33,7 +33,7 @@ FLAGS="-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_CO
 { cmake -S . -B "$OUT/recomp" $FLAGS -DPS2X_BUILD_RUNTIME=OFF && ninja -C "$OUT/recomp" ps2_recomp; } >> "$LOG" 2>&1 || stop "The recompiler did not build."
 echo "2/5 Your disc is turned into code (about 5 minutes)"
 if [ ! -f "$OUT/.disc_done" ]; then
-  python3 musashi/tools/from_disc.py "$ISO" --recomp "$OUT/recomp/ps2xRecomp/ps2_recomp" 2>&1 | tee -a "$LOG" | sed 's/^/      /'; [ "${PIPESTATUS[0]}" = 0 ] || stop "The disc could not be converted."
+  python3 musashi/tools/from_disc.py "$ISO" --recomp "$OUT/recomp/ps2xRecomp/ps2_recomp" 2>&1 | tee -a "$LOG"; [ "${PIPESTATUS[0]}" = 0 ] || stop "The disc could not be converted."
   touch "$OUT/.disc_done"
 fi
 echo "3/5 Renderer (paraLLEl-GS)"

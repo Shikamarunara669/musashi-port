@@ -4,6 +4,7 @@
 #include "ps2recomp/elf_parser.h"
 #include "ps2recomp/r5900_decoder.h"
 #include "ps2_runtime_calls.h"
+#include <cstdlib>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -2388,6 +2389,23 @@ namespace ps2recomp
 
     bool PS2Recompiler::writeToFile(const std::string &path, const std::string &content)
     {
+        // PS2X_RECOMP_PACK=<file>: the functions go into one file instead of tens of thousands (virus scanners look at every
+        // new file on Windows): "#file <name> <bytes>\n" and the text, one after the other. PS2X_RECOMP_FROM=<hex address>
+        // leaves out the functions below it.
+        static const char *const packPath = std::getenv("PS2X_RECOMP_PACK");
+        const size_t slash = path.find_last_of("/\\"), at = path.rfind("_0x");
+        if (packPath && at != std::string::npos && (slash == std::string::npos || at > slash) && path.size() > 4 && path.compare(path.size() - 4, 4, ".cpp") == 0)
+        {
+            static const char *const from = std::getenv("PS2X_RECOMP_FROM");
+            static const unsigned long first = from ? std::strtoul(from, nullptr, 16) : 0ul;
+            if (std::strtoul(path.c_str() + at + 3, nullptr, 16) < first)
+                return true;
+            static std::ofstream pack(packPath, std::ios::binary | std::ios::trunc);
+            pack << "#file " << path.substr(slash == std::string::npos ? 0 : slash + 1) << ' ' << content.size() << '\n' << content;
+            if (!pack)
+                m_reporter.error("file", std::string("Failed to write ") + packPath);
+            return static_cast<bool>(pack);
+        }
         std::ofstream file(path);
         if (!file)
         {

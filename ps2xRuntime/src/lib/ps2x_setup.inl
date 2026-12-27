@@ -20,8 +20,12 @@ bool ps2xAndroidStorageAllowed();
 void ps2xAndroidAskStorage();
 #endif
 #if defined(_WIN32)
-bool ps2xPickDiscImage(void *window, std::filesystem::path &out);  // ps2x_windows_launch.cpp
+bool ps2xPickDiscImage(void *window, std::filesystem::path &out, bool textures);  // ps2x_windows_launch.cpp
 std::vector<std::filesystem::path> ps2xSearchRoots();
+#endif
+
+#if defined(PS2X_GAME_LIBRARY)
+#include "ps2x_builder.inl" // makes the game library on the player's computer
 #endif
 
 namespace ps2xsetup
@@ -232,6 +236,10 @@ namespace ps2xsetup
         for (const NeededFile &f : kFiles)
             if (fs::file_size(dir / "disc" / f.name, ec) != f.size || ec)
                 return false;
+#if defined(PS2X_GAME_LIBRARY)
+        if (!fs::is_regular_file(ps2xbuild::gameFile(dir), ec))
+            return false;
+#endif
         return !image.empty();
     }
 
@@ -295,7 +303,13 @@ namespace ps2xsetup
             small += f.size;
         w.at.store(0);
         w.size.store(size);
-        w.all.store(size + small * 8u); // small files cost more than their size
+        const uint64_t disc = size + small * 8u; // small files cost more than their size
+#if defined(PS2X_GAME_LIBRARY)
+        const uint64_t all = fs::is_regular_file(ps2xbuild::gameFile(dir), ec) ? disc : disc * 14u; // building takes by far the longest
+#else
+        const uint64_t all = disc;
+#endif
+        w.all.store(all);
         w.stage.store(0);
 
         // The image: already here, a second name for it (same drive: no space, no time), or a copy.
@@ -390,6 +404,22 @@ namespace ps2xsetup
                 return w.fail("The disc image could not be put in place.");
             undo.p.clear();
         }
+#if defined(PS2X_GAME_LIBRARY)
+        if (all != disc)
+        {
+            w.stage.store(3);
+            const std::string bad = ps2xbuild::build(to, dir, w.stop, [&](double part, const std::string &what)
+            {
+                w.at.store(disc + static_cast<uint64_t>(static_cast<double>(all - disc) * part));
+                std::lock_guard<std::mutex> l(w.lock);
+                w.detail = what;
+            });
+            if (w.stop.load())
+                return;
+            if (!bad.empty())
+                return w.fail(bad);
+        }
+#endif
         fs::path image;
         if (!ready(dir, image))
             return w.fail("Something is still missing. Please try again.");
@@ -459,19 +489,21 @@ namespace ps2xsetup
 #endif
     }
 
-    static bool pick(fs::path &out)
+    static bool pick(fs::path &out, bool textures = false)
     {
 #if defined(_WIN32)
-        return ps2xPickDiscImage(GetWindowHandle(), out);
+        return ps2xPickDiscImage(GetWindowHandle(), out, textures);
 #elif defined(__ANDROID__)
-        (void)out; // the search finds it, once it may look
+        (void)out, (void)textures; // the search finds it, once it may look
         ps2xAndroidAskStorage();
         return false;
 #else
 #if defined(__APPLE__)
-        FILE *f = popen("osascript -e 'POSIX path of (choose file with prompt \"Musashi: Samurai Legend, disc image (.iso)\")' 2>/dev/null", "r");
+        FILE *f = popen(textures ? "osascript -e 'POSIX path of (choose file with prompt \"HD textures (.zip or new.pak)\")' 2>/dev/null"
+                                 : "osascript -e 'POSIX path of (choose file with prompt \"Musashi: Samurai Legend, disc image (.iso)\")' 2>/dev/null", "r");
 #else
-        FILE *f = popen("zenity --file-selection --title='Musashi: Samurai Legend, disc image (.iso)' --file-filter='*.iso *.ISO' 2>/dev/null || kdialog --getopenfilename \"$HOME\" '*.iso *.ISO' 2>/dev/null", "r");
+        FILE *f = popen(textures ? "zenity --file-selection --title='HD textures (.zip or new.pak)' --file-filter='*.zip *.ZIP *.pak' 2>/dev/null || kdialog --getopenfilename \"$HOME\" '*.zip *.ZIP *.pak' 2>/dev/null"
+                                 : "zenity --file-selection --title='Musashi: Samurai Legend, disc image (.iso)' --file-filter='*.iso *.ISO' 2>/dev/null || kdialog --getopenfilename \"$HOME\" '*.iso *.ISO' 2>/dev/null", "r");
 #endif
         if (!f)
             return false;
@@ -740,16 +772,20 @@ namespace ps2xov
             else
             {
                 std::lock_guard<std::mutex> l(s.work.lock);
-                line = stage == 1 ? "Unpacking and checking " + s.work.detail : "Unpacking and checking the game files";
+                line = stage == 3 ? s.work.detail : stage == 1 ? "Unpacking and checking " + s.work.detail : "Unpacking and checking the game files";
             }
             gameText(line.c_str(), Vector2{mid, bar.y + bar.height + u * 4.0f}, u * 0.92f, 0.5f, soft);
-            hint = "Only once. Your disc image itself is not changed";
+            hint = stage == 3 ? "Only once. This can take a while: you can use the computer meanwhile" : "Only once. Your disc image itself is not changed";
         }
         else
         {
             const float top = pg.panel.y + u * 3.0f;
             gameText("Musashi is ready!", Vector2{mid, top + u * 0.3f}, u * 1.6f, 0.5f, gold, true);
+#if defined(PS2X_GAME_LIBRARY)
+            static const char *const kDone[3] = {"Disc image read from start to end", "Game files unpacked and checked", "Game built for this computer"};
+#else
             static const char *const kDone[3] = {"Disc image read from start to end", "Game files unpacked and checked", "Memory cards ready"};
+#endif
             for (int i = 0; i < 3; ++i)
             {
                 const float y = top + u * (3.4f + 2.1f * static_cast<float>(i));

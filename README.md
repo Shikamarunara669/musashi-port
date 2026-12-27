@@ -23,11 +23,12 @@ it, textures, music or saves. Not affiliated with Sony or Square Enix.
 | System | State | Notes |
 | --- | --- | --- |
 | Windows 10/11, x64 | played and measured at 60 fps (RX 7900 XT) | clang-cl from the Visual Studio Build Tools |
-| Linux, x64 | builds; setup, launcher, loading a save and a boss fight checked, but without a real graphics card | clang 18, FFmpeg |
+| Linux, x64 | builds, the launcher too; checked without a real graphics card | clang 18, FFmpeg |
 | macOS, Apple Silicon | earlier versions played on an M1; the current code compiles for it | MoltenVK |
 | Android 10+, arm64 | experimental, not yet run on a device | NDK r28c, OpenGL ES 3 + Vulkan |
 
-Ready-made programs are not offered here: they contain code made from the game. Everyone builds from their own disc.
+**How to install: [INSTALL.md](INSTALL.md).** The launcher in the [releases](https://github.com/Shikamarunara669/musashi-port/releases) contains nothing from the game. It builds the game on
+your computer from your own disc. Finished games are not offered: they contain code made from the game.
 
 ## Layout
 | Folder | Content |
@@ -36,19 +37,19 @@ Ready-made programs are not offered here: they contain code made from the game. 
 | `ps2xRuntime/patches/parallel-gs/` | changes to paraLLEl-GS and a script that fetches and patches it |
 | `musashi/config/` | recompiler settings for the game and its code modules |
 | `musashi/tools/`, `musashi/scripts/` | texture, test and build helpers (written for one Mac: change the paths) |
+| `ps2xRuntime/launcher/`, `ps2xRuntime/gamelib/` | the downloadable launcher: its pictures (all our own), the link to the game library |
 | `musashi/NOTES.md` | full development log |
 
-## Building (outline)
-1. Extract your own disc. Set the paths in `musashi/config/SLUS-20983.toml`, then run `ps2_recomp` with it.
-2. Generate the code modules with `musashi/tools/make_dlls.py` (see `musashi/NOTES.md`).
-3. Run `ps2xRuntime/patches/parallel-gs/setup.sh`.
-4. Build `ps2EntryRunner`: `cmake -S . -B out -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2X_ENABLE_LTO=OFF` (on Windows with
-   `-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl`), then `ninja -C out ps2EntryRunner`.
-   See [PS2RECOMP_README.md](PS2RECOMP_README.md) for more, [android/README.md](android/README.md) for Android.
-5. Start the program without arguments: the setup asks for your disc image.
+## Building
+`install.sh` (Linux, macOS) and `install.bat` (Windows) do everything from your disc image, see [INSTALL.md](INSTALL.md#from-the-source). What happens:
+1. `musashi/tools/from_disc.py` runs the recompiler over the game's program and its 24 code modules and translates the vector unit programs.
+   Nothing of the result may be shared or committed (`.gitignore` leaves it out).
+2. `ps2xRuntime/patches/parallel-gs/setup.sh` fetches and patches the renderer.
+3. CMake and Ninja build `ps2EntryRunner`.
 
-The compiled VU programs (`vu0c_*`, `vu1c_*`) are left out because they come from the game. The build works
-without them by using the slower interpreter; `musashi/tools/vu1gen.py` makes them from your own copy.
+The launcher without game code: `-DPS2X_GAME_LIBRARY=ON`, packed by `musashi/tools/pack_launcher.sh`. On the player's computer `musashi/tools/make_game.py`
+builds the game as a library with [Zig](https://ziglang.org)'s C++ compiler (`ps2xRuntime/gamelib/`).
+[PS2RECOMP_README.md](PS2RECOMP_README.md) has more on the recompiler, [android/README.md](android/README.md) on Android.
 
 ## Licences
-PS2Recomp and the changes here: GPL, see `LICENSE`. paraLLEl-GS: LGPLv3+. raylib (with changes in `ps2xRuntime/patches/raylib-android`): zlib. Menu fonts: SIL OFL 1.1.
+PS2Recomp and the changes here: GPL, see `LICENSE`. paraLLEl-GS: LGPLv3+. AMD FidelityFX SDK: MIT. raylib (with changes in `ps2xRuntime/patches/raylib-android`): zlib. Menu fonts: SIL OFL 1.1.

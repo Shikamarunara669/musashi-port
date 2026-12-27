@@ -1,0 +1,16 @@
+MUSASHI: SAMURAI LEGEND - launcher for Linux (64 bit)
+
+The game is not in here. You need your own copy: a disc image (.iso) of the American version, SLUS-20983.
+
+1. Unpack the whole folder anywhere you can write, for example in your home folder.
+2. Start "Musashi" (double-click, or ./Musashi in a terminal).
+3. Drop your .iso on the window. The launcher checks it and builds the game from it on this computer.
+   That happens once and takes from a few minutes to about an hour, depending on the processor.
+4. Play. The folder "tools" (about 500 MB) is only needed for building: keep it for updates or delete it.
+
+You need: a system from 2024 or newer, a graphics card with a current Vulkan driver, 4 GB of memory, 7 GB free while building.
+Remade textures: "HD textures" on the page Video takes a texture pack from your computer.
+Something wrong? musashi.log in this folder says what happened.
+
+The folder "game" and the files made from your disc are for you alone: please do not share them.
+Not affiliated with Sony or Square Enix. Source: https://github.com/Shikamarunara669/musashi-port

@@ -90,6 +90,7 @@ using GameThread = std::thread;
 #if !defined(PLATFORM_VITA)
 #include "ps2x_launcher.inl"     // the page before the game: Play, HD textures, video settings, controls, cheats
 #include "ps2x_setup.inl"        // the first start: everything the game needs from the player's disc image
+#include "ps2x_textures.inl"     // HD textures the player gives the launcher
 #include "ps2x_languages.inl"    // the launcher's page Languages
 #endif
 // For the paraLLEl-GS bridge: SSAA rate wanted at start (settings file next to the ELF).
@@ -136,6 +137,9 @@ static std::filesystem::path ps2xLanguageFile()
 #if !defined(PLATFORM_VITA)
 bool ps2xSetup(const std::filesystem::path &dir) { return ps2xov::setup(dir); }
 bool ps2xSetupReady(const std::filesystem::path &dir, std::filesystem::path &image) { return ps2xsetup::ready(dir, image); }
+#if defined(PS2X_GAME_LIBRARY)
+std::filesystem::path ps2xGameFile(const std::filesystem::path &dir) { return ps2xbuild::gameFile(dir); }
+#endif
 int ps2xLauncher(const char *name) { return ps2xov::launcher(ps2xSettingsDir(), name); } // main.cpp, after the game is loaded
 #endif
 int ps2xSettingsStartupSuperSampling() { return ps2xov::startupSuperSampling(ps2xSettingsDir()); }

@@ -50,3 +50,4 @@ ps2x_vk_cache.bin
 # The key of the Android app
 *.keystore
 *.apk
+__pycache__/

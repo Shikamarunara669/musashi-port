@@ -133,6 +133,9 @@ namespace ps2xov
         launcherCommit();
     }
 
+    static const char *texturesState();
+    static std::string texturesHint();
+
     // ---- first page
     static void bigPlate(Rectangle r, float u, bool selected, bool first)
     {
@@ -181,14 +184,15 @@ namespace ps2xov
         const float y = H * 0.765f, side = u * 14.7f, mid = u * 10.4f, gap = u * 2.7f;
         const Rectangle play{(W - mid) * 0.5f, y - u * 1.75f, mid, u * 3.5f};
         const Rectangle tex{play.x - gap - side, y - u * 1.2f, side, u * 2.4f}, full{play.x + mid + gap, y - u * 1.2f, side, u * 2.4f};
-        switchPlate(tex, u, "HD textures", !pack ? "None" : s.newTex ? "ON" : "OFF", pack && s.newTex, sel == 0);
+        switchPlate(tex, u, "HD textures", !pack ? (texturesState() ? texturesState() : "None") : s.newTex ? "ON" : "OFF", pack && s.newTex, sel == 0);
         bigPlate(play, u, sel == 1, true);
         gameText("Play", Vector2{play.x + mid * 0.5f, y}, u * 2.1f, 0.5f, sel == 1 ? Color{255, 255, 255, 255} : kInk, sel == 1);
         switchPlate(full, u, "Fullscreen", s.winMode != 0 ? "ON" : "OFF", s.winMode != 0, sel == 2);
         spot(tex, A_FIRE, 0);
         spot(play, A_FIRE, 1);
         spot(full, A_FIRE, 2);
-        pageEnd(p, sel == 0 ? settingHint(I_TEX, s) : sel == 1 ? "Start the game" : s.winMode != 0 ? "The game fills the screen" : "The game opens in a window");
+        const std::string get = texturesHint();
+        pageEnd(p, sel == 0 ? (pack ? settingHint(I_TEX, s) : get.c_str()) : sel == 1 ? "Start the game" : s.winMode != 0 ? "The game fills the screen" : "The game opens in a window");
     }
 
     // ---- the pages with lines
@@ -210,13 +214,15 @@ namespace ps2xov
         for (int i = 0; i < kVideoCount; ++i)
         {
             const Line l = settingLine(kVideoRows[i], g_set, g_st.pending);
-            pageRow(pg, i, l.label, l.value, i == sel, l.enabled, false);
+            const bool get = kVideoRows[i] == I_TEX && g_ps2xPgsTexturePack.empty(); // can be had here
+            pageRow(pg, i, l.label, get && texturesState() ? texturesState() : l.value, i == sel, l.enabled || get, false);
             rowSpots(pg, i, i);
         }
+        const std::string get = texturesHint();
         const Rectangle b{pg.panel.x + pg.panel.width * 0.5f - u * 7.0f, pageRowY(pg, kVideoCount) + u * 0.35f - u * 0.85f, u * 14.0f, u * 1.7f};
         button(b, g_la.canUndo ? "Undo" : "Best for this screen", sel == kVideoCount);
         spot(b, A_FIRE, kVideoCount);
-        pageEnd(pg, sel == kVideoCount ? (g_la.canUndo ? "Your settings as they were before" : "Fullscreen, sharp and always 60 fps") : settingHint(kVideoRows[sel], g_st.pending));
+        pageEnd(pg, sel == kVideoCount ? (g_la.canUndo ? "Your settings as they were before" : "Fullscreen, sharp and always 60 fps") : kVideoRows[sel] == I_TEX && g_ps2xPgsTexturePack.empty() ? get.c_str() : settingHint(kVideoRows[sel], g_st.pending));
     }
 
     // What each button does (Options, Controller, Type A) and its key. A line lights up while its button is held.
@@ -334,6 +340,10 @@ namespace ps2xov
     static int languageRows();
     static void languageChange(int row);
     static void languageWork();
+    // HD textures that are not there yet (ps2x_textures.inl).
+    static void texturesAsk();
+    static void texturesWork();
+    static bool texturesFresh();
 
     // ---- what the player does. Returns 1: start the game, 2: leave, 0: go on.
     static int launcherRows() { return g_la.page == L_PLAY ? 3 : g_la.page == L_VIDEO ? kVideoCount + 1 : g_la.page == L_CONTROLS ? 1 : g_la.page == L_LANG ? languageRows() : std::max(1, g_la.page == L_MODS ? modCount() : cheatCount()); }
@@ -363,6 +373,8 @@ namespace ps2xov
         const int item = g_la.page == L_VIDEO ? kVideoRows[row] : I_BUTTONS;
         if (item == I_RES && g_st.pending.winMode == 2)
             return;
+        if (item == I_TEX && g_ps2xPgsTexturePack.empty())
+            return texturesAsk();
         changeValue(item, dir);
         if (g_la.page == L_VIDEO)
             g_la.canUndo = false;
@@ -375,6 +387,11 @@ namespace ps2xov
         {
             if (row == 1)
                 return 1;
+            if (row == 0 && g_ps2xPgsTexturePack.empty())
+            {
+                texturesAsk();
+                return 0;
+            }
             if (row == 0)
                 changeValue(I_TEX, 1);
             else
@@ -573,6 +590,7 @@ namespace ps2xov
                 break;
             uiScript();
             languageWork();
+            texturesWork();
             if (answer == 0)
                 answer = launcherInput();
             if (WindowShouldClose() || (test && FileExists((std::string(test) + "/quitreq").c_str())))
@@ -601,7 +619,7 @@ namespace ps2xov
         g_look = Look{kMenuTabs, 3, 33.0f, 195, {}, {}, {}};
         g_st = State{};
         std::fprintf(stderr, "[launcher] %s\n", answer == 1 ? "play" : "left");
-        g_la.again = answer == 1 && startedWith == 1 && g_set.ssaa != 1;
+        g_la.again = answer == 1 && ((startedWith == 1 && g_set.ssaa != 1) || texturesFresh());
 #if defined(__ANDROID__)
         g_la.again = false; // an app cannot start itself anew: it counts from the next start on
 #endif

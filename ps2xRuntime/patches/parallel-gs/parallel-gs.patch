@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index ea00016..a6d10ef 100644
+index ea00016..656fb4b 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -1,3 +1,13 @@
@@ -43,7 +43,13 @@ index ea00016..a6d10ef 100644
  void GSInterface::flush_render_pass(FlushReason reason)
  {
  	ParallelGS::RenderPass rp = {};
-@@ -165,6 +181,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
+@@ -160,11 +176,12 @@ void GSInterface::flush_render_pass(FlushReason reason)
+ 			rp.coarse_tile_size_log2 = 3;
+ 		else if (binning_cost < 10 * 1000 * 1000)
+ 			rp.coarse_tile_size_log2 = 4;
+-		else if (binning_cost < 100 * 1000 * 1000)
++		else if (binning_cost < 100 * 1000 * 1000 || (sampling_rate_y_log2 >= 2 && binning_cost < 160 * 1000 * 1000)) // many samples: short lists are worth it
+ 			rp.coarse_tile_size_log2 = 5;
  		else
  			rp.coarse_tile_size_log2 = 6;
  
@@ -51,6 +57,15 @@ index ea00016..a6d10ef 100644
  		if (sampling_rate_y_log2 != 0 && rp.coarse_tile_size_log2 > 3)
  			rp.coarse_tile_size_log2 -= 1;
  
+@@ -179,7 +196,7 @@ void GSInterface::flush_render_pass(FlushReason reason)
+ 			// Just a mild performance optimization, will still work without this heuristic.
+ 			// TODO: Maybe expose something in Granite to make this less hard-coded.
+ 			VkDeviceSize primitive_list_size = coarse_tiles_width * coarse_tiles_height * rp.num_primitives * sizeof(uint16_t);
+-			while (primitive_list_size > 48 * 1024 * 1024)
++			while (primitive_list_size > 62 * 1024 * 1024)
+ 			{
+ 				rp.coarse_tile_size_log2 += 1;
+ 				primitive_list_size /= 4;
 @@ -187,6 +204,8 @@ void GSInterface::flush_render_pass(FlushReason reason)
  		}
  

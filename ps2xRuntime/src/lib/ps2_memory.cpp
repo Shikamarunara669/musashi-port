@@ -72,13 +72,41 @@ namespace
             job.data.clear();
             if (w.pool.size() < 64u && job.data.capacity() != 0u)
                 w.pool.push_back(std::move(job.data));
+            else if (job.data.capacity() > (1u << 20)) // a big one always stays, instead of the smallest
+                *std::min_element(w.pool.begin(), w.pool.end(), [](const auto &a, const auto &b) { return a.capacity() < b.capacity(); }) = std::move(job.data);
             w.busy = false;
             if (w.q.empty())
                 w.pending.store(false, std::memory_order_release);
             w.cvIdle.notify_all();
         }
     }
-    void mtvuPush(PS2Memory *mem, uint8_t kind, const uint8_t *data, uint32_t size)
+    // How far the EE may be ahead of the worker. Heavy places (2-6, 6-23) send more than 8 MB in one frame: with 8 MB the
+    // two threads took turns instead of working side by side (20 ms a frame with both of them half idle).
+    constexpr size_t kMtvuAhead = 24u << 20;
+
+    // A used buffer: the biggest one for a DMA chain, the smallest that fits for a copy. Fresh ones cost a page fault per
+    // 4 KB. Called with the lock held.
+    std::vector<uint8_t> mtvuTake(Mtvu &w, size_t need, bool biggest)
+    {
+        size_t best = w.pool.size();
+        for (size_t i = 0; i < w.pool.size(); ++i)
+        {
+            if (best == w.pool.size() || (biggest ? w.pool[i].capacity() > w.pool[best].capacity()
+                                                  : (w.pool[i].capacity() >= need && (w.pool[best].capacity() < need || w.pool[i].capacity() < w.pool[best].capacity()))))
+                best = i;
+        }
+        std::vector<uint8_t> v;
+        if (best < w.pool.size())
+        {
+            v = std::move(w.pool[best]);
+            w.pool[best] = std::move(w.pool.back());
+            w.pool.pop_back();
+        }
+        return v;
+    }
+
+    // `own`: the data is in this buffer already and is handed over instead of copied.
+    void mtvuPush(PS2Memory *mem, uint8_t kind, const uint8_t *data, uint32_t size, std::vector<uint8_t> *own = nullptr)
     {
         Mtvu &w = mtvu();
         std::unique_lock<std::mutex> lock(w.m);
@@ -90,16 +118,19 @@ namespace
             std::fprintf(stderr, "[mtvu] VIF1/VU1/GIF worker thread on\n");
         }
         // Keep the EE at most a few MB of packets ahead.
-        w.cvIdle.wait(lock, [&] { return w.bytes < (8u << 20); });
+        w.cvIdle.wait(lock, [&] { return w.bytes < kMtvuAhead; });
         MtvuJob job;
         job.kind = kind;
-        if (!w.pool.empty())
+        if (own)
         {
-            job.data = std::move(w.pool.back());
-            w.pool.pop_back();
+            job.data = std::move(*own);
+            size = static_cast<uint32_t>(job.data.size());
         }
-        if (size)
+        else if (size)
+        {
+            job.data = mtvuTake(w, size, false);
             job.data.assign(data, data + size);
+        }
         w.bytes += size;
         w.q.push_back(std::move(job));
         w.pending.store(true, std::memory_order_release);
@@ -1539,7 +1570,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     // Start at the size this channel needed lately instead of growing (and copying) from nothing.
                     static thread_local size_t recentChain[2] = {0, 0};
                     size_t &recent = recentChain[channelBase == 0x10009000u ? 1 : 0];
-                    chainBuf.reserve(std::min<size_t>(recent + recent / 8u, 4u << 20));
+                    if (ps2MtvuEnabled() && channelBase != 0x10008000u)
+                    {
+                        Mtvu &w = mtvu();
+                        std::lock_guard<std::mutex> lock(w.m);
+                        chainBuf = mtvuTake(w, 0u, true);
+                    }
+                    chainBuf.clear();
+                    chainBuf.reserve(std::min<size_t>(recent + recent / 8u, 32u << 20));
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -2241,7 +2279,10 @@ void PS2Memory::processPendingTransfers()
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            gifOut(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (async)
+                mtvuPush(this, 0u, nullptr, 0u, &p.chainData);
+            else
+                gifOut(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
         {
@@ -2361,7 +2402,10 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
-            vif1Out(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (async)
+                mtvuPush(this, 1u, nullptr, 0u, &p.chainData);
+            else
+                vif1Out(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
         {

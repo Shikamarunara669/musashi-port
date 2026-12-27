@@ -615,6 +615,7 @@ if(MSVC)
     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
     # Recompiled code nests deeply; Windows threads get 1 MB of stack by default (8 MB on macOS and Linux).
     target_link_options(ps2EntryRunner PRIVATE "/STACK:33554432")
+    target_link_options(ps2EntryRunner PRIVATE "/MAP:ps2EntryRunner.map") # names for the test profiler
 endif()
 
 # Vita: Work around for GCC 10's LTO plugin

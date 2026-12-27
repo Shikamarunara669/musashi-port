@@ -602,6 +602,9 @@ namespace ps2xov
         g_st = State{};
         std::fprintf(stderr, "[launcher] %s\n", answer == 1 ? "play" : "left");
         g_la.again = answer == 1 && startedWith == 1 && g_set.ssaa != 1;
+#if defined(__ANDROID__)
+        g_la.again = false; // an app cannot start itself anew: it counts from the next start on
+#endif
         if (answer != 1 || g_la.again)
             CloseWindow();
         return g_la.again ? 2 : answer == 1 ? 1 : 0;

@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <thread>
 #include <unordered_map>
 #include <sstream>
@@ -50,10 +51,43 @@ namespace ps2_stubs
 #define EM_MIPS 8            // MIPS architecture
 #define PT_LOAD 1            // Loadable segment
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+#include <pthread.h>
+// Recompiled code nests deeply, and a thread gets only 512 KB of stack on macOS and 1 MB on Android by itself.
+class GameThread
+{
+public:
+    explicit GameThread(std::function<void()> run) : m_run(std::move(run))
+    {
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 32u << 20);
+        m_on = pthread_create(&m_thread, &a, [](void *self) -> void * { static_cast<GameThread *>(self)->m_run(); return nullptr; }, this) == 0;
+        pthread_attr_destroy(&a);
+        if (!m_on)
+            std::cerr << "[run] no thread for the game" << std::endl;
+    }
+    bool joinable() const { return m_on; }
+    void join()
+    {
+        pthread_join(m_thread, nullptr);
+        m_on = false;
+    }
+
+private:
+    std::function<void()> m_run;
+    pthread_t m_thread{};
+    bool m_on = false;
+};
+#else
+using GameThread = std::thread;
+#endif
+
 #include "ps2x_language.h"
 #include "ps2x_framegen.inl"     // pictures between two frames of the game
 #include "ps2x_overlay_menu.inl" // display settings overlay (title screen / pause menu)
-#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+#include "ps2x_touch.inl"        // Android: the buttons on the screen
+#if !defined(PLATFORM_VITA)
 #include "ps2x_launcher.inl"     // the page before the game: Play, HD textures, video settings, controls, cheats
 #include "ps2x_setup.inl"        // the first start: everything the game needs from the player's disc image
 #include "ps2x_languages.inl"    // the launcher's page Languages
@@ -77,11 +111,26 @@ static void ps2xSetPs2FloatMode()
 #endif
 }
 
+#if defined(__ANDROID__)
+std::string ps2xAndroidFiles(); // ps2_android_runtime.cpp
+#endif
 static std::string ps2xSettingsDir()
 {
+#if defined(__ANDROID__)
+    return ps2xAndroidFiles();
+#endif
     std::string d = GetApplicationDirectory();
     while (d.size() > 1 && (d.back() == '/' || d.back() == '\\'))
         d.pop_back();
+#if defined(__APPLE__)
+    const std::string inside = "/Contents/MacOS"; // in an app: the files lie beside the app
+    if (d.size() > inside.size() + 4 && d.compare(d.size() - inside.size(), inside.size(), inside) == 0)
+    {
+        const std::string app = d.substr(0, d.size() - inside.size());
+        if (app.compare(app.size() - 4, 4, ".app") == 0 && app.rfind('/') != std::string::npos)
+            d = app.substr(0, std::max<size_t>(1, app.rfind('/')));
+    }
+#endif
     return d;
 }
 static std::filesystem::path ps2xLanguageFile()
@@ -89,7 +138,7 @@ static std::filesystem::path ps2xLanguageFile()
     const std::string d = ps2xSettingsDir();
     return std::filesystem::path(std::u8string(d.begin(), d.end())) / "languages.pak";
 }
-#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+#if !defined(PLATFORM_VITA)
 bool ps2xSetup(const std::filesystem::path &dir) { return ps2xov::setup(dir); }
 bool ps2xSetupReady(const std::filesystem::path &dir, std::filesystem::path &image) { return ps2xsetup::ready(dir, image); }
 int ps2xLauncher(const char *name) { return ps2xov::launcher(ps2xSettingsDir(), name); } // main.cpp, after the game is loaded
@@ -1280,7 +1329,12 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+#if defined(__ANDROID__)
+        if (!IsWindowReady()) // the setup leaves its window: an app has only one
+            InitWindow(0, 0, title); // the whole screen, pixel for pixel
+#else
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+#endif
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
 #endif
@@ -3146,6 +3200,7 @@ void PS2Runtime::run()
     UnloadImage(blank);
     // Display settings (ps2x_settings.ini next to the ELF): window mode, size, V-Sync.
     ps2xov::start(ps2xSettingsDir());
+    ps2xTouchStart();
 
     std::atomic<bool> gameThreadFinished{false};
 
@@ -3162,7 +3217,7 @@ void PS2Runtime::run()
         }
     }
 
-    std::thread gameThread([&]()
+    GameThread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
         // The EE's FPU and VU0 macro mode only know round-toward-zero, and CVT.W.S always truncates (FPU_CVT_W_S uses
@@ -3253,6 +3308,7 @@ void PS2Runtime::run()
         ClearBackground(BLACK);
         // Game image (aspect ratio and filter from the display settings), then the settings overlay.
         ps2xov::drawGame(frameTex, presentWidth, presentHeight);
+        ps2xtouch::draw();
         ps2xov::frame(m_memory.getRDRAM(), m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0ull);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {

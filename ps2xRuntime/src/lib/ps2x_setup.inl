@@ -14,6 +14,11 @@
 #include <utility>
 #include <filesystem>
 
+#if defined(__ANDROID__)
+std::string ps2xAndroidFiles(); // ps2_android_runtime.cpp
+bool ps2xAndroidStorageAllowed();
+void ps2xAndroidAskStorage();
+#endif
 #if defined(_WIN32)
 bool ps2xPickDiscImage(void *window, std::filesystem::path &out);  // ps2x_windows_launch.cpp
 std::vector<std::filesystem::path> ps2xSearchRoots();
@@ -401,6 +406,9 @@ namespace ps2xsetup
 #if defined(_WIN32)
         for (const fs::path &p : ps2xSearchRoots())
             roots.push_back(p);
+#elif defined(__ANDROID__)
+        for (const char *p : {"/storage/emulated/0/Download", "/storage/emulated/0/Documents", "/storage/emulated/0", "/storage"})
+            roots.push_back(p);
 #else
         if (const char *home = std::getenv("HOME"))
             for (const char *sub : {"Downloads", "Desktop", "Documents", ""})
@@ -444,13 +452,21 @@ namespace ps2xsetup
             }
         }
         if (!w.stop.load())
+#if defined(__ANDROID__)
+            w.fail("Not found on this device.\nCopy the .iso into the folder Download and look again.");
+#else
             w.fail("Not found on this computer.\nDrop the .iso here or choose it.");
+#endif
     }
 
     static bool pick(fs::path &out)
     {
 #if defined(_WIN32)
         return ps2xPickDiscImage(GetWindowHandle(), out);
+#elif defined(__ANDROID__)
+        (void)out; // the search finds it, once it may look
+        ps2xAndroidAskStorage();
+        return false;
 #else
 #if defined(__APPLE__)
         FILE *f = popen("osascript -e 'POSIX path of (choose file with prompt \"Musashi: Samurai Legend, disc image (.iso)\")' 2>/dev/null", "r");
@@ -473,6 +489,11 @@ namespace ps2xov
 {
     static const char *const kSetupTabs[3] = {"1  Disc", "2  Install", "3  Ready"};
 
+#if defined(__ANDROID__)
+    static const char *const kDropHere = "Copy the disc image into Download", *const kChoose = "Allow access";
+#else
+    static const char *const kDropHere = "Drop the disc image here", *const kChoose = "Choose a file";
+#endif
     struct SetupPage
     {
         std::filesystem::path dir, image;
@@ -661,7 +682,7 @@ namespace ps2xov
             else
             {
                 discIcon(Vector2{mid, cy - u * 2.1f}, u * 2.5f, a, false);
-                gameText("Drop the disc image here", Vector2{mid, cy + u * 1.6f}, u * 1.2f, 0.5f, white, true);
+                gameText(kDropHere, Vector2{mid, cy + u * 1.6f}, u * 1.2f, 0.5f, white, true);
                 if (!s.wrong.empty())
                 {
                     const size_t cut = std::min(s.wrong.find('\n'), s.wrong.size());
@@ -672,7 +693,7 @@ namespace ps2xov
                 }
             }
             const float by = zone.y + zone.height + u * 1.0f, bw = u * 9.4f, gap = u * 1.9f;
-            const char *names[3] = {busy ? "Stop" : "Find it for me", "Choose a file", "Install"};
+            const char *names[3] = {busy ? "Stop" : "Find it for me", kChoose, "Install"};
             for (int i = 0; i < 3; ++i)
             {
                 const Rectangle b{mid - bw * 1.5f - gap + static_cast<float>(i) * (bw + gap), by, bw, u * 1.8f};
@@ -812,6 +833,16 @@ namespace ps2xov
                 setupTake(s, s.look.found);
             else if (const std::string e = s.look.takeError(); !e.empty())
                 s.wrong = e;
+#if defined(__ANDROID__)
+            if (fire == 0 || fire == 1)
+            {
+                if (ps2xAndroidStorageAllowed())
+                    setupLook(s);
+                else
+                    ps2xAndroidAskStorage(); // the system's own question; afterwards the player taps again
+                fire = -1;
+            }
+#endif
             if (fire == 0)
                 setupLook(s);
             else if (fire == 1)
@@ -854,7 +885,11 @@ namespace ps2xov
     static bool setup(const std::filesystem::path &dir)
     {
         SetConfigFlags(0);
+#if defined(__ANDROID__)
+        InitWindow(0, 0, "Musashi: Samurai Legend");
+#else
         InitWindow(1280, 720, "Musashi: Samurai Legend");
+#endif
         const int mh = GetMonitorHeight(GetCurrentMonitor());
         launcherOpen(ps2xsetup::utf8(dir), "Musashi: Samurai Legend");
         g_look = Look{kSetupTabs, 3, 37.0f, 70, {}, {}, {}, false};
@@ -917,6 +952,14 @@ namespace ps2xov
         s.work.end();
         if (answer == 1 && !FileExists(g_path.c_str())) // the very first time: what suits this screen
             launcherBest(true);
+#if defined(__ANDROID__)
+        if (answer == 1) // the window stays for the launcher
+        {
+            g_la = Launcher{};
+            g_st = State{};
+        }
+        else
+#endif
         CloseWindow();
         std::fprintf(stderr, "[setup] %s\n", answer == 1 ? "ready" : "left");
         return answer == 1;

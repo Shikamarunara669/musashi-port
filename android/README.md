@@ -19,18 +19,18 @@ gradle wrapper --gradle-version 8.9
 
 APK output: `android/app/build/outputs/apk/release/app-release.apk`.
 
-## Running a game
+Option C - without Gradle: `./build-apk.sh <libps2EntryRunner.so> <android.jar> <out.apk>`.
 
-Since there is no argv on Android, the guest ELF path comes from
-`PS2X_DEFAULT_BOOT_ELF`, set via the `ps2xBootElf` Gradle property
-(`android/gradle.properties`, or `-Pps2xBootElf=...` on the command line).
+FFmpeg has to be built beforehand for arm64 (`./build-ffmpeg.sh <ffmpeg source> <ndk> <output>`); pass its folder with
+`-DPS2X_ENABLE_FFMPEG=ON -DPS2X_ANDROID_FFMPEG=<output>`. Without it the game's films are left out.
 
+## Running
 
-```sh
-adb install app/build/outputs/apk/release/app-release.apk
-adb shell mkdir -p /storage/emulated/0/Android/data/com.ps2x.runner/files
-adb push "path/to/game/." /storage/emulated/0/Android/data/com.ps2x.runner/files/
-```
+The app works like the computer versions: at the first start the setup asks for the player's own disc image (.iso).
+- Copy the image into `Download` on the device, or into the app's folder `Android/data/com.ps2x.runner/files`.
+- "Allow access" opens Android's question whether the app may look into `Download`; "Find it for me" then finds it.
 
-Logs: raylib output goes to logcat (`adb logcat -s raylib`); runtime `std::cout`/`cerr`
-output is not redirected to logcat yet.
+Controls: buttons on the screen (left half: stick, right half: camera), or any controller, which hides them.
+The phone's "back" opens the settings menu. `musashi.log` in the app's folder says what happened.
+
+The changes to raylib 5.5 (OpenGL ES 3, touch, full paths) are in `ps2xRuntime/patches/raylib-android`.

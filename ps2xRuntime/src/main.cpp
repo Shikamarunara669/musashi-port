@@ -14,6 +14,7 @@
 #include <exception>
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -168,12 +169,39 @@ namespace
 bool ps2xWindowsLaunch(int argc); // ps2x_windows_launch.cpp
 #endif
 
-#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+#if !defined(PLATFORM_VITA)
 int ps2xLauncher(const char *name); // ps2_runtime.cpp
 bool ps2xSetup(const std::filesystem::path &dir);
 bool ps2xSetupReady(const std::filesystem::path &dir, std::filesystem::path &image);
 #if !defined(_WIN32)
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#if defined(__ANDROID__)
+std::string ps2xAndroidFiles(); // ps2_android_runtime.cpp
+void ps2xAndroidUnpack();
+#endif
+
+[[maybe_unused]] static std::filesystem::path ownProgram(const char *argv0)
+{
+    std::error_code ec;
+#if defined(__APPLE__)
+    char buf[4096];
+    uint32_t n = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &n) == 0)
+    {
+        const std::filesystem::path p = std::filesystem::canonical(buf, ec);
+        if (!ec)
+            return p;
+    }
+#else
+    const std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec)
+        return p;
+#endif
+    return std::filesystem::absolute(argv0, ec);
+}
 #endif
 #endif
 
@@ -188,7 +216,7 @@ int main(int argc, char *argv[])
 #endif
     setupTerminateLogger();
 
-#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+#if !defined(PLATFORM_VITA)
     // "--setup [folder]": the first start (ps2x_setup.inl). 78: everything is in place now.
     if (argc >= 2 && std::string(argv[1]) == "--setup")
     {
@@ -203,11 +231,47 @@ int main(int argc, char *argv[])
     static char *bootArgs[3] = {argv[0], nullptr, nullptr};
     if (argc < 2)
     {
-        std::error_code ec;
-        std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
-        if (ec)
-            self = std::filesystem::absolute(argv[0], ec);
-        const std::filesystem::path dir = self.parent_path();
+#if defined(__ANDROID__)
+        const std::filesystem::path dir = ps2xAndroidFiles();
+        if (std::freopen((dir / "musashi.log").c_str(), "w", stderr))
+        {
+            setvbuf(stderr, nullptr, _IONBF, 0);
+            dup2(STDERR_FILENO, STDOUT_FILENO);
+        }
+        ps2xAndroidUnpack();
+#else
+        const std::filesystem::path self = ownProgram(argv[0]);
+        std::filesystem::path dir = self.parent_path();
+#endif
+#if defined(__APPLE__)
+        // Musashi.app/Contents/MacOS/Musashi: the game's files lie beside the app, Vulkan (MoltenVK) in it.
+        std::error_code found;
+        for (const std::filesystem::path &lib : {dir / "../Frameworks/libMoltenVK.dylib", dir / "libMoltenVK.dylib",
+                                                 std::filesystem::path("/opt/homebrew/lib/libMoltenVK.dylib")})
+            if (std::filesystem::exists(lib, found))
+            {
+                setenv("GRANITE_VULKAN_LIBRARY", lib.c_str(), 0);
+                break;
+            }
+        setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0", 0);
+        setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "1", 0);
+        if (dir.filename() == "MacOS" && dir.parent_path().parent_path().extension() == ".app")
+            dir = dir.parent_path().parent_path().parent_path();
+        // The screen stays on while the game runs (a controller does not count as activity).
+        if (std::system(("caffeinate -d -w " + std::to_string(getpid()) + " >/dev/null 2>&1 &").c_str()) != 0)
+            std::cerr << "[main] no caffeinate" << std::endl;
+#endif
+#if !defined(__ANDROID__)
+        if (!isatty(STDERR_FILENO)) // started by a double-click: what it says goes to a file
+        {
+            const std::string log = (dir / "musashi.log").string();
+            if (std::freopen(log.c_str(), "w", stderr))
+            {
+                setvbuf(stderr, nullptr, _IONBF, 0);
+                dup2(STDERR_FILENO, STDOUT_FILENO);
+            }
+        }
+#endif
         std::filesystem::path image;
         if (!ps2xSetupReady(dir, image))
         {
@@ -220,7 +284,9 @@ int main(int argc, char *argv[])
             setenv(on, "1", 0);
         bootElf = (dir / "disc" / "SLUS_209.83").string();
         bootArgs[1] = bootElf.data();
+#if !defined(__ANDROID__)
         execv(self.c_str(), bootArgs); // anew, with a clean window
+#endif
         argc = 2;
         argv = bootArgs;
     }
@@ -282,7 +348,7 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+#if !defined(PLATFORM_VITA)
         const int start = ps2xLauncher(gameName ? gameName : elfName.c_str());
         if (start == 2) // the settings chosen need a new graphics engine
         {

@@ -16,6 +16,11 @@
 #include <stdexcept>
 void ps2xWatchCheck(uint8_t *rdram, uint32_t fnPc, uint32_t fromPc, unsigned long long tick);
 
+#if defined(__ANDROID__)
+#include <thread>
+extern "C" volatile int ps2xAppPaused; // rcore_android.c
+#endif
+
 namespace
 {
     constexpr int KE_OK = 0;
@@ -2061,6 +2066,10 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+#if defined(__ANDROID__)
+        while (ps2xAppPaused) // another app is in front; the late vblank starts a new count afterwards
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)

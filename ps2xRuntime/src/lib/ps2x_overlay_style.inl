@@ -36,7 +36,7 @@
     // inside) with one output pixel of soft edge at every size.
     static Shader fieldShader(int spread, float edge)
     {
-        return LoadShaderFromMemory(nullptr, TextFormat(
+        return ps2xLoadShader(TextFormat(
             "#version 330\nin vec2 fragTexCoord; in vec4 fragColor; uniform sampler2D texture0; out vec4 finalColor;\n"
             "void main() { vec2 s = vec2(textureSize(texture0, 0)); vec2 g = fwidth(fragTexCoord * s);\n"
             "float d = (texture(texture0, fragTexCoord).a - %.3f) * %d.0 / max(max(g.x, g.y), 0.001);\n"

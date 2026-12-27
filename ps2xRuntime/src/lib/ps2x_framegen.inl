@@ -9,6 +9,24 @@
 #include <cstdlib>
 #include "raylib.h"
 #include "rlgl.h"
+
+// The shaders are written for desktop OpenGL 3.3; Android has OpenGL ES 3.0, where only the head differs.
+static std::string ps2xGlsl(const char *code)
+{
+    std::string s = code ? code : "";
+#if defined(__ANDROID__)
+    const std::string from = "#version 330";
+    if (s.compare(0, from.size(), from) == 0)
+        s.replace(0, from.size(), "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;");
+#endif
+    return s;
+}
+static unsigned int ps2xLoadGlsl(const char *vs, const char *fs)
+{
+    return rlLoadShaderCode(ps2xGlsl(vs).c_str(), ps2xGlsl(fs).c_str());
+}
+static Shader ps2xLoadShader(const char *fs) { return LoadShaderFromMemory(nullptr, ps2xGlsl(fs).c_str()); }
+
 #include "ps2x_framegen_shaders.inl"
 
 namespace ps2xfg
@@ -62,13 +80,13 @@ namespace ps2xfg
         if (g.tried)
             return g.ok;
         g.tried = true;
-        g.down = rlLoadShaderCode(kFgQuad, kFgDown);
-        g.half = rlLoadShaderCode(kFgQuad, kFgHalf);
-        g.match = rlLoadShaderCode(kFgQuad, kFgMatch);
-        g.fine = rlLoadShaderCode(kFgQuad, kFgMatchFine);
-        g.median = rlLoadShaderCode(kFgQuad, kFgMedian);
-        g.splat = rlLoadShaderCode(kFgSplatVs, kFgSplatFs);
-        g.warp = rlLoadShaderCode(kFgQuad, kFgWarp);
+        g.down = ps2xLoadGlsl(kFgQuad, kFgDown);
+        g.half = ps2xLoadGlsl(kFgQuad, kFgHalf);
+        g.match = ps2xLoadGlsl(kFgQuad, kFgMatch);
+        g.fine = ps2xLoadGlsl(kFgQuad, kFgMatchFine);
+        g.median = ps2xLoadGlsl(kFgQuad, kFgMedian);
+        g.splat = ps2xLoadGlsl(kFgSplatVs, kFgSplatFs);
+        g.warp = ps2xLoadGlsl(kFgQuad, kFgWarp);
         g.vao = rlLoadVertexArray();
         const unsigned int fallback = rlGetShaderIdDefault();
         g.ok = g.vao != 0;
@@ -228,6 +246,9 @@ namespace ps2xfg
     static bool screenFast()
     {
         static const bool force = std::getenv("PS2X_FG_FORCE") != nullptr;
+#if defined(__ANDROID__)
+        return false; // too much for a phone
+#endif
         return force || GetMonitorRefreshRate(GetCurrentMonitor()) >= 90;
     }
     // On a slower screen it can still run on Windows and Linux, without V-Sync (which would hold the game at half speed);

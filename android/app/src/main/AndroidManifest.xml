@@ -1,21 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ps2x.runner">
+
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <!-- To find the player's own disc image in Download. Asked for by the setup, only if the player wants that. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <application
-        android:label="PS2 Recomp"
+        android:label="Musashi"
+        android:icon="@mipmap/icon"
+        android:theme="@style/Game"
         android:hasCode="false"
-        android:isGame="true">
+        android:isGame="true"
+        android:appCategory="game"
+        android:allowBackup="false"
+        android:largeHeap="true"
+        android:extractNativeLibs="true"
+        android:requestLegacyExternalStorage="true">
 
         <activity
             android:name="android.app.NativeActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation"
-            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:screenOrientation="sensorLandscape"
+            android:launchMode="singleTask"
             android:exported="true">
 
-            <!-- Runner shared library built by ps2xRuntime/CMakeLists.txt -->
-            <meta-data
-                android:name="android.app.lib_name"
-                android:value="ps2EntryRunner" />
+            <!-- Runner shared library built by ps2xRuntime/CMakeLists.txt; its own start function hides the system bars. -->
+            <meta-data android:name="android.app.lib_name" android:value="ps2EntryRunner" />
+            <meta-data android:name="android.app.func_name" android:value="ps2xActivityCreate" />
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

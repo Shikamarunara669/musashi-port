@@ -1,0 +1,15 @@
+MUSASHI: SAMURAI LEGEND - Linux (64 bit, Steam Deck too)
+
+1. Unpack this folder anywhere you can write (your home folder, for example).
+2. Start "Musashi" (double-click, or ./Musashi in a terminal). If nothing happens: right-click > Properties > allow running.
+   Steam Deck: in desktop mode, add Musashi to Steam as a non-Steam game.
+3. The first time, drop your own disc image (USA, .iso) on the window or let it search. After that it starts straight away.
+
+You need: a system from about 2024 on (Ubuntu 24.04, Fedora 40, SteamOS 3.7 or newer), a graphics card with a
+current Vulkan driver, about 2 GB free. Under Wayland it runs through XWayland.
+
+Remade textures: copy new.pak, new.pak.more, before.pak and before.pak.more into the "textures" folder.
+Old saves: copy your "mc0" folder into the "disc" folder that appears after the first start.
+Something wrong? musashi.log in this folder says what happened.
+
+Private: this program contains code made from your game disc. Do not upload or share it.

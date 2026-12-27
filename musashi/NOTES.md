@@ -786,3 +786,13 @@ French, German, Spanish, Italian from the player's own European disc (SLES-53521
 - English on purpose: ending credits (ME5009, other layout), title picture (our wide one), wanted pictures (MP60017), DEBUG MENU, three lines of SL00117. European extras (art gallery, jukebox, difficulty modes) are program code, not texts.
 - Own menus: `ps2x_translations.inl`, looked up in gameText/textSize by the English line. Menu font: `musashi/tools/menu_font_accents.py` adds the accents from the European font.
 - Fixed on the way: letters that start far left were taken for the health dials (musashiPlace).
+
+## Platforms (27 Dec 2026)
+- One source for all. Started without arguments (macOS, Linux, Android) main.cpp finds its folder, runs the setup, sets the PS2X_ switches and, if nobody reads its output, writes `musashi.log` there. macOS: inside `Musashi.app` the files lie beside the app, MoltenVK in Contents/Frameworks, `caffeinate` keeps the screen on.
+- Linux: clang 18, about 40 min on two cores. FFmpeg static with only mpeg2video, linked with `-static-libstdc++ -static-libgcc`; needs glibc 2.38. Checked with a software GPU (Xvfb, lavapipe): setup from the disc image, launcher, title, menus, memory card. lavapipe is far too slow for paraLLEl-GS (its pipelines take minutes); `PS2X_GS_PGS=0` for such tests.
+- macOS check without a Mac: every runtime file compiles with `zig c++ -target aarch64-macos` (pip package ziglang brings the headers; no frameworks, so no linking).
+- Android: built with the NDK r28c sysroot and clang 18 (cross file: ANDROID=TRUE, `--target=aarch64-linux-android29`, compiler-rt, libunwind.a), packed by `android/build-apk.sh`. OpenGL ES 3 for menus and picture (ps2xGlsl() turns the 330 heads into 300 es), Vulkan for the GS. Not run on a device yet.
+- Android differences: setup and launcher share one window (an app cannot start itself anew), "Off" to other anti-aliasing counts from the next start, no frame generation, the game waits while another app is in front (ps2xAppPaused), menu files come from the APK's assets (`files.txt`).
+- Buttons on the screen: `ps2x_touch.inl`, fed into raylib's controller 0. `PS2X_TOUCH=1` draws them on a computer, `PS2X_WINDOW=2400x1080` gives the window a phone's shape.
+- The game's thread gets 32 MB of stack on macOS and Android (GameThread in ps2_runtime.cpp).
+- Tests: `PS2X_PAD_LIVE` takes one press per line. An incomplete save folder (icon.sys or an .ICO missing) counts as no save.

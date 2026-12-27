@@ -16,7 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#if defined(__APPLE__) || defined(__linux__)
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__ANDROID__)
 #include <execinfo.h>
 #endif
 #include <deque>
@@ -944,7 +944,7 @@ namespace GSPgs
             if (n < 6u)
             {
                 std::fprintf(stderr, "[gif2-offthread] #%u %u bytes, stack:\n", n, bytes);
-#if defined(__APPLE__) || defined(__linux__)
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(__ANDROID__)
                 void *frames[24];
                 const int depth = backtrace(frames, 24);
                 backtrace_symbols_fd(frames, depth, 2);

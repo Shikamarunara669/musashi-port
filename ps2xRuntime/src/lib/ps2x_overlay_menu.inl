@@ -289,6 +289,8 @@ namespace ps2xov
             w = std::min(w, mw);
             h = std::min(h, mh);
         }
+        if (const char *shape = std::getenv("PS2X_WINDOW")) // tests: the shape of a phone, "2400x1080"
+            std::sscanf(shape, "%dx%d", &w, &h);
         SetWindowSize(w, h);
         if (mw > 0 && mh > 0)
         {
@@ -672,10 +674,10 @@ void main()
         if (!g_fsr.tried)
         {
             g_fsr.tried = true;
-            g_fsr.easu = LoadShaderFromMemory(nullptr, kEasuFs);
-            g_fsr.rcas = LoadShaderFromMemory(nullptr, kRcasFs);
-            g_fsr.resample = LoadShaderFromMemory(nullptr, kResampleFs);
-            g_fsr.hard = LoadShaderFromMemory(nullptr, kSharpFs);
+            g_fsr.easu = ps2xLoadShader(kEasuFs);
+            g_fsr.rcas = ps2xLoadShader(kRcasFs);
+            g_fsr.resample = ps2xLoadShader(kResampleFs);
+            g_fsr.hard = ps2xLoadShader(kSharpFs);
             g_fsr.ok = IsShaderValid(g_fsr.easu) && IsShaderValid(g_fsr.rcas) && IsShaderValid(g_fsr.resample) && IsShaderValid(g_fsr.hard);
             if (g_fsr.ok)
             {

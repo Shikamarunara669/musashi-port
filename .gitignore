@@ -46,3 +46,7 @@ ps2x_settings.ini
 ps2x_vk_cache.bin
 *.bin
 *.raw
+
+# The key of the Android app
+*.keystore
+*.apk

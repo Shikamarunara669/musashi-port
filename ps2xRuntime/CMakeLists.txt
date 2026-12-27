@@ -73,6 +73,7 @@ else()
 
     if(PS2X_IS_ANDROID)
         set(PLATFORM "Android" CACHE STRING "" FORCE)
+        set(OPENGL_VERSION "ES 3.0" CACHE STRING "" FORCE)
     endif()
 
     FetchContent_Declare(
@@ -82,6 +83,11 @@ else()
         GIT_PROGRESS TRUE
     )
     FetchContent_MakeAvailable(raylib)
+    if(PS2X_IS_ANDROID) # OpenGL ES 3, touch controls, full paths (patches/raylib-android; raylib 5.5, zlib licence)
+        configure_file(patches/raylib-android/rcore_android.c "${raylib_SOURCE_DIR}/src/platforms/rcore_android.c" COPYONLY)
+        configure_file(patches/raylib-android/utils.c "${raylib_SOURCE_DIR}/src/utils.c" COPYONLY)
+        target_compile_definitions(raylib PRIVATE glDrawBuffersEXT=glDrawBuffers)
+    endif()
 
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
@@ -238,7 +244,7 @@ else()
     target_link_libraries(ps2_host_backend INTERFACE raylib)
 
     if(PS2X_IS_ANDROID)
-        target_link_libraries(ps2_host_backend INTERFACE log android)
+        target_link_libraries(ps2_host_backend INTERFACE log android GLESv3)
     endif()
 endif()
 
@@ -253,6 +259,12 @@ option(PS2X_ENABLE_FFMPEG "Enable FFmpeg-backed MPEG video decoding" ${PS2X_ENAB
 if(NOT PS2X_ENABLE_FFMPEG)
     message(STATUS "FFmpeg disabled; MPEG video decode falls back to stub frames")
     add_library(ffmpeg INTERFACE)
+elseif(PS2X_IS_ANDROID) # built beforehand (android/build-ffmpeg.sh)
+    set(PS2X_ANDROID_FFMPEG "" CACHE PATH "Folder with FFmpeg's include and lib for this processor")
+    add_library(ffmpeg INTERFACE)
+    target_include_directories(ffmpeg INTERFACE "${PS2X_ANDROID_FFMPEG}/include")
+    target_link_libraries(ffmpeg INTERFACE "${PS2X_ANDROID_FFMPEG}/lib/libswscale.a" "${PS2X_ANDROID_FFMPEG}/lib/libavcodec.a"
+        "${PS2X_ANDROID_FFMPEG}/lib/libswresample.a" "${PS2X_ANDROID_FFMPEG}/lib/libavutil.a" m)
 elseif(WIN32)
     include(ExternalProject)
 
@@ -632,6 +644,8 @@ endif()
 
 if(PS2X_IS_ANDROID)
     target_sources(ps2EntryRunner PRIVATE src/lib/ps2_android_runtime.cpp)
+    target_include_directories(ps2EntryRunner PRIVATE ${ANDROID_NDK}/sources/android/native_app_glue)
+    set_source_files_properties(src/lib/ps2_android_runtime.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE SKIP_PRECOMPILE_HEADERS TRUE)
 endif()
 
 install(TARGETS ps2_runtime ps2EntryRunner

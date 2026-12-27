@@ -301,6 +301,55 @@ struct GSSpriteHookResult
 namespace GSPgs { bool Active(); void SetSoftFrame(float amount, float picture); void SetSpriteHookWorld(bool world); void SetSpriteHook(bool (*hook)(const GSSpriteHookInfo &, GSSpriteHookResult &)); }
 namespace
 {
+    // The rescue list has 28 people, but the game also fills in what comes after them (test entries of the developers, or two
+    // more unknown people). In 4:3 they stand just outside the picture, in 16:9 at its right edge: no picture, no name.
+    // dispRescueFaceSprt__8CBF2Menuii (MenuDLL, every frame): a0 = menu, a1 = place in the list (0 .. 7).
+    struct RescueListHook
+    {
+        static constexpr uint32_t ADDR = 0x01EED210u;
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        static void call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+        {
+            const uint32_t menu = getRegU32(ctx, 4) & 0x1FFFFFFFu, place = getRegU32(ctx, 5);
+            orig(rdram, ctx, rt);
+            if (menu == 0u || menu + 0x360u > PS2_RAM_SIZE || place > 7u)
+                return;
+            const auto rd = [&](uint32_t a) { uint32_t v = 0u; if ((a &= 0x1FFFFFFFu) + 4u <= PS2_RAM_SIZE) std::memcpy(&v, rdram + a, 4u); return v; };
+            const auto wr = [&](uint32_t a, uint32_t v) { if ((a &= 0x1FFFFFFFu) + 4u <= PS2_RAM_SIZE) std::memcpy(rdram + a, &v, 4u); };
+            const bool sliding = static_cast<int32_t>(rd(menu + 0x318u)) > 0;
+            const uint32_t person = place >= 6u && sliding ? rd(menu + 0x310u) * 2u + place - 5u : rd(menu + 0x31Cu) * 2u + place + 1u;
+            if (person <= 28u || person > 64u)
+                return;
+            if (const uint32_t faces = rd(menu + 0x304u)) // the picture: its two corners in one point
+            {
+                const uint32_t f = faces + place * 0x50u;
+                wr(f + 0x34u, rd(f + 0x28u));
+                wr(f + 0x38u, rd(f + 0x2Cu));
+            }
+            if (const uint32_t fades = rd(menu + 0x308u)) // its lower rows, which fade out
+            {
+                const uint32_t f = fades + place * 0x78u;
+                for (uint32_t k : {0x34u, 0x40u, 0x4Cu})
+                {
+                    wr(f + k, rd(f + 0x28u));
+                    wr(f + k + 4u, rd(f + 0x2Cu));
+                }
+            }
+            uint32_t line = rd(menu + 0x2F0u); // the name: line place + 1 of the page's list of texts
+            for (uint32_t k = 0; k <= place && line != 0u; ++k)
+                line = rd(line);
+            const uint32_t text = line != 0u ? rd(line + 0x28u) & 0x1FFFFFFFu : 0u;
+            if (text != 0u && text < PS2_RAM_SIZE)
+                rdram[text] = 0u;
+        }
+        static void install(PS2Runtime &rt)
+        {
+            orig = rt.lookupFunction(ADDR);
+            if (orig)
+                rt.replaceFunction(ADDR, &RescueListHook::call);
+        }
+    };
+
     struct MenuDllFixHook
     {
         static inline PS2Runtime::RecompiledFunction origLoad = nullptr;  // FUN_00132588
@@ -357,6 +406,8 @@ namespace
                 rt->replaceFunction(a, nullptr);
             if (!ps2xDllSelect(*rt, name))
                 std::fprintf(stderr, "[dll] NO RECOMPILED CODE for %s\n", name);
+            else if (fixed != kSpareDllSlot && std::strstr(name, "MenuDLL"))
+                RescueListHook::install(*rt);
             std::fprintf(stderr, "[dll] %s copied 0x%x -> 0x%x (%u bytes) before relocation%s\n", name, hdr, fixed, endOff,
                          fixed == kSpareDllSlot ? " (spare slot: not recompiled yet)" : "");
             return fixed;

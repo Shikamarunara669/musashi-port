@@ -178,6 +178,49 @@ bool ps2xSetupReady(const std::filesystem::path &dir, std::filesystem::path &ima
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
+#if defined(__APPLE__)
+// Where an app keeps the disc's files, saves, settings and textures: beside itself if they are there already (built with
+// "Build Musashi"), otherwise ~/Library/Application Support/Musashi. An app is not written to, and macOS may start a
+// downloaded one from a hidden read-only place. The menu's pictures and the languages travel in Contents/Resources/files.
+static std::filesystem::path macData(const std::filesystem::path &contents)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const char *home = std::getenv("HOME");
+    fs::path dir = contents.parent_path().parent_path();
+    if (!fs::is_directory(dir / "disc", ec) && !fs::is_directory(dir / "textures" / "menu", ec) && home)
+        dir = fs::path(home) / "Library" / "Application Support" / "Musashi";
+    fs::create_directories(dir, ec);
+    const fs::path from = contents / "Resources" / "files";
+    for (fs::recursive_directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec))
+    {
+        std::error_code e;
+        const fs::path to = dir / it->path().lexically_relative(from);
+        if (it->is_directory(e))
+            fs::create_directories(to, e);
+        else if (const auto size = it->file_size(e); !e && (fs::file_size(to, e) != size || e))
+            fs::copy_file(it->path(), to, fs::copy_options::overwrite_existing, e);
+    }
+    // Saves of the first Mac version, once.
+    const fs::path old = home ? fs::path(home) / "Musashi Port" / "console" / "disc" / "mc0" : fs::path();
+    std::error_code e;
+    if (!old.empty() && fs::is_directory(old, e) && !fs::exists(dir / "disc" / "mc0", e))
+    {
+        fs::create_directories(dir / "disc", e);
+        fs::copy(old, dir / "disc" / "mc0", fs::copy_options::recursive, e);
+        std::cerr << "[main] saves of the earlier version copied" << std::endl;
+    }
+    // And its remade textures: a second name for the same files, no space needed.
+    const fs::path packs = home ? fs::path(home) / "PS2Recomp" / "out" / "release" / "ps2xRuntime" / "textures" : fs::path();
+    if (!packs.empty() && !fs::exists(dir / "textures" / "new.pak", e))
+        for (const char *name : {"new.pak", "new.pak.more", "before.pak", "before.pak.more"})
+        {
+            fs::create_directories(dir / "textures", e);
+            fs::create_hard_link(packs / name, dir / "textures" / name, e);
+        }
+    return dir;
+}
+#endif
 #if defined(__ANDROID__)
 std::string ps2xAndroidFiles(); // ps2_android_runtime.cpp
 void ps2xAndroidUnpack();
@@ -244,7 +287,7 @@ int main(int argc, char *argv[])
         std::filesystem::path dir = self.parent_path();
 #endif
 #if defined(__APPLE__)
-        // Musashi.app/Contents/MacOS/Musashi: the game's files lie beside the app, Vulkan (MoltenVK) in it.
+        // Musashi.app/Contents/MacOS/Musashi: Vulkan (MoltenVK) lies in the app, the game's files where macData() says.
         std::error_code found;
         for (const std::filesystem::path &lib : {dir / "../Frameworks/libMoltenVK.dylib", dir / "libMoltenVK.dylib",
                                                  std::filesystem::path("/opt/homebrew/lib/libMoltenVK.dylib")})
@@ -256,7 +299,10 @@ int main(int argc, char *argv[])
         setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0", 0);
         setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "1", 0);
         if (dir.filename() == "MacOS" && dir.parent_path().parent_path().extension() == ".app")
-            dir = dir.parent_path().parent_path().parent_path();
+        {
+            dir = macData(dir.parent_path());
+            setenv("PS2X_HOME", dir.c_str(), 1); // ps2xSettingsDir()
+        }
         // The screen stays on while the game runs (a controller does not count as activity).
         if (std::system(("caffeinate -d -w " + std::to_string(getpid()) + " >/dev/null 2>&1 &").c_str()) != 0)
             std::cerr << "[main] no caffeinate" << std::endl;

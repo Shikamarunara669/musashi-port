@@ -123,13 +123,8 @@ static std::string ps2xSettingsDir()
     while (d.size() > 1 && (d.back() == '/' || d.back() == '\\'))
         d.pop_back();
 #if defined(__APPLE__)
-    const std::string inside = "/Contents/MacOS"; // in an app: the files lie beside the app
-    if (d.size() > inside.size() + 4 && d.compare(d.size() - inside.size(), inside.size(), inside) == 0)
-    {
-        const std::string app = d.substr(0, d.size() - inside.size());
-        if (app.compare(app.size() - 4, 4, ".app") == 0 && app.rfind('/') != std::string::npos)
-            d = app.substr(0, std::max<size_t>(1, app.rfind('/')));
-    }
+    if (const char *data = std::getenv("PS2X_HOME")) // main.cpp: the app's own folder
+        return data;
 #endif
     return d;
 }

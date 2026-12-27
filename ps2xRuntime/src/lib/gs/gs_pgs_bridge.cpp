@@ -591,6 +591,13 @@ namespace
             info.quad_resolution_scanout = m_curQuad && m_curSuperSampling == 16;
             m_iface.flush();
             ParallelGS::ScanoutResult res = m_iface.vsync(info);
+            // Pictures of our own (button signs, the wide title): textures/menu/pictures.pak, whatever textures are chosen.
+            if (!m_picturesTried && !g_ps2xPgsTexturePack.empty())
+            {
+                m_picturesTried = true;
+                const std::string pack = g_ps2xPgsTexturePack.substr(0, g_ps2xPgsTexturePack.find_last_of("/\\") + 1) + "menu/pictures.pak";
+                std::fprintf(stderr, "[pictures] %s\n", m_iface.set_picture_pack(pack.c_str()) ? "open" : "none");
+            }
             // New textures switched on or off in the settings menu.
             if (const bool wantTex = g_ps2xPgsNewTextures.load(std::memory_order_relaxed) && !g_ps2xPgsTexturePack.empty(); wantTex != m_newTextures)
             {
@@ -845,6 +852,7 @@ namespace
         Context m_ctx;
         Device m_device;
         ParallelGS::GSInterface m_iface;
+        bool m_picturesTried = false;
         bool m_newTextures = false;
         struct Pending
         {

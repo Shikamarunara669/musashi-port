@@ -1,3 +1,4 @@
+#include <cmath>
 // Headless replayer for PS2X_PGS_RECORD streams: feeds the recorded GS traffic to paraLLEl-GS exactly like
 // gs_pgs_bridge.cpp does, times every record, and writes scanouts as PPM files.
 // usage: pgs-replay stream.bin outdir [dumpEvery=50] [maxVsync=0]
@@ -39,6 +40,17 @@ static bool hookLog(const GSSpriteHookInfo &i, GSSpriteHookResult &)
 	if (same) printf("HOOK x%u fbp %x tex %09llx z %x rgb %06x %s%s [%.0f %.0f %.0f %.0f]\n", same, last.fbp, (unsigned long long)(last.tex0 & 0x3ffffffffull), last.zmax, last.rgb, last.textured ? "tex" : "flat", last.reads_frame ? " READS" : "", last.x0, last.y0, last.x1, last.y1);
 	last = i; same = 1; return false;
 }
+// PGS_PICTURES=<pictures.pak> PGS_SIGNS=<0..2> PGS_TITLE=<4:3 / picture shape>: tries the port's pictures on a recording.
+#include "../../../src/lib/musashi_pictures.inl"
+static int test_style = 0;
+static float test_title = 0.0f;
+static bool test_hook(const GSSpriteHookInfo &s, GSSpriteHookResult &r)
+{
+	const bool moved = test_title > 0.0f && musashiTitlePlace(s, r, test_title);
+	musashiSign(s, moved, r, test_style);
+	return moved;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 3)
@@ -82,6 +94,13 @@ int main(int argc, char **argv)
 	if (!iface.init(&device, opts))
 		return 4;
 
+	if (getenv("PGS_PICTURES"))
+	{
+		fprintf(stderr, "[pictures] %d\n", int(iface.set_picture_pack(getenv("PGS_PICTURES"))));
+		test_style = getenv("PGS_SIGNS") ? atoi(getenv("PGS_SIGNS")) : 0;
+		test_title = getenv("PGS_TITLE") ? float(atof(getenv("PGS_TITLE"))) : 0.0f;
+		iface.set_sprite_hook(&test_hook);
+	}
 	{ DebugMode dm = {}; dm.disable_sampler_feedback = getenv("PGS_NOFB") != nullptr; dm.deterministic_timeline_query = getenv("PGS_DET") != nullptr; dm.timestamps = getenv("PGS_TS") != nullptr; iface.set_debug_mode(dm); }
 	auto W0 = [&](unsigned a, uint64_t v) { iface.write_register(RegisterAddr(a), v); };
 	auto synth = [&]() {

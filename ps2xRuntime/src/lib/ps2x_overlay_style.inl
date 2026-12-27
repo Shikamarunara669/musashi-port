@@ -50,6 +50,12 @@
         };
         g_skin.sheet = picture("sheet.png");
         g_skin.icons = picture("icons.png");
+        if (FileExists((dir + "/signs.png").c_str()))
+        {
+            g_signs = LoadTexture((dir + "/signs.png").c_str());
+            GenTextureMipmaps(&g_signs);
+            SetTextureFilter(g_signs, TEXTURE_FILTER_TRILINEAR);
+        }
         FILE *f = std::fopen((dir + "/font.txt").c_str(), "r");
         if (!f)
             return;
@@ -287,7 +293,7 @@
         p.u = u;
         const float e = 1.0f - g_st.anim;
         p.a = 1.0f - e * e;
-        p.rowH = u * 1.52f;
+        p.rowH = u * std::min(1.52f, 18.8f / static_cast<float>(std::max(1, rows)));
         const float pw = std::min(W * 0.9f, u * 33.0f);
         const float ph = std::min(u * 24.1f, u * 2.2f + p.rowH * static_cast<float>(rows) + u * 3.1f);
         const float bottom = H * 0.5f + u * 11.9f;
@@ -325,8 +331,10 @@
         const float ty = tabs.y + tabs.height * 0.5f;
         sideArrow(Vector2{tabs.x - u * 0.35f, ty}, u * 1.7f, false, p.a);
         sideArrow(Vector2{tabs.x + tabs.width + u * 0.25f, ty}, u * 1.7f, true, p.a);
-        keyTag("L1", Rectangle{tabs.x + u * 0.95f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
-        keyTag("R1", Rectangle{tabs.x + tabs.width - u * 2.65f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
+        if (!signCell(0, 1, 2, Vector2{tabs.x + u * 1.8f, ty}, u * 1.25f, p.a))
+            keyTag("L1", Rectangle{tabs.x + u * 0.95f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
+        if (!signCell(2, 1, 2, Vector2{tabs.x + tabs.width - u * 1.8f, ty}, u * 1.25f, p.a))
+            keyTag("R1", Rectangle{tabs.x + tabs.width - u * 2.65f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
         for (int i = 0; i < 2; ++i)
         {
             const float cx = tabs.x + tabs.width * (i == 0 ? 0.35f : 0.65f);

@@ -66,6 +66,8 @@ std::atomic<bool (*)(uint8_t *, int)> g_ps2xLevelSet{nullptr};
 // whether the picture has that shape now
 // (movies and title screens stay 4:3). HUD size in percent, for the game's own scaling of its 2D parts.
 std::atomic<bool (*)(uint8_t *, float, int)> g_ps2xWideFn{nullptr};
+// Button signs shown now: 0 PlayStation (the game's own), 1 Xbox, 2 Nintendo.
+std::atomic<int> g_ps2xButtonStyle{0};
 std::atomic<int> g_ps2xCheatCount{0}; // set by the bridge at init: SSAA can change live
 
 namespace ps2xov
@@ -78,6 +80,7 @@ namespace ps2xov
         int ssaa = 0;         // 0 automatic, 1, 2, 4, 8, 16
         int aspect = 0;       // 0 4:3, 1 16:9 stretched, 2 fill window, 3 16:9 wide (the camera sees more), 4 16:10 wide
         int hud = 100;        // HUD size in percent
+        int buttons = 0;      // button signs: 0 those of the connected controller, 1 PlayStation, 2 Xbox, 3 Nintendo
         bool blur = false;    // the game's own background blur
         bool newTex = true;   // the textures of the pack, if there is one
         int filter = 2;       // 0 sharp (nearest), 1 smooth (bilinear), 2 FSR 1.0 (EASU upscale + RCAS sharpen)
@@ -86,6 +89,15 @@ namespace ps2xov
         bool frameGen = false; // a generated picture between two of the game's (screens above 60 Hz)
         uint32_t cheats = 0;  // bit i: cheat i of the game's list is on
     };
+
+    static const char *const kButtonNames[4] = {"auto", "playstation", "xbox", "nintendo"};
+    static int buttonsByName(const std::string &name)
+    {
+        for (int i = 1; i < 4; ++i)
+            if (name == kButtonNames[i])
+                return i;
+        return 0;
+    }
 
     struct Mode
     {
@@ -131,6 +143,7 @@ namespace ps2xov
                     else if (k == "ssaa") g_set.ssaa = (v == "auto") ? 0 : (n == 2 || n == 4 || n == 8 || n == 16) ? n : 1;
                     else if (k == "aspect") g_set.aspect = (v == "16:9") ? 1 : (v == "fill") ? 2 : (v == "wide") ? 3 : (v == "wide16:10") ? 4 : 0;
                     else if (k == "hud_size") g_set.hud = std::max(50, std::min(150, n));
+                    else if (k == "button_icons") g_set.buttons = buttonsByName(v);
                     else if (k == "background_blur") g_set.blur = (v == "original");
                     else if (k == "textures") g_set.newTex = (v != "original");
                     else if (k == "filter") g_set.filter = (v == "sharp") ? 0 : (v == "smooth") ? 1 : 2;
@@ -182,6 +195,7 @@ namespace ps2xov
                 std::fprintf(f, "ssaa = %d\n", g_set.ssaa);
             std::fprintf(f, "aspect = %s\n", g_set.aspect == 1 ? "16:9" : g_set.aspect == 2 ? "fill" : g_set.aspect == 3 ? "wide" : g_set.aspect == 4 ? "wide16:10" : "4:3");
             std::fprintf(f, "hud_size = %d\n", g_set.hud);
+            std::fprintf(f, "button_icons = %s\n", kButtonNames[g_set.buttons]);
             std::fprintf(f, "background_blur = %s\n", g_set.blur ? "original" : "off");
             std::fprintf(f, "textures = %s\n", g_set.newTex ? "new" : "original");
             std::fprintf(f, "filter = %s\n", g_set.filter == 0 ? "sharp" : g_set.filter == 1 ? "smooth" : "fsr");
@@ -369,8 +383,50 @@ namespace ps2xov
         Select,
         DPad
     };
+    // Which signs the connected controller has. (Without one: the PlayStation's, like the game.)
+    static int connectedStyle()
+    {
+        static double next = 0.0;
+        static int style = 0;
+        if (GetTime() < next)
+            return style;
+        next = GetTime() + 0.5;
+        style = 0;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!IsGamepadAvailable(i))
+                continue;
+            const char *raw = GetGamepadName(i);
+            std::string name = raw ? raw : "";
+            for (char &ch : name)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            const auto has = [&name](const char *w) { return name.find(w) != std::string::npos; };
+            if (has("nintendo") || has("switch") || has("joy-con") || has("pro controller"))
+                style = 2;
+            else if (has("xbox") || has("xinput") || has("x-box") || has("microsoft"))
+                style = 1;
+            break;
+        }
+        return style;
+    }
+    // The signs of the other controllers (textures/menu/signs.png, see musashi/tools/button_signs.py): cell of 128 x 128.
+    static Texture2D g_signs{};
+    static bool signCell(int col, int row, int cells, Vector2 c, float h, float a)
+    {
+        const int style = g_ps2xButtonStyle.load(std::memory_order_relaxed);
+        if (style == 0 || g_signs.id == 0)
+            return false;
+        const float w = h * static_cast<float>(cells);
+        DrawTexturePro(g_signs, Rectangle{col * 128.0f, (row + (style - 1) * 4) * 128.0f, cells * 128.0f, 128.0f},
+                       Rectangle{c.x - w * 0.5f, c.y - h * 0.5f, w, h}, Vector2{0.0f, 0.0f}, 0.0f, Color{255, 255, 255, static_cast<unsigned char>(255.0f * a)});
+        return true;
+    }
+
     static void buttonIcon(Vector2 c, float r, Btn b)
     {
+        if ((b == Btn::Cross || b == Btn::Circle || b == Btn::Triangle || b == Btn::Select) &&
+            signCell(b == Btn::Cross ? 0 : b == Btn::Circle ? 1 : b == Btn::Triangle ? 3 : 4, 0, 1, c, r * 2.45f, 1.0f))
+            return;
         DrawCircleV(c, r, Color{20, 24, 40, 230});
         DrawCircleLinesV(c, r, kGoldDim);
         const float k = r * 0.5f;
@@ -614,7 +670,7 @@ void main()
         I_SSAA,
         I_FILTER,
         I_ASPECT,
-        I_HUD, I_TEX, I_BLUR,
+        I_HUD, I_BUTTONS, I_TEX, I_BLUR,
         I_VSYNC,
         I_FGEN,
         I_FPS,
@@ -774,7 +830,7 @@ void main()
     static bool sameSettings(const Settings &a, const Settings &b)
     {
         return a.winMode == b.winMode && a.resW == b.resW && a.resH == b.resH && a.internalRes == b.internalRes &&
-               a.ssaa == b.ssaa && a.aspect == b.aspect && a.hud == b.hud && a.newTex == b.newTex && a.blur == b.blur && a.filter == b.filter && a.vsync == b.vsync && a.frameGen == b.frameGen && a.fps == b.fps;
+               a.ssaa == b.ssaa && a.aspect == b.aspect && a.hud == b.hud && a.buttons == b.buttons && a.newTex == b.newTex && a.blur == b.blur && a.filter == b.filter && a.vsync == b.vsync && a.frameGen == b.frameGen && a.fps == b.fps;
     }
 
     static void openMenu()
@@ -888,6 +944,9 @@ void main()
         }
         case I_HUD:
             p.hud = std::max(50, std::min(150, p.hud + dir * 10));
+            break;
+        case I_BUTTONS:
+            p.buttons = (p.buttons + dir + 4) % 4;
             break;
         case I_TEX:
             if (!g_ps2xPgsTexturePack.empty())
@@ -1038,6 +1097,15 @@ void main()
                 else { std::snprintf(buf, sizeof(buf), "%d%%", p.hud); value = buf; }
                 changed = p.hud != s.hud;
                 break;
+            case I_BUTTONS:
+            {
+                static const char *const kStyle[3] = {"PlayStation", "Xbox", "Nintendo"};
+                label = "Button icons";
+                if (p.buttons == 0) { std::snprintf(buf, sizeof(buf), "Auto  (%s)", kStyle[connectedStyle()]); value = buf; }
+                else value = kStyle[p.buttons - 1];
+                changed = p.buttons != s.buttons;
+                break;
+            }
             case I_TEX:
                 label = "Textures";
                 if (g_ps2xPgsTexturePack.empty()) { value = "Original"; enabled = false; }
@@ -1066,6 +1134,7 @@ void main()
         case I_FILTER: hint = p.filter == 2 ? "AMD FSR 1.0: edge-aware upscale + sharpening" : p.filter == 1 ? "Bilinear blending" : "Crisp pixels, no blending"; break;
         case I_ASPECT: hint = p.aspect == 4 ? "For 16:10 screens like MacBooks: more at the sides, nothing stretched" : p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
         case I_HUD: hint = "Health dials and radar"; break;
+        case I_BUTTONS: hint = p.buttons == 0 ? "Those of the controller you use" : "Shown in the game's texts and menus"; break;
         case I_BLUR: hint = "Off: no ghost images"; break;
         case I_VSYNC: hint = "On avoids tearing"; break;
         case I_FGEN: hint = ps2xfg::screenFast() ? "Smoother; controls half a frame later" : ps2xfg::possible() ? "This screen is too slow to show them all" : "No effect on this 60 Hz screen"; break;
@@ -1201,6 +1270,7 @@ void main()
         const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f));
         ensureFonts(static_cast<int>(u * 1.1f));
         loadSkin();
+        const bool sign = g_signs.id != 0 && g_ps2xButtonStyle.load(std::memory_order_relaxed) != 0;
         // Narrow and two lines high, so that it stays beside the game's own help bar: the button above, what it does below.
         const char *t = "Settings";
         const float fs = u * 0.72f, ks = u * 0.54f;
@@ -1208,7 +1278,10 @@ void main()
         const float bw = std::max(kw, tw) + u * 0.95f, bh = u * 2.15f;
         const Rectangle r{W - bw - u * 0.35f, H - bh - u * 0.45f, bw, bh};
         pill(r, u, kTanL, kTanR, 1.0f, u * 0.55f);
-        keyTag("SELECT", Rectangle{r.x + (bw - kw) * 0.5f, r.y + u * 0.3f, kw, u * 0.76f}, ks);
+        if (sign)
+            buttonIcon(Vector2{r.x + bw * 0.5f, r.y + u * 0.72f}, u * 0.46f, Btn::Select);
+        else
+            keyTag("SELECT", Rectangle{r.x + (bw - kw) * 0.5f, r.y + u * 0.3f, kw, u * 0.76f}, ks);
         gameText(t, Vector2{r.x + bw * 0.5f, r.y + bh - u * 0.65f}, fs, 0.5f, kInk);
     }
 
@@ -1696,6 +1769,7 @@ void main()
                 else if (key == "vsync") p.vsync = n != 0;
                 else if (key == "hud_size") p.hud = n;
                 else if (key == "frame_generation") p.frameGen = n != 0;
+                else if (key == "button_icons") p.buttons = buttonsByName(val);
                 else if (key == "textures") p.newTex = val != "original";
             }
             std::fclose(f);
@@ -1828,6 +1902,7 @@ void main()
         const bool allowed = allowedFn && rdram && allowedFn(rdram);
         g_ps2xOverlayPromptVisible.store(allowed && !g_st.open);
 
+        g_ps2xButtonStyle.store(g_set.buttons == 0 ? connectedStyle() : g_set.buttons - 1, std::memory_order_relaxed);
         uiScript();
         if (g_st.releaseGuard && !anythingHeld())
         {

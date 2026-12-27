@@ -281,6 +281,7 @@ extern std::atomic<int (*)(const uint8_t *)> g_ps2xLevelGet;
 extern std::atomic<bool (*)(uint8_t *, int)> g_ps2xLevelSet;
 extern std::atomic<uint32_t> g_ps2xLateReadbackRa; // Kernel/Stubs/GS.cpp
 extern std::atomic<bool (*)(uint8_t *, float, int)> g_ps2xWideFn;
+extern std::atomic<int> g_ps2xButtonStyle;
 extern std::atomic<bool> g_ps2xGameBlur;
 extern std::atomic<int64_t> g_ps2xMpegLastActiveNs; // ps2_pad.cpp
 // Same as in third_party/parallel-gs/gs/gs_interface.hpp.
@@ -293,10 +294,17 @@ struct GSSpriteHookInfo
     uint32_t fbp;
     bool textured, reads_frame, line;
     float x0, y0, x1, y1;
+    bool sprite;
+    float u0, v0, u1, v1;
+    uint32_t pictures;
 };
 struct GSSpriteHookResult
 {
     float ax, ay, sx, sy;
+    bool skip;
+    uint32_t picture;
+    float px0, py0, px1, py1, pu0, pv0, pu1, pv1, pw, ph;
+    bool plain, soft;
 };
 namespace GSPgs { bool Active(); void SetSoftFrame(float amount, float picture); void SetSpriteHookWorld(bool world); void SetSpriteHook(bool (*hook)(const GSSpriteHookInfo &, GSSpriteHookResult &)); }
 namespace
@@ -548,9 +556,13 @@ namespace
     std::atomic<int> g_musashiPiecesFrames{0};
 
     bool musashiPlace(const GSSpriteHookInfo &s, GSSpriteHookResult &r);
+#include "musashi_pictures.inl"
+    std::atomic<uint32_t> g_musashiPictures{0u};
+
     bool musashiSprite(const GSSpriteHookInfo &s, GSSpriteHookResult &r) // GS thread
     {
         const bool moved = musashiPlace(s, r);
+        musashiSign(s, moved, r, g_ps2xButtonStyle.load(std::memory_order_relaxed));
         if (FILE *f = g_musashiPieces.load(std::memory_order_acquire))
         {
             static uint32_t lastFbp = 0u;
@@ -574,6 +586,10 @@ namespace
 
     bool musashiPlace(const GSSpriteHookInfo &s, GSSpriteHookResult &r)
     {
+        if (s.sprite)
+            g_musashiPictures.store(s.pictures, std::memory_order_relaxed);
+        if (!s.world && g_musashiMode.load(std::memory_order_relaxed) < 0x60u)
+            return g_musashiWide.load(std::memory_order_relaxed) && musashiTitlePlace(s, r, g_musashiSqueeze.load(std::memory_order_relaxed));
         static bool twoD = false, onFrame = false;
         static bool bubble = false, bubbleFill = false; // a speech bubble has begun: what follows is not the HUD
         static float bubbleX = 256.0f;
@@ -742,8 +758,14 @@ namespace
         std::memcpy(&mode, rdram + 0x2DDE48u, 4);
         std::memcpy(&aspect, rdram + kMusashiAspectX, 4);
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        const bool movie = now - g_ps2xMpegLastActiveNs.load(std::memory_order_relaxed) < 400000000ll;
-        const bool wide = shape > 1.4f && mode >= 0x60u && mode < 0x1000u && !movie; // in game, its menus and its save screen
+        // A movie: frames came lately, unless the title has begun since (it must not show in 4:3 for a moment first).
+        static uint32_t movieMode = 0u;
+        const int64_t sinceMovie = now - g_ps2xMpegLastActiveNs.load(std::memory_order_relaxed);
+        if (sinceMovie < 50000000ll)
+            movieMode = mode;
+        const bool movie = sinceMovie < 400000000ll && !(mode >= 0x0Du && mode < 0x20u && mode != movieMode);
+        const bool title = mode >= 0x0Au && mode < 0x20u && (g_musashiPictures.load(std::memory_order_relaxed) >> kPicTitle & 1u) != 0u;
+        const bool wide = shape > 1.4f && ((mode >= 0x60u && mode < 0x1000u) || title) && !movie; // in game, its menus and its save screen
         const float squeeze = wide ? (4.0f / 3.0f) / shape : 1.0f;
         const float target = 0.8f * squeeze;
         if (aspect > 0.5f && aspect < 0.9f && aspect != target) // set by GRAPHDEF::setupGraphDef
@@ -766,11 +788,11 @@ namespace
             g_musashiMenuBlur.store(false, std::memory_order_relaxed);
         const bool want = g_musashiMenuBlur.load(std::memory_order_relaxed);
         soft = want ? std::min(1.0f, soft + dt / 0.33f) : std::max(0.0f, soft - dt / 0.12f);
-        static bool title = false;
+        static bool titleSoft = false;
         if (want)
-            title = mode < 0x20u;
+            titleSoft = mode < 0x20u;
         const float eased = soft * soft * (3.0f - 2.0f * soft);
-        GSPgs::SetSoftFrame(title ? 0.0f : eased, title ? eased : 0.0f);
+        GSPgs::SetSoftFrame(titleSoft ? 0.0f : eased, titleSoft ? eased : 0.0f);
         return wide;
     }
 

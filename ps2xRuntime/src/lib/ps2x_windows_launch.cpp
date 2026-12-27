@@ -9,6 +9,8 @@
 #endif
 #include <windows.h>
 #include <tlhelp32.h>
+#include <commdlg.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -21,7 +23,52 @@
 #include <string>
 #include <vector>
 
+#pragma comment(lib, "comdlg32")
+#pragma comment(lib, "shell32")
+#pragma comment(lib, "ole32")
+
 namespace fs = std::filesystem;
+
+bool ps2xSetupReady(const fs::path &dir, fs::path &image); // ps2_runtime.cpp
+
+// For the setup: the usual "open file" window, and where a disc image may lie.
+bool ps2xPickDiscImage(void *window, fs::path &out)
+{
+    std::wstring name(32768, L'\0');
+    OPENFILENAMEW o{};
+    o.lStructSize = sizeof(o);
+    o.hwndOwner = static_cast<HWND>(window);
+    o.lpstrFilter = L"Disc image (*.iso)\0*.iso\0All files\0*.*\0";
+    o.lpstrFile = name.data();
+    o.nMaxFile = static_cast<DWORD>(name.size());
+    o.lpstrTitle = L"Musashi: Samurai Legend - choose your disc image";
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&o))
+        return false;
+    out = fs::path(name.c_str());
+    return true;
+}
+
+std::vector<fs::path> ps2xSearchRoots()
+{
+    std::vector<fs::path> roots;
+    for (const KNOWNFOLDERID &id : {FOLDERID_Downloads, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Profile})
+    {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)))
+            roots.emplace_back(p);
+        CoTaskMemFree(p);
+    }
+    const DWORD drives = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i)
+    {
+        const wchar_t root[] = {static_cast<wchar_t>(L'A' + i), L':', L'\\', 0};
+        const UINT kind = (drives >> i) & 1u ? GetDriveTypeW(root) : DRIVE_UNKNOWN;
+        if (kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE)
+            roots.emplace_back(root);
+    }
+    return roots;
+}
 
 static void setDefault(const wchar_t *name, const std::wstring &value)
 {
@@ -191,19 +238,6 @@ bool ps2xWindowsLaunch(int argc)
     std::error_code ec;
 
     const fs::path elf = dir / L"disc" / L"SLUS_209.83";
-    fs::path iso;
-    for (const auto &e : fs::directory_iterator(dir, ec))
-    {
-        std::wstring ext = e.path().extension().wstring();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-        if (ext == L".iso" && e.path().filename().wstring().rfind(L"._", 0) != 0)
-            iso = e.path();
-    }
-    if (!fs::exists(elf, ec) || iso.empty())
-    {
-        complain(L"The game's files are missing.\n\nNext to Musashi.exe there must be your disc image (.iso) and the folder \"disc\" with SLUS_209.83 in it.");
-        return true;
-    }
     HANDLE once = CreateMutexW(nullptr, FALSE, L"MusashiPortRunning");
     if (once && GetLastError() == ERROR_ALREADY_EXISTS)
     {
@@ -212,8 +246,53 @@ bool ps2xWindowsLaunch(int argc)
     }
 
     const fs::path base = fs::is_directory(dir.parent_path() / L"logs", ec) ? dir.parent_path() : dir;
-    backUpSaves(dir / L"disc" / L"mc0", base / L"saves-backup");
     fs::create_directories(base / L"logs", ec);
+    // This program again with these arguments; it ends before we go on. False: it could not be started.
+    const auto run = [&](const std::wstring &args, const fs::path &log, DWORD &code)
+    {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE out = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        if (out != INVALID_HANDLE_VALUE)
+        {
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdOutput = si.hStdError = out;
+        }
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"\"" + self + L"\" " + args;
+        const BOOL ok = CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi);
+        if (out != INVALID_HANDLE_VALUE)
+            CloseHandle(out);
+        if (!ok)
+        {
+            complain(L"The game could not be started.");
+            return false;
+        }
+        AllowSetForegroundWindow(pi.dwProcessId);
+        WaitForSingleObject(pi.hProcess, INFINITE); // holds the "already running" mark
+        code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    };
+    DWORD code = 0;
+    fs::path iso;
+    if (!ps2xSetupReady(dir, iso)) // the first start
+    {
+        const fs::path log = base / L"logs" / L"setup.log";
+        if (!run(L"--setup", log, code))
+            return true;
+        if (code != 78 || !ps2xSetupReady(dir, iso))
+        {
+            if (code != 0)
+                complain(L"The setup stopped because of an error.\n\nDetails are in " + log.wstring());
+            return true;
+        }
+    }
+
+    backUpSaves(dir / L"disc" / L"mc0", base / L"saves-backup");
     const fs::path log = base / L"logs" / L"play.log";
     fs::rename(log, base / L"logs" / L"play_prev.log", ec);
 
@@ -222,33 +301,13 @@ bool ps2xWindowsLaunch(int argc)
                               L"PS2X_GS_ROWLOCAL", L"PS2X_GS_TIGHT_SPANS", L"PS2X_GS_GPU"})
         setDefault(on, L"1");
 
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE out = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    if (out != INVALID_HANDLE_VALUE)
-    {
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdOutput = si.hStdError = out;
-    }
-    DWORD code = 77;
-    for (int turn = 0; code == 77 && turn < 2; ++turn) // 77: the launcher's settings need a new start, now straight into the game
-    {
-    if (turn == 1)
-        SetEnvironmentVariableW(L"PS2X_LAUNCHER", L"0");
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + self + L"\" \"" + elf.wstring() + L"\"";
-    if (!CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi))
-    {
-        complain(L"The game could not be started.");
+    if (!run(L"\"" + elf.wstring() + L"\"", log, code))
         return true;
-    }
-    AllowSetForegroundWindow(pi.dwProcessId);
-    WaitForSingleObject(pi.hProcess, INFINITE); // holds the "already running" mark
-    code = 0;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    if (code == 77) // the launcher's settings need a new start, now straight into the game
+    {
+        SetEnvironmentVariableW(L"PS2X_LAUNCHER", L"0");
+        if (!run(L"\"" + elf.wstring() + L"\"", log, code))
+            return true;
     }
     if (code != 0)
         complain(L"The game stopped because of an error.\n\nDetails are in " + log.wstring());

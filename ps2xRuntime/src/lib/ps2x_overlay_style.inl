@@ -21,16 +21,34 @@
     };
     static Skin g_skin;
 
+    // Where the menu's pictures are: beside the texture pack, or in textures/menu beside the settings file without one.
+    static std::string menuArtDir()
+    {
+        if (const char *v = std::getenv("PS2X_MENU_ART"))
+            return v;
+        if (!g_ps2xPgsTexturePack.empty())
+            return g_ps2xPgsTexturePack.substr(0, g_ps2xPgsTexturePack.find_last_of("/\\") + 1) + "menu";
+        const size_t cut = g_path.find_last_of("/\\");
+        return cut == std::string::npos ? std::string() : g_path.substr(0, cut) + "/textures/menu";
+    }
+
+    // Draws a picture whose alpha is the distance to the edge of the shape (spread: atlas pixels from far outside to far
+    // inside) with one output pixel of soft edge at every size.
+    static Shader fieldShader(int spread, float edge)
+    {
+        return LoadShaderFromMemory(nullptr, TextFormat(
+            "#version 330\nin vec2 fragTexCoord; in vec4 fragColor; uniform sampler2D texture0; out vec4 finalColor;\n"
+            "void main() { vec2 s = vec2(textureSize(texture0, 0)); vec2 g = fwidth(fragTexCoord * s);\n"
+            "float d = (texture(texture0, fragTexCoord).a - %.3f) * %d.0 / max(max(g.x, g.y), 0.001);\n"
+            "finalColor = vec4(fragColor.rgb, fragColor.a * clamp(d + 0.5, 0.0, 1.0)); }\n", static_cast<double>(edge), spread));
+    }
+
     static void loadSkin()
     {
         if (g_skin.tried)
             return;
         g_skin.tried = true;
-        std::string dir;
-        if (const char *v = std::getenv("PS2X_MENU_ART"))
-            dir = v;
-        else if (!g_ps2xPgsTexturePack.empty())
-            dir = g_ps2xPgsTexturePack.substr(0, g_ps2xPgsTexturePack.find_last_of("/\\") + 1) + "menu";
+        const std::string dir = menuArtDir();
         if (dir.empty() || !FileExists((dir + "/font.png").c_str()))
             return;
         const auto picture = [&](const char *name)
@@ -89,12 +107,7 @@
             if (g_skin.spread > 0)
             {
                 SetTextureFilter(fo.texture, TEXTURE_FILTER_BILINEAR);
-                // 0.516: strokes a touch lighter than traced (the menu's text is larger than the game's). One output pixel of soft edge at every size: distance in atlas pixels / atlas pixels per output pixel.
-                g_skin.letters = LoadShaderFromMemory(nullptr, TextFormat(
-                    "#version 330\nin vec2 fragTexCoord; in vec4 fragColor; uniform sampler2D texture0; out vec4 finalColor;\n"
-                    "void main() { vec2 s = vec2(textureSize(texture0, 0)); vec2 g = fwidth(fragTexCoord * s);\n"
-                    "float d = (texture(texture0, fragTexCoord).a - 0.516) * %d.0 / max(max(g.x, g.y), 0.001);\n"
-                    "finalColor = vec4(fragColor.rgb, fragColor.a * clamp(d + 0.5, 0.0, 1.0)); }\n", g_skin.spread));
+                g_skin.letters = fieldShader(g_skin.spread, 0.516f); // strokes a touch lighter than traced: the menu's text is larger than the game's
             }
             else
             {
@@ -289,6 +302,7 @@
         unsigned char dim;       // how dark the picture behind gets
         std::vector<Hint> help;  // from right to left; empty: the in-game menu's
         std::vector<Rectangle> tabAt, helpAt; // where they were drawn, for the mouse
+        bool turns = true;                    // L1 and R1 go from page to page
     };
     static const char *const kMenuTabs[2] = {"Display", "Cheats"};
     static Look g_look{kMenuTabs, 2, 33.0f, 195, {}, {}, {}};
@@ -304,12 +318,15 @@
         else
             DrawRectangleRoundedLinesEx(tabs, 1.0f, 12, std::max(1.5f, u * 0.14f), faded(Color{236, 140, 64, 255}, a));
         const float ty = tabs.y + tabs.height * 0.5f;
+        if (g_look.turns)
+        {
         sideArrow(Vector2{tabs.x - u * 0.35f, ty}, u * 1.7f, false, a);
         sideArrow(Vector2{tabs.x + tabs.width + u * 0.25f, ty}, u * 1.7f, true, a);
         if (!signCell(0, 1, 2, Vector2{tabs.x + u * 1.8f, ty}, u * 1.25f, a))
             keyTag("L1", Rectangle{tabs.x + u * 0.95f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
         if (!signCell(2, 1, 2, Vector2{tabs.x + tabs.width - u * 1.8f, ty}, u * 1.25f, a))
             keyTag("R1", Rectangle{tabs.x + tabs.width - u * 2.65f, ty - u * 0.5f, u * 1.7f, u * 1.0f}, u * 0.8f);
+        }
         float free = tabs.width - u * 6.2f;
         for (int i = 0; i < g_look.count; ++i)
             free -= textSize(g_look.tabs[i], fs).x;

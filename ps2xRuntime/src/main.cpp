@@ -170,6 +170,8 @@ bool ps2xWindowsLaunch(int argc); // ps2x_windows_launch.cpp
 
 #if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
 int ps2xLauncher(const char *name); // ps2_runtime.cpp
+bool ps2xSetup(const std::filesystem::path &dir);
+bool ps2xSetupReady(const std::filesystem::path &dir, std::filesystem::path &image);
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
@@ -185,6 +187,45 @@ int main(int argc, char *argv[])
     redirectStdioToLogcat();
 #endif
     setupTerminateLogger();
+
+#if !defined(PLATFORM_VITA) && !defined(__ANDROID__)
+    // "--setup [folder]": the first start (ps2x_setup.inl). 78: everything is in place now.
+    if (argc >= 2 && std::string(argv[1]) == "--setup")
+    {
+        std::error_code ec;
+        const bool done = ps2xSetup(argc >= 3 ? std::filesystem::path(argv[2]) : std::filesystem::current_path(ec));
+        std::cerr.flush();
+        std::_Exit(done ? 78 : 0);
+    }
+#if !defined(_WIN32)
+    // Started without a game: the files beside the program, after the setup if they are not there yet.
+    static std::string bootElf;
+    static char *bootArgs[3] = {argv[0], nullptr, nullptr};
+    if (argc < 2)
+    {
+        std::error_code ec;
+        std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (ec)
+            self = std::filesystem::absolute(argv[0], ec);
+        const std::filesystem::path dir = self.parent_path();
+        std::filesystem::path image;
+        if (!ps2xSetupReady(dir, image))
+        {
+            if (!ps2xSetup(dir) || !ps2xSetupReady(dir, image))
+                std::_Exit(0);
+        }
+        setenv("PS2X_CD_IMAGE", image.c_str(), 0);
+        for (const char *on : {"PS2X_VU_COMPILED", "PS2X_MTVU", "PS2X_GS_PGS", "PS2X_SIF_HWALIGN", "PS2X_GS_STRIPS", "PS2X_GS_ROWLOCAL",
+                               "PS2X_GS_TIGHT_SPANS", "PS2X_GS_GPU"})
+            setenv(on, "1", 0);
+        bootElf = (dir / "disc" / "SLUS_209.83").string();
+        bootArgs[1] = bootElf.data();
+        execv(self.c_str(), bootArgs); // anew, with a clean window
+        argc = 2;
+        argv = bootArgs;
+    }
+#endif
+#endif
 
     try
     {

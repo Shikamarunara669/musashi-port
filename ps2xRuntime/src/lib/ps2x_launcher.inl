@@ -30,10 +30,7 @@ namespace ps2xov
 
     static void launcherPictures()
     {
-        if (g_ps2xPgsTexturePack.empty())
-            return;
-        const char *art = std::getenv("PS2X_MENU_ART");
-        const std::string dir = art ? std::string(art) : g_ps2xPgsTexturePack.substr(0, g_ps2xPgsTexturePack.find_last_of("/\\") + 1) + "menu";
+        const std::string dir = menuArtDir();
         if (FileExists((dir + "/icon.png").c_str()))
         {
             Image im = LoadImage((dir + "/icon.png").c_str());
@@ -103,7 +100,7 @@ namespace ps2xov
         save();
     }
 
-    static void launcherBest()
+    static void launcherBest(bool wide)
     {
         Settings &p = g_st.pending;
         if (g_la.canUndo)
@@ -126,7 +123,7 @@ namespace ps2xov
         p.ssaa = 0;
         p.internalRes = 1;
         p.filter = 1;
-        p.aspect = shape < 1.45f || !g_ps2xWideFn.load() ? 0 : shape < 1.69f ? 4 : 3;
+        p.aspect = shape < 1.45f || !wide ? 0 : shape < 1.69f ? 4 : 3;
         p.newTex = true;
         p.blur = false;
         p.vsync = true;
@@ -358,7 +355,7 @@ namespace ps2xov
             return 0;
         }
         if (g_la.page == L_VIDEO && row == kVideoCount)
-            launcherBest();
+            launcherBest(g_ps2xWideFn.load() != nullptr);
         else
             launcherChange(row, 1);
         return 0;

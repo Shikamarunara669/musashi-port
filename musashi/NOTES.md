@@ -763,3 +763,8 @@ One command runs them all: console/regress.command (launch via .do_script). Outp
 - `PS2X_LAUNCHER=0` skips it. Tests skip it unless a file `launcher` is in the PS2X_LIVE_SNAP folder; `uireq` presses its buttons.
 - The GS starts before it: anti-aliasing from "Off" to anything else needs a new process. Exit code 77 (Windows: ps2x_windows_launch.cpp and game.bat start it again), execv elsewhere.
 - Pictures (not in the repo): `textures/menu/title.png` 2560x1440 and `icon.png`.
+
+## First start (27 Dec 2026)
+- `src/lib/ps2x_setup.inl`: opens when `disc/` or the image beside the program is missing (Windows: ps2x_windows_launch.cpp runs `Musashi.exe --setup`, exit 78 = done; elsewhere main.cpp when started without arguments). Drop, choose or find the .iso (SLUS-20983 only), read it once from start to end, hard link (same drive) or copy it beside the program, unpack the 16 files the port opens, each checked by size and CRC-32. Nothing is compiled: the translated code is in the program.
+- `textures/menu/loading.png` (not in the repo): the nine running poses and the words as distance fields, `musashi/tools/loading_art.py` from a recording of the loading screen.
+- Tests: `dropreq` (path) in the PS2X_LIVE_SNAP folder is a dropped file; `musashi/windows/First start test.bat` goes into `test\` and tries everything in an empty folder.

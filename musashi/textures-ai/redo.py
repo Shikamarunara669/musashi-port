@@ -1,0 +1,49 @@
+# the textures of failed.json again, each with its own prompt; four versions each: two amounts of smoothing, two seeds
+import sys; from plan import *
+END=" Keep the same composition: every shape stays at the same place and size, with the same colors. Hand-painted, lightly cel-shaded anime game art, crisp and clean, no pixel steps, no blur. Add nothing that is not in the picture: no faces, no figures, no text, no frame."
+Q={}
+def q(ks,p,sm=(.5,.9)):
+    for k in ks: Q[k]=(p+END,sm)
+LOAD="Redraw this sheet of orange silhouettes as sharp flat vector-like shapes: a small samurai boy with spiky hair running while holding a zigzag chain, and the brush-lettered words NOW LOADING below each. Each silhouette is one solid shape with only a smooth vertical color fade from light orange to red, no inner lines, no folds, no eyes."
+q((2,3,4),LOAD,(.4,.7))
+q((62,),"Redraw this ornamental panel: a pale gold plate with thin engraved flowing wave lines, glowing softly at the top center, enclosed by a clearly visible thin bevelled golden frame line all around and a pale lilac stone rim outside of it. The frame line must be complete on all four sides and the wave lines must stop at the frame.",(.3,.6))
+WALL="Redraw this plain wall surface: nearly even, smooth matte {} with only very faint, soft, broad color variations{}. It must stay calm and plain. No cracks, no peeling, no flakes, no pebbles, no lines."
+q((121,),WALL.format("warm off-white plaster",""),(.6,1.2)); q((142,),WALL.format("cream beige plaster"," and a few tiny shallow dents"),(.5,1.))
+q((561,),WALL.format("grey concrete"," and a few soft darker stains"),(.6,1.2))
+q((883,937,995),"Redraw this old wall surface: pale grey-green matte plaster, with a few thin, faint, shallow surface lines exactly where the picture shows them and soft broad color variations. It stays calm and light: do not add new cracks, do not make lines darker, no peeling.",(.5,1.))
+q((169,),"Redraw this white carved stone wall with rows of engraved zigzag bands and thin horizontal grooves. The right quarter of the picture is a separate, completely plain flat grey area with one small light square in it: leave that grey area empty and flat, the zigzags stop at its straight vertical edge.",(.3,.6))
+q((304,),"Redraw this picture of long glossy red hair, seen very close: only large smooth locks of red hair with broad soft pink highlights, pointed tips and blue-violet shadow between them. It is only hair: no face, no eyes, no skin.",(.5,.9))
+q((372,),"Redraw this view of the sky from very high up: a perfectly smooth gradient from black at the top through blue to a warm tan glow along the curved horizon, and a dark navy planet below with one clean smooth curved edge; three tiny stars at the top left. Only smooth gradients: no lines, no bands, no clouds.",(.6,1.5))
+q((375,),"Redraw this night view of the horizon from very high up: a perfectly smooth gradient from black at the top to a soft violet glow along the curved horizon, and a plain dark blue-grey planet below with one clean smooth curved edge. Only smooth gradients: no lines, no bands, no clouds.",(.6,1.5))
+q((551,),"Redraw this sheet of factory metal parts: riveted brown and olive metal plates, a glowing red and white light tube, black and yellow hazard stripes, and in the middle a small, bright, solid white plus sign with sharp edges on the hazard stripes. The white plus sign must stay pure white and clearly visible.",(.2,.4))
+q((571,),"Redraw this flat triangle: one plain triangle with a smooth vertical gradient from orange at the top to bright yellow at the bottom, perfectly straight sharp edges, no marks or dots inside, on a plain background.",(.5,.9))
+q((578,),"Redraw this sign sheet: three small light grey angular number glyphs, each with a small plain light grey triangle pointing down below it, perfectly flat solid grey with straight sharp edges, on a plain flat background.",(.2,.45))
+q((682,),"Redraw this grey-lilac metal control panel: riveted plates, a small vent, colored cables at the top right, and at the lower right a switch plate with a salmon triangle pointing up and a light blue triangle pointing down, both with perfectly straight smooth edges. Next to them small white lettering reads: a small up triangle and 2-B, a small down triangle and 2-11, and below it the word switch.",(.4,.7))
+q((769,),"Redraw this out-of-focus background of a volcanic cave: soft glowing red and orange clouds of fire above, dark rocky ground with a dark hollow in the middle and orange embers below. Painted with soft, smooth, flowing brush strokes, no round light balls, no squares, no blocks.",(.8,1.6))
+q((869,),"Redraw this square camouflage cloth: ragged diagonal patches of dark olive and bright yellow-green with crisp outlines on an olive ground, surrounded on all four sides by a stitched seam, a thin dashed light thread line parallel to the edge, and a plain dark olive hem outside of it. The dashed stitched line on all four sides must be clearly visible.",(.3,.6))
+q((904,),"Redraw this sheet of single flower petals and small blossoms: five white four-petal blossoms with violet shading and small pink centers, one dark red bud, one blue-violet hanging petal, one yellow petal with green base, two glossy red petals and one dark purple leaf. Smooth rounded organic outlines and fine petal veins.",(.7,1.1))
+q((909,),"Redraw this plant sheet: a red fern frond with a central stem and thin, smoothly curved, tapering leaflets on both sides and a small pale green bud at its top, and next to it a thin red twig with tiny thorns. Smooth organic curves.",(.6,1.))
+BR="Redraw this carved dark brown wood: a horizontal band of long intertwined twisted roots and vines that cross each other in flowing wavy lines{}. The strands are long, smooth and rounded with wood grain. No squares, no blocks, no bricks, no buildings."
+q((910,972),BR.format(", below it at the left a small square wooden frame with a dark round knot, and a plain dark brown area at the lower right"),(.8,1.3)); q((1023,),BR.format(", in two rows one above the other"),(.8,1.3))
+q((971,),"Redraw this tree-bark ground: soft ochre and brown weathered wood with greyish patches and a few spots of green moss, a small patch of pale gravelly stone at the lower left and a plain flat brown area at the lower right. Soft organic irregular shapes, no tiles, no squares, no mosaic.",(.8,1.4))
+CARV="Redraw this sheet of small shapes carved into wood: {}. Each is a dark brown hollow with one smooth, even, light tan bevelled rim. Smooth, round, continuous curves."
+q((1026,),CARV.format("ovals, half-moon mouths, a pointed oval, a wide smiling mouth and a pair of narrow leaf shapes"),(.7,1.1))
+q((1042,),CARV.format("a large oval with one continuous spiral groove inside, two blob shapes with little ears and feet, small ovals and a half circle with nested arches"),(.7,1.1))
+q((1045,),CARV.format("ovals, a six-armed star shape with a small oval in the center, a turtle-like blob and a small mask-like group"),(.7,1.1))
+q((1034,),"Redraw these hanging green leaves: large overlapping pointed leaves with smooth curved outlines, a central rib and fine side veins, soft light and dark green shading. No square patches, no mosaic.",(.8,1.2))
+q((1035,),"Redraw this sheet: at the top left dark brown vertical wood boards with a small warm glowing lamp light, at the lower left a horizontally woven straw mat of thin pale reeds, at the right two dark brown carved hollows with a smooth light tan rim, one oval and one long banana-shaped curve.",(.7,1.1))
+q((1057,),"Redraw this night sky: a perfectly smooth deep blue gradient turning violet towards the bottom, one small round bright white moon with a soft blurred halo at the upper left, and a narrow vertical strip at the right edge made of four flat color fields: yellow, tan, dark brown, brown. No rings, no stars, no clouds.",(.7,1.3))
+q((1199,),"Redraw this small emblem: a flat smooth teal swoosh line, curved like a bird or a letter, that wraps around one glossy oval magenta-pink gem, on a plain background. It is an abstract emblem: not an eye, not an animal.",(.7,1.1))
+q((1235,),"Redraw these four square window panes separated by thin glowing white frame lines: the top left pane is light steel blue with one soft diagonal reflection, the other three are plain dark navy and slate glass. Smooth clean glass, no shards, no cracks, no marks.",(.7,1.2))
+q((1246,),"Redraw these four square glazed floor tiles in pale green with a golden square in each outer corner. Every tile is surrounded by a bright, thin, glowing light yellow-green edge line, and dark thin joints separate the tiles. The bright edge lines must stay clearly visible.",(.3,.6))
+q((1296,1326),"Redraw this emblem: one perfectly flat, plain dusty rose ring with four long pointed spikes at the top, bottom, left and right, with a softly fading lighter rose edge, on a completely plain pure white background. The inside of the ring is empty pure white. No inner lines, no shading.",(.3,.6))
+f=json.load(open('failed.json')); assert {v['no'] for v in f.values()}==set(Q),{v['no'] for v in f.values()}^set(Q)
+name=sys.argv[1] if len(sys.argv)>1 else 'r0'; only=set(map(int,sys.argv[2:])) or set(Q)
+z=zipfile.ZipFile(f'/mnt/user-data/outputs/ai/jobs/{name}.zip','w',zipfile.ZIP_STORED); J=[]
+for k,(p,sm) in Q.items():
+    if k not in only: continue
+    t=IDX[k]; i,_=T.load(D+t+'.tex'); s=1024 if max(i['w'],i['h'])>=256 else 768; _,_,_,W,H=geom(i['w'],i['h'],s,s)
+    for a,b in enumerate(sm):
+        png,_,_=prepare(t,s//2,s//2,b); z.writestr(f'{t}_{a}.png',png)
+        for n,seed in enumerate((11,23)): J.append(dict(id=f'{t}_{name}{a}{n}',input=f'{t}_{a}.png',prompt=p,seed=seed,steps=8,mode='ref',w=W,h=H))
+z.writestr('jobs.json',json.dumps(J)); z.close(); print(len(J),os.path.getsize(z.filename)>>20,'MB')

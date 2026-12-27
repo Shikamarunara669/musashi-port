@@ -16,6 +16,8 @@
         bool tried = false;
         Texture2D sheet{}, icons{};
         Font font{};
+        Shader letters{};    // draws the letters from their distance fields
+        int spread = 0;      // atlas pixels between "far outside" and "far inside"; 0 = plain letters
     };
     static Skin g_skin;
 
@@ -55,6 +57,9 @@
         std::vector<GlyphInfo> glyphs;
         int size = 0, c = 0, x = 0, y = 0, w = 0, h = 0, ox = 0, oy = 0, adv = 0;
         if (std::fscanf(f, "%d", &size) == 1)
+        {
+            if (std::fscanf(f, " sdf %d", &g_skin.spread) != 1)
+                g_skin.spread = 0;
             while (std::fscanf(f, "%d %d %d %d %d %d %d %d", &c, &x, &y, &w, &h, &ox, &oy, &adv) == 8)
             {
                 recs.push_back(Rectangle{static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h)});
@@ -65,6 +70,7 @@
                 g.advanceX = adv;
                 glyphs.push_back(g);
             }
+        }
         std::fclose(f);
         Image im = LoadImage((dir + "/font.png").c_str());
         if (size > 0 && !glyphs.empty() && im.data)
@@ -74,8 +80,21 @@
             fo.glyphCount = static_cast<int>(glyphs.size());
             fo.glyphPadding = 0;
             fo.texture = LoadTextureFromImage(im);
-            GenTextureMipmaps(&fo.texture);
-            SetTextureFilter(fo.texture, TEXTURE_FILTER_TRILINEAR);
+            if (g_skin.spread > 0)
+            {
+                SetTextureFilter(fo.texture, TEXTURE_FILTER_BILINEAR);
+                // 0.516: strokes a touch lighter than traced (the menu's text is larger than the game's). One output pixel of soft edge at every size: distance in atlas pixels / atlas pixels per output pixel.
+                g_skin.letters = LoadShaderFromMemory(nullptr, TextFormat(
+                    "#version 330\nin vec2 fragTexCoord; in vec4 fragColor; uniform sampler2D texture0; out vec4 finalColor;\n"
+                    "void main() { vec2 s = vec2(textureSize(texture0, 0)); vec2 g = fwidth(fragTexCoord * s);\n"
+                    "float d = (texture(texture0, fragTexCoord).a - 0.516) * %d.0 / max(max(g.x, g.y), 0.001);\n"
+                    "finalColor = vec4(fragColor.rgb, fragColor.a * clamp(d + 0.5, 0.0, 1.0)); }\n", g_skin.spread));
+            }
+            else
+            {
+                GenTextureMipmaps(&fo.texture);
+                SetTextureFilter(fo.texture, TEXTURE_FILTER_TRILINEAR);
+            }
             fo.recs = static_cast<Rectangle *>(MemAlloc(static_cast<unsigned>(recs.size() * sizeof(Rectangle))));
             fo.glyphs = static_cast<GlyphInfo *>(MemAlloc(static_cast<unsigned>(glyphs.size() * sizeof(GlyphInfo))));
             std::memcpy(fo.recs, recs.data(), recs.size() * sizeof(Rectangle));
@@ -95,9 +114,14 @@
     {
         const Vector2 m = textSize(t, sz);
         const Vector2 at{p.x - m.x * align, p.y - m.y * 0.5f};
+        const bool field = g_skin.spread > 0 && g_skin.font.glyphCount > 0;
+        if (field)
+            BeginShaderMode(g_skin.letters);
         if (shadow)
             DrawTextEx(menuFont(), t, Vector2{at.x + sz * 0.05f, at.y + sz * 0.07f}, sz, 0.0f, Color{0, 0, 0, static_cast<unsigned char>(c.a * 0.6f)});
         DrawTextEx(menuFont(), t, at, sz, 0.0f, c);
+        if (field)
+            EndShaderMode();
     }
 
     // ---- shapes. A path runs clockwise around a rounded rectangle.
@@ -210,12 +234,13 @@
     }
 
     // Round plate with a copper rim.
-    static void pill(Rectangle r, float u, Color l, Color rgt, float a)
+    static void pill(Rectangle r, float u, Color l, Color rgt, float a, float corner = 0.0f)
     {
-        shadowOf(r, r.height * 0.5f, u * 0.55f, a);
-        fillRound(r, r.height * 0.5f, faded(l, a), faded(rgt, a), true);
+        const float rad = corner > 0.0f ? corner : r.height * 0.5f;
+        shadowOf(r, rad, u * 0.55f, a);
+        fillRound(r, rad, faded(l, a), faded(rgt, a), true);
         if (g_skin.sheet.id)
-            band(roundPath(r, r.height * 0.5f), 322.0f, 380.0f, u * 0.12f, u * 0.12f, a, 4.0f);
+            band(roundPath(r, rad), 322.0f, 380.0f, u * 0.12f, u * 0.12f, a, 4.0f);
         else
             DrawRectangleRoundedLinesEx(r, 1.0f, 12, std::max(1.5f, u * 0.1f), faded(Color{226, 116, 58, 255}, a));
     }

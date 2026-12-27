@@ -1201,14 +1201,15 @@ void main()
         const float u = std::max(8.0f, std::min(H / 30.0f, W / 40.0f));
         ensureFonts(static_cast<int>(u * 1.1f));
         loadSkin();
-        const char *t = g_wideNow ? "Settings" : "Settings & cheats"; // short: the game's help bar ends just left of it
-        const float fs = u * 0.76f, ks = u * 0.56f;
-        const float tw = textSize(t, fs).x, kw = textSize("SELECT", ks).x + u * 0.7f;
-        const float bw = kw + tw + u * 1.75f, bh = u * 1.4f;
-        const Rectangle r{W - bw - u * 0.35f, H - bh - u * 0.8f, bw, bh};
-        pill(r, u, kTanL, kTanR, 1.0f);
-        keyTag("SELECT", Rectangle{r.x + u * 0.55f, r.y + (bh - u * 0.8f) * 0.5f, kw, u * 0.8f}, ks);
-        gameText(t, Vector2{r.x + u * 0.55f + kw + u * 0.4f, r.y + bh * 0.5f}, fs, 0.0f, kInk);
+        // Narrow and two lines high, so that it stays beside the game's own help bar: the button above, what it does below.
+        const char *t = "Settings";
+        const float fs = u * 0.72f, ks = u * 0.54f;
+        const float tw = textSize(t, fs).x, kw = textSize("SELECT", ks).x + u * 0.6f;
+        const float bw = std::max(kw, tw) + u * 0.95f, bh = u * 2.15f;
+        const Rectangle r{W - bw - u * 0.35f, H - bh - u * 0.45f, bw, bh};
+        pill(r, u, kTanL, kTanR, 1.0f, u * 0.55f);
+        keyTag("SELECT", Rectangle{r.x + (bw - kw) * 0.5f, r.y + u * 0.3f, kw, u * 0.76f}, ks);
+        gameText(t, Vector2{r.x + bw * 0.5f, r.y + bh - u * 0.65f}, fs, 0.5f, kInk);
     }
 
     static void drawFps(uint64_t vsyncTick)
@@ -1241,7 +1242,7 @@ void main()
         const float fs = u * 0.75f;
         const Vector2 m = MeasureTextEx(menuFont(), buf, fs, 1.0f);
         DrawRectangleRounded(Rectangle{u * 0.5f, u * 0.5f, m.x + u, m.y + u * 0.4f}, 0.4f, 8, Color{0, 0, 0, 150});
-        DrawTextEx(menuFont(), buf, Vector2{u, u * 0.7f}, fs, 1.0f, gameFps >= 58.0f ? Color{150, 235, 140, 255} : Color{255, 190, 90, 255});
+        gameText(buf, Vector2{u, u * 0.7f + fs * 0.5f}, fs, 0.0f, gameFps >= 58.0f ? Color{150, 235, 140, 255} : Color{255, 190, 90, 255});
     }
 
     // ---------------------------------------------------------------- per-frame entry points (host thread)

@@ -23,7 +23,7 @@ it, textures, music or saves. Not affiliated with Sony or Square Enix.
 | System | State | Notes |
 | --- | --- | --- |
 | Windows 10/11, x64 | played and measured at 60 fps (RX 7900 XT) | clang-cl from the Visual Studio Build Tools |
-| Linux, x64 | builds; setup, launcher and title screen checked with a software GPU only | clang 18, FFmpeg |
+| Linux, x64 | builds; setup, launcher, loading a save and a boss fight checked, but without a real graphics card | clang 18, FFmpeg |
 | macOS, Apple Silicon | earlier versions played on an M1; the current code compiles for it | MoltenVK |
 | Android 10+, arm64 | experimental, not yet run on a device | NDK r28c, OpenGL ES 3 + Vulkan |
 

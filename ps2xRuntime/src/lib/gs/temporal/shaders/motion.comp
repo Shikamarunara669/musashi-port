@@ -28,9 +28,10 @@ void main()
         }
     }
     vec2 best = cameraMotion(vec2(at), d);
-    uvec2 own = field[at.y * p.size.x + at.x];
+    ivec2 low = at / p.scale;
+    uvec2 own = field[low.y * 512 + low.x];
     if ((p.flags & 1u) != 0u && own.y != 0u && abs(float(own.y) - d * 65536.0) <= max(3.0, float(own.y) * 0.02))
-        best = vec2(ivec2(own.x << 16, own.x) >> 16) / 64.0;
+        best = vec2(ivec2(own.x << 16, own.x) >> 16) / 64.0 * float(p.scale);
     imageStore(outMotion, at, vec4(best, 0.0, 0.0));
     // Not explained by any motion: sparks, light, what just came into view. The new picture counts more there.
     vec3 lo = vec3(1.0), hi = vec3(0.0);

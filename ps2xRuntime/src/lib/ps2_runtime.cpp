@@ -132,6 +132,15 @@ static std::string ps2xSettingsDir()
 #endif
     return d;
 }
+// Finished shaders, for the next start (gs_pgs_bridge.cpp).
+std::filesystem::path ps2xCacheDir()
+{
+    const std::string d = ps2xSettingsDir();
+    const std::filesystem::path dir = std::filesystem::path(std::u8string(d.begin(), d.end())) / "cache";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
 static std::filesystem::path ps2xLanguageFile()
 {
     const std::string d = ps2xSettingsDir();
@@ -517,12 +526,21 @@ static void PaceDisplay()
         ++s_none;
         std::this_thread::sleep_until(s_last + std::chrono::microseconds(16000));
     }
+    static double s_longest = 0.0;
+    static clock::time_point s_lastNew = clock::now();
+    if (s_newDisplayFrame)
+    {
+        const auto at = clock::now();
+        s_longest = std::max(s_longest, std::chrono::duration<double, std::milli>(at - s_lastNew).count());
+        s_lastNew = at;
+    }
     s_last = clock::now();
     static const bool s_log = std::getenv("PS2X_PERF_LOG") != nullptr;
     if (s_log && s_last - s_report >= std::chrono::seconds(5))
     {
         const double t = std::chrono::duration<double>(s_last - s_report).count();
-        std::fprintf(stderr, "[present] %.1f new frames/s, %.1f without a new one, %.1f generated\n", s_new / t, s_none / t, s_generated / t);
+        std::fprintf(stderr, "[present] %.1f new frames/s, %.1f without a new one, %.1f generated, longest wait %.1f ms\n", s_new / t, s_none / t, s_generated / t, s_longest);
+        s_longest = 0.0;
         s_generated = 0u;
         s_new = s_none = 0u;
         s_report = s_last;
@@ -645,6 +663,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                              static_cast<double>(pushed - s_lastPushed) / elapsed,
                              static_cast<unsigned long long>(underruns - s_lastUnderruns),
                              static_cast<unsigned long long>(audioDrops - s_lastAudioDrops));
+                // PS2X_PERF_LOG=2: the state of everything as well. It goes through the whole memory: a hitch every 5 s.
+                static const bool s_all = std::getenv("PS2X_PERF_LOG")[0] == '2';
+                if (s_all)
                 {
                     auto &dc = ps2_diag::counters();
                     auto ld = [](const std::atomic<uint64_t> &a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
@@ -655,6 +676,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                  ld(dc.mpegDemux), ld(dc.mpegAddBs), ld(dc.mpegIsEnd), ld(dc.mpegQueueDepth),
                                  ld(dc.cdStReads), ld(dc.cdStBytes));
                 }
+                if (s_all)
                 {
                     const EeKernelSnapshot snap = rt->eeScheduler().snapshot();
                     {

@@ -1,0 +1,37 @@
+#version 450
+// To any smaller size: a cubic filter as wide as a pixel of the result (the same as the display's own, kResampleFs).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D result;
+layout(push_constant) uniform P { ivec2 size; } p;
+float cubic(float x)
+{
+    x = abs(x);
+    const float B = 0.1, C = 0.45;
+    if (x < 1.0) return ((12.0 - 9.0 * B - 6.0 * C) * x * x * x + (-18.0 + 12.0 * B + 6.0 * C) * x * x + (6.0 - 2.0 * B)) / 6.0;
+    if (x < 2.0) return ((-B - 6.0 * C) * x * x * x + (6.0 * B + 30.0 * C) * x * x + (-12.0 * B - 48.0 * C) * x + (8.0 * B + 24.0 * C)) / 6.0;
+    return 0.0;
+}
+void main()
+{
+    ivec2 to = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(to, p.size))) return;
+    ivec2 from = textureSize(source, 0), last = from - 1;
+    vec2 k = max(vec2(from) / vec2(p.size), vec2(1.0)), at = (vec2(to) + 0.5) * vec2(from) / vec2(p.size) - 0.5;
+    ivec2 a = ivec2(ceil(at - 2.0 * k)), b = min(ivec2(floor(at + 2.0 * k)), a + 19);
+    vec3 sum = vec3(0.0), lo = vec3(1.0), hi = vec3(0.0);
+    float w = 0.0;
+    for (int y = a.y; y <= b.y; ++y)
+    {
+        float wy = cubic((float(y) - at.y) / k.y);
+        for (int x = a.x; x <= b.x; ++x)
+        {
+            float v = wy * cubic((float(x) - at.x) / k.x);
+            vec3 c = texelFetch(source, clamp(ivec2(x, y), ivec2(0), last), 0).rgb;
+            sum += c * v;
+            w += v;
+            if (v > 0.12) { lo = min(lo, c); hi = max(hi, c); }
+        }
+    }
+    imageStore(result, to, vec4(clamp(sum / w, lo, hi), 1.0));
+}

@@ -4998,7 +4998,7 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
     evLog("X dir=%u dbp=%u dbw=%u psm=%u sbp=%u size=%ux%u", command.direction, command.bitbltbuf.dbp,
           command.bitbltbuf.dbw, command.bitbltbuf.dpsm, command.bitbltbuf.sbp, command.trxreg.rrw, command.trxreg.rrh);
     {
-        static const bool perfLogXfer = std::getenv("PS2X_PERF_LOG") != nullptr;
+        static const bool perfLogXfer = []() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }();
         struct XferStat
         {
             uint32_t dir = 0, dbp = 0, dbw = 0, psm = 0, count = 0, maxX = 0, maxY = 0, sbp = 0;
@@ -5073,7 +5073,7 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
                                            .count(),
                                        std::memory_order_relaxed);
             const bool wasValid = g_screenUploadValid.exchange(true, std::memory_order_release);
-            static const bool perfLog = std::getenv("PS2X_PERF_LOG") != nullptr;
+            static const bool perfLog = []() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }();
             static uint32_t s_published = 0u;
             if (perfLog && (!wasValid || s_published < 3u))
             {
@@ -5706,7 +5706,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                         std::memcpy(dstRow + x * 4u, srcRow + sx * 4u, 4u);
                     }
                 }
-                if (std::getenv("PS2X_PERF_LOG") != nullptr)
+                if ([]() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }())
                 {
                     static uint32_t s_used = 0u;
                     static uint32_t s_dumped = 0u;
@@ -5832,7 +5832,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         if (request.pmode > 1u || request.dispfb1 != kBootDispfb || request.dispfb2 != kBootDispfb ||
             request.display1 != kBootDisplay || request.display2 != kBootDisplay)
         {
-            if (!g_displayProgrammed.exchange(true, std::memory_order_relaxed) && std::getenv("PS2X_PERF_LOG") != nullptr)
+            if (!g_displayProgrammed.exchange(true, std::memory_order_relaxed) && []() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }())
                 std::fprintf(stderr, "[moviedisp] display programmed: pmode=0x%llx dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx\n",
                              static_cast<unsigned long long>(request.pmode), static_cast<unsigned long long>(request.dispfb1),
                              static_cast<unsigned long long>(request.display1), static_cast<unsigned long long>(request.dispfb2),

@@ -4,7 +4,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, std430) readonly buffer Vram { uint vram[]; };
 layout(set = 0, binding = 1, rgba8) writeonly uniform image2D outColor;
 layout(set = 0, binding = 2, r32f) writeonly uniform image2D outDepth;
-layout(push_constant) uniform P { ivec2 size; uint fbp, fbw, psm, zbp, zpsm; } p;
+layout(push_constant) uniform P { ivec2 size; uint fbp, fbw, psm, zbp, zpsm; int scale, samples; } p; // size: of the pictures, scale: how many of their pixels are one of the GS's in each direction
 // Word of a 32-bit (or 24-bit) pixel; `flip` is 0x18 for depth, whose blocks lie in another order.
 uint word(uvec2 at, uint page, uint flip)
 {
@@ -18,8 +18,31 @@ void main()
 {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, p.size))) return;
-    uint c = vram[word(uvec2(at), p.fbp, 0u)]; // 24 and 32 bits lie the same way
-    imageStore(outColor, at, vec4(unpackUnorm4x8(c).rgb, 1.0));
+    const ivec2 to = at;
+    const uint kSlice = 0x100000u; // 4 MB of words. Slice 1 tells whether the samples of a pixel are alive, they begin at slice 2
+    uint first = 0u, count = 1u;
+    if (p.scale == 4) // every one of 16 samples
+    {
+        first = 2u + (uint(at.y & 1) | uint(at.x & 1) << 1 | uint(at.y & 2) << 1 | uint(at.x & 2) << 2);
+        at >>= 2;
+    }
+    else if (p.scale == 2)
+    {
+        count = uint(p.samples) / 4u;
+        first = 2u + count * (uint(at.y & 1) | uint(at.x & 1) << 1);
+        at >>= 1;
+    }
+    uint a = word(uvec2(at), p.fbp, 0u); // 24 and 32 bits lie the same way
+    vec3 color = vec3(0.0);
+    if (first != 0u && (vram[a + kSlice] & 0xffffffu) == 0xffffffu)
+    {
+        for (uint i = 0u; i < count; ++i)
+            color += unpackUnorm4x8(vram[a + (first + i) * kSlice]).rgb;
+        color /= float(count);
+    }
+    else
+        color = unpackUnorm4x8(vram[a]).rgb;
+    imageStore(outColor, to, vec4(color, 1.0));
     uint z;
     if (p.zpsm == 0x3Au || p.zpsm == 0x32u) // 16 bits, two orders of blocks; this game has 0x3A
     {
@@ -28,12 +51,18 @@ void main()
                                      : (b.y & 1u) | (b.x & 1u) << 1 | (b.y & 2u) << 1 | (b.x & 2u) << 2 | (b.y & 4u) << 2;
         uint half_ = (at.x & 8) >> 3 | (at.x & 1) << 1 | (at.y & 1) << 2 | (at.x & 2) << 2 | (at.x & 4) << 2;
         half_ += ((p.zbp + uint(at.y >> 6) * p.fbw + uint(at.x >> 6)) * 32u + (block ^ 0x18u)) * 128u + (uint(at.y & 7) >> 1) * 32u;
-        z = vram[(half_ >> 1) & 0xfffffu] >> ((half_ & 1u) * 16u) & 0xffffu;
+        uint w = (half_ >> 1) & 0xfffffu, s = (half_ & 1u) * 16u;
+        if (first != 0u && (vram[w + kSlice] >> s & 0xffffu) == 0xffffu)
+            w += first * kSlice;
+        z = vram[w] >> s & 0xffffu;
     }
     else
     {
-        z = vram[word(uvec2(at), p.zbp, 0x18u)];
+        uint w = word(uvec2(at), p.zbp, 0x18u);
+        if (first != 0u && (vram[w + kSlice] & 0xffffffu) == 0xffffffu)
+            w += first * kSlice;
+        z = vram[w];
         if (p.zpsm == 0x31u) z &= 0xffffffu;
     }
-    imageStore(outDepth, at, vec4(min(float(z) / 65536.0, 1.0)));
+    imageStore(outDepth, to, vec4(min(float(z) / 65536.0, 1.0)));
 }

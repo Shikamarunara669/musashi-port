@@ -1,5 +1,5 @@
 diff --git a/vulkan/command_buffer.cpp b/vulkan/command_buffer.cpp
-index a3505e4b..d209f4bc 100644
+index a3505e4b..7aaf62b8 100644
 --- a/vulkan/command_buffer.cpp
 +++ b/vulkan/command_buffer.cpp
 @@ -1,3 +1,4 @@
@@ -241,7 +241,21 @@ index a3505e4b..d209f4bc 100644
  
  	framebuffer = nullptr;
  	actual_render_pass = nullptr;
-@@ -2079,7 +2117,7 @@ void CommandBuffer::wait_events(uint32_t count, const PipelineEvent *events, con
+@@ -1172,9 +1210,13 @@ static void log_compile_time(const char *tag, Hash hash,
+ 	}
+ }
+ 
++void (*CommandBuffer::compute_compile_hook)(const DeferredPipelineCompile &compile);
+ Pipeline CommandBuffer::build_compute_pipeline(Device *device, const DeferredPipelineCompile &compile,
+                                                CompileMode mode)
+ {
++	if (mode == CompileMode::Sync && compute_compile_hook)
++		compute_compile_hook(compile);
++
+ 	// This can be called from outside a CommandBuffer content, so need to hold lock.
+ 	Util::RWSpinLockReadHolder holder{device->lock.read_only_cache};
+ 
+@@ -2079,7 +2121,7 @@ void CommandBuffer::wait_events(uint32_t count, const PipelineEvent *events, con
  	}
  	else
  	{
@@ -250,7 +264,7 @@ index a3505e4b..d209f4bc 100644
  	}
  }
  
-@@ -2090,7 +2128,7 @@ PipelineEvent CommandBuffer::signal_event(const VkDependencyInfo &dep)
+@@ -2090,7 +2132,7 @@ PipelineEvent CommandBuffer::signal_event(const VkDependencyInfo &dep)
  	auto event = device->begin_signal_event();
  
  	if (!device->get_workarounds().emulate_event_as_pipeline_barrier)
@@ -259,7 +273,7 @@ index a3505e4b..d209f4bc 100644
  	return event;
  }
  
-@@ -2462,7 +2500,7 @@ void *CommandBuffer::update_buffer(const Buffer &buffer, VkDeviceSize offset, Vk
+@@ -2462,7 +2504,7 @@ void *CommandBuffer::update_buffer(const Buffer &buffer, VkDeviceSize offset, Vk
  void CommandBuffer::update_buffer_inline(const Buffer &buffer, VkDeviceSize offset, VkDeviceSize size, const void *data)
  {
  	VK_ASSERT(size <= 64 * 1024);
@@ -268,7 +282,7 @@ index a3505e4b..d209f4bc 100644
  }
  
  void *CommandBuffer::update_image(const Image &image, const VkOffset3D &offset, const VkExtent3D &extent,
-@@ -3747,7 +3785,7 @@ void CommandBuffer::draw(uint32_t vertex_count, uint32_t instance_count, uint32_
+@@ -3747,7 +3789,7 @@ void CommandBuffer::draw(uint32_t vertex_count, uint32_t instance_count, uint32_
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
@@ -277,7 +291,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointDraw>(vertex_count, instance_count, first_vertex, first_instance);
  	}
  	else
-@@ -3762,7 +3800,7 @@ void CommandBuffer::draw_indexed(uint32_t index_count, uint32_t instance_count,
+@@ -3762,7 +3804,7 @@ void CommandBuffer::draw_indexed(uint32_t index_count, uint32_t instance_count,
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
@@ -286,7 +300,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointDrawIndexed>(index_count, instance_count, first_index, vertex_offset, first_instance);
  	}
  	else
-@@ -3782,7 +3820,7 @@ void CommandBuffer::draw_mesh_tasks(uint32_t tasks_x, uint32_t tasks_y, uint32_t
+@@ -3782,7 +3824,7 @@ void CommandBuffer::draw_mesh_tasks(uint32_t tasks_x, uint32_t tasks_y, uint32_t
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Mesh) != nullptr);
@@ -295,7 +309,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointMeshDispatch>(tasks_x, tasks_y, tasks_z);
  	}
  	else
-@@ -3803,7 +3841,7 @@ void CommandBuffer::draw_mesh_tasks_indirect(const Buffer &buffer, VkDeviceSize
+@@ -3803,7 +3845,7 @@ void CommandBuffer::draw_mesh_tasks_indirect(const Buffer &buffer, VkDeviceSize
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Mesh) != nullptr);
@@ -304,7 +318,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointMultiIndirectBase>("MeshMDI", buffer.get_device_address() + offset, draw_count, stride);
  	}
  	else
-@@ -3825,7 +3863,7 @@ void CommandBuffer::draw_mesh_tasks_multi_indirect(const Buffer &buffer, VkDevic
+@@ -3825,7 +3867,7 @@ void CommandBuffer::draw_mesh_tasks_multi_indirect(const Buffer &buffer, VkDevic
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Mesh) != nullptr);
@@ -313,7 +327,7 @@ index a3505e4b..d209f4bc 100644
  		                                         count.get_buffer(), count_offset,
  		                                         draw_count, stride);
  
-@@ -3844,7 +3882,7 @@ void CommandBuffer::draw_indirect(const Vulkan::Buffer &buffer,
+@@ -3844,7 +3886,7 @@ void CommandBuffer::draw_indirect(const Vulkan::Buffer &buffer,
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
@@ -322,7 +336,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointMultiIndirectBase>("DrawMDI", buffer.get_device_address() + offset, draw_count, stride);
  	}
  	else
-@@ -3864,7 +3902,7 @@ void CommandBuffer::draw_multi_indirect(const Buffer &buffer, VkDeviceSize offse
+@@ -3864,7 +3906,7 @@ void CommandBuffer::draw_multi_indirect(const Buffer &buffer, VkDeviceSize offse
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
@@ -331,7 +345,7 @@ index a3505e4b..d209f4bc 100644
  		                             count.get_buffer(), count_offset,
  		                             draw_count, stride);
  		checkpoint_with_signal<CheckpointMultiIndirectCountBase>("DrawMDI", buffer.get_device_address() + offset,
-@@ -3888,7 +3926,7 @@ void CommandBuffer::draw_indexed_multi_indirect(const Buffer &buffer, VkDeviceSi
+@@ -3888,7 +3930,7 @@ void CommandBuffer::draw_indexed_multi_indirect(const Buffer &buffer, VkDeviceSi
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
@@ -340,7 +354,7 @@ index a3505e4b..d209f4bc 100644
  		                                    count.get_buffer(), count_offset,
  		                                    draw_count, stride);
  		checkpoint_with_signal<CheckpointMultiIndirectCountBase>("DrawIndexedMDI", buffer.get_device_address() + offset,
-@@ -3906,7 +3944,7 @@ void CommandBuffer::draw_indexed_indirect(const Vulkan::Buffer &buffer,
+@@ -3906,7 +3948,7 @@ void CommandBuffer::draw_indexed_indirect(const Vulkan::Buffer &buffer,
  	if (flush_render_state(true) != VK_NULL_HANDLE)
  	{
  		VK_ASSERT(pipeline_state.program->get_shader(ShaderStage::Vertex) != nullptr);
@@ -349,7 +363,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointMultiIndirectBase>("DrawIndexedIndirect", buffer.get_device_address() + offset, draw_count, stride);
  	}
  	else
-@@ -3915,10 +3953,11 @@ void CommandBuffer::draw_indexed_indirect(const Vulkan::Buffer &buffer,
+@@ -3915,10 +3957,11 @@ void CommandBuffer::draw_indexed_indirect(const Vulkan::Buffer &buffer,
  
  void CommandBuffer::dispatch_indirect(const Buffer &buffer, VkDeviceSize offset)
  {
@@ -362,7 +376,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointIndirectBase>("DispatchIndirect", buffer.get_device_address() + offset);
  	}
  	else
-@@ -4002,9 +4041,9 @@ void CommandBuffer::execute_indirect_commands(
+@@ -4002,9 +4045,9 @@ void CommandBuffer::execute_indirect_commands(
  		exec_info.sequenceCountAddress = count->get_device_address() + count_offset;
  
  	VK_ASSERT(preprocess.cmd != cmd);
@@ -374,7 +388,7 @@ index a3505e4b..d209f4bc 100644
  	checkpoint_with_signal<CheckpointString>("execute-dgc");
  
  	// Everything is nuked after execute generated commands.
-@@ -4016,10 +4055,11 @@ void CommandBuffer::execute_indirect_commands(
+@@ -4016,10 +4059,11 @@ void CommandBuffer::execute_indirect_commands(
  
  void CommandBuffer::dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
  {
@@ -387,7 +401,7 @@ index a3505e4b..d209f4bc 100644
  		checkpoint_with_signal<CheckpointDispatch>(groups_x, groups_y, groups_z);
  	}
  	else
-@@ -4160,7 +4200,7 @@ void CommandBuffer::build_blas_batch()
+@@ -4160,7 +4204,7 @@ void CommandBuffer::build_blas_batch()
  		range.primitiveCount = input.num_primitives;
  	}
  
@@ -396,7 +410,7 @@ index a3505e4b..d209f4bc 100644
  			cmd, rtas_batch.ranges.size(), rtas_batch.geom_info.data(), rtas_batch.range_info_ptrs.data());
  
  	checkpoint_with_signal<CheckpointString>("build-blas");
-@@ -4201,7 +4241,7 @@ void CommandBuffer::build_tlas_batch()
+@@ -4201,7 +4245,7 @@ void CommandBuffer::build_tlas_batch()
  		range.primitiveCount = rtas_batch.ranges[i].count;
  	}
  
@@ -405,7 +419,7 @@ index a3505e4b..d209f4bc 100644
  			cmd, rtas_batch.ranges.size(), rtas_batch.geom_info.data(), rtas_batch.range_info_ptrs.data());
  
  	checkpoint_with_signal<CheckpointString>("build-tlas");
-@@ -4233,7 +4273,7 @@ void CommandBuffer::end_rtas_batch()
+@@ -4233,7 +4277,7 @@ void CommandBuffer::end_rtas_batch()
  
  	for (auto &query : rtas_batch.queries)
  	{
@@ -414,7 +428,7 @@ index a3505e4b..d209f4bc 100644
  				cmd, 1, &query.rtas, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
  				query.pool, query.index);
  
-@@ -4257,7 +4297,7 @@ void CommandBuffer::compact_rtas(const Vulkan::RTAS &dst, const Vulkan::RTAS &sr
+@@ -4257,7 +4301,7 @@ void CommandBuffer::compact_rtas(const Vulkan::RTAS &dst, const Vulkan::RTAS &sr
  	info.src = src.get_rtas();
  	info.dst = dst.get_rtas();
  	info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
@@ -424,10 +438,19 @@ index a3505e4b..d209f4bc 100644
  }
  
 diff --git a/vulkan/command_buffer.hpp b/vulkan/command_buffer.hpp
-index e7cddbdf..7fecd1a9 100644
+index e7cddbdf..81a41b18 100644
 --- a/vulkan/command_buffer.hpp
 +++ b/vulkan/command_buffer.hpp
-@@ -933,6 +933,7 @@ private:
+@@ -891,6 +891,8 @@ public:
+ 		AsyncThread
+ 	};
+ 	static Pipeline build_graphics_pipeline(Device *device, const DeferredPipelineCompile &compile, CompileMode mode);
++	// Told of every compute pipeline that had to be made while a frame waited for it.
++	static void (*compute_compile_hook)(const DeferredPipelineCompile &compile);
+ 	static Pipeline build_compute_pipeline(Device *device, const DeferredPipelineCompile &compile, CompileMode mode);
+ 	bool flush_pipeline_state_without_blocking();
+ 
+@@ -933,6 +935,7 @@ private:
  	uint32_t active_vbos = 0;
  	VkPipelineStageFlags2 uses_swapchain_in_stages = 0;
  	bool is_compute = true;

@@ -1876,7 +1876,7 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                 h = (h ^ vuCode[k]) * 1099511628211ull;
             fn0 = vu0CompiledLookup(h);
             static int logged = 0;
-            if (std::getenv("PS2X_PERF_LOG") && logged < 40)
+            if (logged < 40 && []() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }())
             {
                 ++logged;
                 std::fprintf(stderr, "[vucompiled] VU0 code image %016llx -> %s\n", static_cast<unsigned long long>(h),
@@ -1942,7 +1942,7 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                 fn = vu1CompiledLookup(h);
                 if (seen.size() < 16u)
                     seen.push_back(SeenImage{std::vector<uint8_t>(vuCode, vuCode + codeSize), h, fn});
-                if (std::getenv("PS2X_PERF_LOG"))
+                if ([]() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }())
                     std::fprintf(stderr, "[vucompiled] code image %016llx -> %s\n", static_cast<unsigned long long>(h), fn ? "compiled" : "interpreter");
             }
         }
@@ -2178,7 +2178,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
-    static const bool vuStatsOn = std::getenv("PS2X_PERF_LOG") != nullptr;
+    static const bool vuStatsOn = []() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }();
     // PS2X_VU_FAST=1: VF/VI/ACC results are written at once instead of through the latency queues. The hazard
     // stalls (m_vfReady via markPairWrites), the delayed MAC/status/clip flags, Q/P, stores and the branch VI quirk
     // are kept, so a pair that reads a register still waits for it as before.

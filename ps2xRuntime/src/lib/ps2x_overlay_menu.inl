@@ -33,7 +33,9 @@ std::atomic<bool> g_ps2xOverlayPromptVisible{false};
 std::atomic<bool (*)(const uint8_t *)> g_ps2xOverlayAllowedFn{nullptr};
 std::atomic<int> g_ps2xPgsSuperSampling{1};
 std::atomic<int> g_ps2xPgsHalfRate{0};       // drawing: 0 every frame, 1 every second one, 2 by itself
-std::atomic<int> g_ps2xPgsUpscaler{0}, g_ps2xPgsUpscale{2}; // FSR 2, 3 or 4 on the graphics chip (gs_pgs_bridge.cpp); times 512x448
+std::atomic<int> g_ps2xPgsUpscaler{0}, g_ps2xPgsUpscale{1}; // FSR 2, 3 or 4 on the graphics chip (gs_pgs_bridge.cpp); 1 performance, 2 quality, 3 best
+std::atomic<int> g_ps2xPgsInternal{1};       // times 512x448, 1 to 6
+std::atomic<int> g_ps2xShowW{0}, g_ps2xShowH{0}; // the size the picture is shown at: the graphics chip hands it over no larger
 std::atomic<bool> g_ps2xPgsNoFsr4{false};    // tried, does not run on this graphics chip
 std::atomic<int> g_ps2xPgsAmdFrames{0};      // AMD's generated frames: 0 no, 1 always, 2 while every second frame is left out
 std::atomic<bool> g_ps2xPgsHalfNow{false};  // every second one now (gs_pgs_bridge.cpp)
@@ -90,7 +92,7 @@ namespace ps2xov
     {
         int winMode = 0;      // 0 windowed, 1 fullscreen, 2 borderless
         int resW = 960, resH = 720;
-        int internalRes = 1;  // 1, 2 (from the samples of 2x anti-aliasing and up) or 4 (from 16x); ssaa automatic chooses by itself
+        int internalRes = 1;  // 1, 2 (from the samples of 2x anti-aliasing and up), 3, 4 (from 16x), 5, 6 (from 16x over several frames)
         int ssaa = 0;         // 0 automatic, 1, 2, 4, 8, 16
         int aspect = 0;       // 0 4:3, 1 16:9 stretched, 2 fill window, 3 16:9 wide (the camera sees more), 4 16:10 wide
         int hud = 100;        // HUD size in percent
@@ -98,7 +100,7 @@ namespace ps2xov
         bool blur = false;    // the game's own background blur
         bool newTex = true;   // the textures of the pack, if there is one
         int filter = 2;       // 0 sharp (nearest), 1 smooth (bilinear), 2 FSR 1.0 (EASU upscale + RCAS sharpen), 3 FSR 2, 4 FSR 3, 5 FSR 4 (from many pictures)
-        int fsrScale = 2;     // FSR 2 to 4: 2 or 3 times 512x448
+        int fsrScale = 0;     // FSR 2 to 4: 0 auto, 1 performance (from 512x448), 2 quality (from 1024x896), 3 best (the same, 16 samples)
         bool vsync = true;
         bool fps = false;
         // Generated pictures. 1: between two of the game's 60 (screens above 60 Hz). 3: only every second frame is drawn and
@@ -162,11 +164,14 @@ namespace ps2xov
                 return std::min(i, kFilters - 1);
         return 2;
     }
+    // What "Auto" means here: a graphics card of its own draws four times the points without noticing.
+    static int fsrLevel(int wanted) { return wanted != 0 ? wanted : g_ps2xPgsStrong.load() ? 2 : 1; }
+
     static void passFrames() // upscaling and frame generation, for the GS thread
     {
         g_ps2xPgsHalfRate.store(g_set.frameGen >= 2 ? (g_set.frameGen == 3 ? 1 : 2) : 0);
         g_ps2xPgsUpscaler.store(g_set.filter >= 3 ? g_set.filter - 1 : 0);
-        g_ps2xPgsUpscale.store(g_set.fsrScale);
+        g_ps2xPgsUpscale.store(fsrLevel(g_set.fsrScale));
         g_ps2xPgsAmdFrames.store(!g_set.amdFrames || g_set.frameGen == 0 ? 0 : g_set.frameGen == 1 ? 1 : 2);
     }
 
@@ -189,7 +194,7 @@ namespace ps2xov
                     const int n = std::atoi(v.c_str());
                     if (k == "display_mode") g_set.winMode = (v == "fullscreen") ? 1 : (v == "borderless") ? 2 : 0;
                     else if (k == "resolution") { int w = 0, h = 0; if (std::sscanf(v.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240) { g_set.resW = w; g_set.resH = h; } }
-                    else if (k == "internal_resolution") g_set.internalRes = n >= 4 ? 4 : std::max(1, std::min(2, n));
+                    else if (k == "internal_resolution") g_set.internalRes = std::max(1, std::min(6, n));
                     else if (k == "ssaa") g_set.ssaa = (v == "auto") ? 0 : (n == 2 || n == 4 || n == 8 || n == 16) ? n : 1;
                     else if (k == "aspect") g_set.aspect = (v == "16:9") ? 1 : (v == "fill") ? 2 : (v == "wide") ? 3 : (v == "wide16:10") ? 4 : 0;
                     else if (k == "hud_size") g_set.hud = std::max(50, std::min(150, n));
@@ -197,7 +202,7 @@ namespace ps2xov
                     else if (k == "background_blur") g_set.blur = (v == "original");
                     else if (k == "textures") g_set.newTex = (v != "original");
                     else if (k == "filter") g_set.filter = filterByName(v);
-                    else if (k == "fsr_scale") g_set.fsrScale = n >= 3 ? 3 : 2;
+                    else if (k == "fsr_quality") g_set.fsrScale = std::max(0, std::min(3, n));
                     else if (k == "frame_generator") g_set.amdFrames = v == "fsr3";
                     else if (k == "vsync") g_set.vsync = (n != 0);
                     else if (k == "fps_counter") g_set.fps = (n != 0);
@@ -225,14 +230,20 @@ namespace ps2xov
             }
             g_ps2xPgsSuperSampling.store(g_set.ssaa);
             passFrames();
+            g_ps2xPgsInternal.store(g_set.internalRes);
             g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
-        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4); });
+        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 3 && g_set.ssaa == 16); });
     }
 
     // For the paraLLEl-GS bridge: the SSAA rate wanted at start (decides whether SSAA can change live).
     static int startupSuperSampling(const std::string &dir)
     {
         load(dir);
+        if (g_set.filter >= 3) // the bridge has found out by now what kind of graphics chip this is
+        {
+            g_ps2xPgsUpscale.store(fsrLevel(g_set.fsrScale));
+            return fsrLevel(g_set.fsrScale) >= 2 ? 4 : g_set.ssaa;
+        }
         return g_set.ssaa;
     }
 
@@ -256,7 +267,7 @@ namespace ps2xov
             std::fprintf(f, "background_blur = %s\n", g_set.blur ? "original" : "off");
             std::fprintf(f, "textures = %s\n", g_set.newTex ? "new" : "original");
             std::fprintf(f, "filter = %s\n", kFilterNames[g_set.filter]);
-            std::fprintf(f, "fsr_scale = %d\n", g_set.fsrScale);
+            std::fprintf(f, "fsr_quality = %d\n", g_set.fsrScale);
             std::fprintf(f, "vsync = %d\n", g_set.vsync ? 1 : 0);
             std::fprintf(f, "fps_counter = %d\n", g_set.fps ? 1 : 0);
             std::fprintf(f, "frame_generation = %d\n", g_set.frameGen);
@@ -633,6 +644,11 @@ void main()
     vec3 hitMax = (vec3(1.0) - max(mx4, e)) / min(4.0 * min(mn4, e) - vec3(4.0), vec3(-1e-5));
     vec3 lobeRGB = max(-hitMin, hitMax);
     float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharpness;
+    // AMD's FSR_RCAS_DENOISE: single points that stand out are not made to stand out more.
+    const vec3 luma = vec3(0.5, 1.0, 0.5);
+    float lb = dot(b, luma), ld = dot(d, luma), le = dot(e, luma), lf = dot(f, luma), lh = dot(h, luma);
+    float range = max(max(max(lb, ld), max(lf, lh)), le) - min(min(min(lb, ld), min(lf, lh)), le);
+    lobe *= 1.0 - 0.5 * clamp(abs(0.25 * (lb + ld + lf + lh) - le) / max(range, 1e-4), 0.0, 1.0);
     float rcpL = 1.0 / (4.0 * lobe + 1.0);
     finalColor = vec4(clamp((lobe * (b + d + h + f) + e) * rcpL, 0.0, 1.0), 1.0);
 }
@@ -870,10 +886,11 @@ void main()
         return false;
     }
 
-    // What the GPU renders itself for a requested internal resolution (the rest is FSR-upscaled).
+    // What a requested internal resolution comes to: 3 and 4 from the 16 samples themselves, 5 and 6 from them over several
+    // frames; graphics chips with fewer samples gather 3 and 4 that way from 1024x896 (gs_pgs_bridge.cpp).
     static int realInternal(int requested, int ssaa)
     {
-        return requested >= 4 && ssaa == 16 ? 4 : requested >= 2 && ssaa >= 2 ? 2 : 1;
+        return requested >= 3 && ssaa == 16 ? std::min(requested, 6) : requested >= 3 && ssaa == 4 ? std::min(requested, 4) : requested >= 2 && ssaa >= 2 ? 2 : 1;
     }
 
     static const char *ssaaName(int n)
@@ -928,8 +945,9 @@ void main()
     {
         g_ps2xPgsSuperSampling.store(g_set.ssaa);
         passFrames();
+        g_ps2xPgsInternal.store(g_set.internalRes);
         g_ps2xPgsHiResScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 2);
-        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 4);
+        g_ps2xPgsQuadScanout.store(realInternal(g_set.internalRes, g_set.ssaa) >= 3 && g_set.ssaa == 16);
         g_ps2xPgsNewTextures.store(g_set.newTex);
         g_ps2xGameBlur.store(g_set.blur);
         g_ps2xMods.store(g_set.mods);
@@ -949,7 +967,7 @@ void main()
         save();
         g_st.modes = availableModes(g_st.pending.winMode);
         const bool ssaaLive = g_ps2xPgsDynamicSuperSampling.load();
-        if (!ssaaLive && (old.ssaa != p.ssaa || old.internalRes != p.internalRes) && p.ssaa != 1)
+        if (!ssaaLive && (((old.ssaa != p.ssaa || old.internalRes != p.internalRes) && p.ssaa != 1) || (p.filter >= 3 && fsrLevel(p.fsrScale) >= 2)))
             setFlash("Saved. Anti-aliasing and 2x start after restarting the game");
         else
             setFlash("Settings applied");
@@ -979,14 +997,14 @@ void main()
         case I_INTERNAL:
             if (p.filter >= 3)
             {
-                p.fsrScale = dir > 0 ? 3 : 2;
+                p.fsrScale = std::max(0, std::min(maxSS >= 16 ? 3 : 2, p.fsrScale + dir));
                 break;
             }
             if (p.ssaa == 0) // automatic: chosen while playing
                 break;
-            p.internalRes = dir > 0 ? std::min(p.internalRes * 2, maxSS >= 16 ? 4 : 2) : std::max(1, p.internalRes / 2);
-            if (p.internalRes == 4)
-                p.ssaa = 16;
+            p.internalRes = std::max(1, std::min(maxSS >= 16 ? 6 : maxSS >= 4 ? 4 : 2, p.internalRes + (dir > 0 ? 1 : -1)));
+            if (p.internalRes >= 3)
+                p.ssaa = maxSS >= 16 ? 16 : 4;
             // The picture of twice the size is made from the samples of anti-aliasing.
             if (p.internalRes >= 2 && p.ssaa < 2 && maxSS >= 2)
                 p.ssaa = 2;
@@ -1005,7 +1023,7 @@ void main()
             p.ssaa = kRates[i];
             if (p.ssaa == 1)
                 p.internalRes = 1;
-            else if (p.ssaa != 16)
+            else if (p.ssaa != 16 && !(p.ssaa == 4 && maxSS < 16))
                 p.internalRes = std::min(p.internalRes, 2);
             break;
         }
@@ -1172,7 +1190,11 @@ void main()
             label = "Internal resolution";
             static char ib[64];
             if (p.filter >= 3)
-                std::snprintf(ib, sizeof(ib), "FSR  (%d x %d)", 512 * p.fsrScale, 448 * p.fsrScale);
+                {
+                static const char *const kLevels[4] = {"Auto", "Performance", "Quality", "Best"};
+                if (p.fsrScale == 0) std::snprintf(ib, sizeof(ib), "Auto  (%s)", kLevels[fsrLevel(0)]);
+                else std::snprintf(ib, sizeof(ib), "%s  (%s)", kLevels[p.fsrScale], p.fsrScale == 1 ? "512 x 448" : "1024 x 896");
+            }
             else if (p.ssaa == 0)
             {
                 std::snprintf(ib, sizeof(ib), "Auto  (up to %s)", g_ps2xPgsStrong.load() ? "2048 x 1792" : "1024 x 896");
@@ -1234,7 +1256,7 @@ void main()
         {
         case I_MODE: hint = "Window, fullscreen or borderless"; break;
         case I_RES: hint = p.winMode == 1 ? "Screen mode used in fullscreen" : "Window size"; break;
-        case I_INTERNAL: hint = p.filter >= 3 ? "The game is drawn at 512 x 448, FSR makes the rest" : p.ssaa == 0 ? "The highest that keeps 60 fps" : p.internalRes == 4 ? "Four times the width and height: the sharpest" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
+        case I_INTERNAL: hint = p.filter >= 3 ? (fsrLevel(p.fsrScale) == 1 ? "Drawn at 512 x 448, FSR makes the rest: fast, less fine" : p.fsrScale == 3 ? "Drawn at 1024 x 896 with 16 samples for each point" : "Drawn at 1024 x 896, FSR makes the rest") : p.ssaa == 0 ? "The highest that keeps 60 fps" : p.internalRes >= 5 ? "Made from several frames: more than most screens can show" : p.internalRes >= 3 ? "Many times the width and height: very sharp" : p.internalRes == 2 ? "Twice the width and height" : "The PS2's own resolution"; break;
         case I_SSAA: hint = p.filter >= 3 ? "FSR smooths the edges itself" : p.ssaa == 0 ? "The best that keeps 60 fps in each place" : p.ssaa > 1 ? "Smoother edges; each step costs GPU time" : "No anti-aliasing (fastest)"; break;
         case I_FILTER: hint = p.filter == 5 ? (g_ps2xPgsNoFsr4.load() ? "Your graphics card cannot do FSR 4: FSR 3 is used" : "AMD FSR 4: the best picture; Radeon RX 6000 and newer") : p.filter == 4 ? "AMD FSR 3.1: many small pictures make a sharp one; for slower devices" : p.filter == 3 ? "AMD FSR 2.3: lighter than FSR 3" : p.filter == 2 ? "AMD FSR 1.0: edge-aware upscale + sharpening" : p.filter == 1 ? "Bilinear blending" : "Crisp pixels, no blending"; break;
         case I_ASPECT: hint = p.aspect == 4 ? "For 16:10 screens like MacBooks: more at the sides, nothing stretched" : p.aspect == 3 ? "The camera shows more at the sides, nothing is stretched" : p.aspect == 1 ? "The 4:3 picture pulled wide" : p.aspect == 2 ? "The picture stretched to the window" : "4:3 is how the game was made"; break;
@@ -1664,13 +1686,20 @@ void main()
         EndTextureMode();
     }
 
+    static float sharpness() { return g_set.filter >= 3 ? 0.18f : 0.55f; } // RCAS. FSR 2 to 4 come sharp already: more of it only shows as grain
+
     // The game picture at ow x oh real pixels, in a target of its own (null: draw the picture itself, smoothed).
     static Texture2D *scalePicture(Texture2D &tex, int ow, int oh)
     {
         SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+        g_ps2xShowW.store(ow, std::memory_order_relaxed);
+        g_ps2xShowH.store(oh, std::memory_order_relaxed);
         if (ow <= 0 || oh <= 0 || !fsrReady())
             return nullptr;
         const int iw = tex.width, ih = tex.height;
+        const bool fits = iw == ow && ih == oh; // made for this window: one to one
+        if (fits && g_set.filter < 2)
+            return nullptr;
         const bool shrinks = ow < iw || oh < ih; // in one direction is enough: 1024x896 in a 1280x720 window
         if (g_set.filter == 1 && !shrinks)
             return nullptr;
@@ -1697,6 +1726,13 @@ void main()
         }
         const float inSize[2] = {static_cast<float>(iw), static_cast<float>(ih)};
         const float outSize[2] = {static_cast<float>(ow), static_cast<float>(oh)};
+        if (fits)
+        {
+            const float sharp = sharpness();
+            SetShaderValue(g_fsr.rcas, g_fsr.rcasSharp, &sharp, SHADER_UNIFORM_FLOAT);
+            pass(tex, false, g_fsr.sharp, &g_fsr.rcas);
+            return &g_fsr.sharp.texture;
+        }
         if (ow < iw || oh < ih)
         {
             SetShaderValue(g_fsr.resample, g_fsr.reIn, inSize, SHADER_UNIFORM_VEC2);
@@ -1716,7 +1752,7 @@ void main()
         }
         if (g_set.filter < 2)
             return &g_fsr.rt.texture;
-        const float sharp = 0.87f; // RCAS sharpness exp2(-0.2 stops)
+        const float sharp = sharpness();
         SetShaderValue(g_fsr.rcas, g_fsr.rcasSharp, &sharp, SHADER_UNIFORM_FLOAT);
         pass(g_fsr.rt.texture, true, g_fsr.sharp, &g_fsr.rcas);
         return &g_fsr.sharp.texture;
@@ -1945,11 +1981,11 @@ void main()
                 const int n = std::atoi(v);
                 if (key == "display_mode") p.winMode = val == "fullscreen" ? 1 : val == "borderless" ? 2 : 0;
                 else if (key == "resolution") std::sscanf(v, "%dx%d", &p.resW, &p.resH);
-                else if (key == "internal_resolution") p.internalRes = n >= 4 ? 4 : std::max(1, std::min(2, n));
+                else if (key == "internal_resolution") p.internalRes = std::max(1, std::min(6, n));
                 else if (key == "ssaa") p.ssaa = val == "auto" ? 0 : n;
                 else if (key == "aspect") p.aspect = val == "16:9" ? 1 : val == "fill" ? 2 : val == "wide" ? 3 : val == "wide16:10" ? 4 : 0;
                 else if (key == "filter") p.filter = filterByName(val);
-                else if (key == "fsr_scale") p.fsrScale = n >= 3 ? 3 : 2;
+                else if (key == "fsr_quality") p.fsrScale = std::max(0, std::min(3, n));
                 else if (key == "frame_generator") p.amdFrames = val == "fsr3";
                 else if (key == "vsync") p.vsync = n != 0;
                 else if (key == "hud_size") p.hud = n;

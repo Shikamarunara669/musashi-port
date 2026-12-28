@@ -1315,6 +1315,31 @@ namespace
         }
     };
 
+    // Enemies, objects and chests lose their shadow at 200 units and stop moving at 400 (the PS2 could not do more): twice and
+    // two and a half times as far now. The managers read both distances once at the start of their main(). The same for
+    // townspeople is in musashi/config/*.toml (CNpcPuppet::updateLOD).
+    template <uint32_t ADDR, uint32_t FIELD>
+    struct DetailHook
+    {
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        static void call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+        {
+            uint8_t *at = rdram + ((getRegU32(ctx, 4) + FIELD) & PS2_RAM_MASK);
+            float was[2];
+            std::memcpy(was, at, sizeof(was));
+            const float far_[2] = {was[0] * 2.0f, was[1] * 2.5f};
+            std::memcpy(at, far_, sizeof(far_));
+            orig(rdram, ctx, rt);
+            std::memcpy(at, was, sizeof(was));
+        }
+        static void install(PS2Runtime &runtime)
+        {
+            orig = runtime.lookupFunction(ADDR);
+            if (orig)
+                runtime.replaceFunction(ADDR, &DetailHook::call);
+        }
+    };
+
     // Mods by GAME-BOZZA (gn754061-design), see musashi_mods.inl; same order as there.
     const Ps2xMod kMusashiMods[] = {
         {"Modern camera", "Right stick: camera turns the other way round"},
@@ -1482,6 +1507,12 @@ namespace
         if (ModsHook::orig)
             runtime.replaceFunction(0x0011FBC0u, &ModsHook::call);
         BlurHook<0x002454B0u>::install(runtime);
+        if (const char *v = std::getenv("PS2X_FAR_DETAIL"); !v || v[0] != '0')
+        {
+            DetailHook<0x0019F8C0u, 0x58u>::install(runtime); // CEnemyManager::main
+            DetailHook<0x001BBDC0u, 0x50u>::install(runtime); // CGimmickManager::main
+            DetailHook<0x001C4628u, 0x50u>::install(runtime); // CTreasureBoxManager::main
+        }
         HeapEndHook::orig = runtime.lookupFunction(0x00107038u);
         if (HeapEndHook::orig)
             runtime.replaceFunction(0x00107038u, &HeapEndHook::call);

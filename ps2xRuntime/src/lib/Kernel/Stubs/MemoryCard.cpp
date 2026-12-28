@@ -902,9 +902,6 @@ namespace ps2_stubs
             }
         }
 
-        RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
-                                         << " free=" << freeBlocks << " format=" << format
-                                         << " result=" << result);
         setReturnS32(ctx, 0);
     }
 
@@ -1213,7 +1210,6 @@ namespace ps2_stubs
             return;
         }
 
-        RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
 
         if (cmdPtr != 0u)
         {

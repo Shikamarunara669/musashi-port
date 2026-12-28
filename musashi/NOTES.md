@@ -802,7 +802,7 @@ French, German, Spanish, Italian from the player's own European disc (SLES-53521
 ## FSR 2, 3, 4 and AMD's frame generation (27 Dec 2026)
 - `src/lib/gs/temporal/` (GsTemporal::Engine) sits between paraLLEl-GS and the picture: takes the finished 3D picture, depth (ZBP 0xE0, PSMZ16S, larger = nearer) and motion, runs the upscaler and hands the result back before the 2D part (HUD, bubbles) is drawn. Motion is exact: every triangle is matched with the same one in the last frame. Camera from `CWorldEnv::main` (0x1241F0, matrix at +0x80).
 - `third_party/fidelityfx/`: AMD SDK 1.1.4 (MIT) with its Vulkan backend, own shader build. FSR 2, FSR 3, frame interpolation, optical flow on every system. FSR 4: AMD's signed `amd_fidelityfx_upscaler_vk.dll` (SDK 2.4.0, `bin/`, redistributable with its licence), Windows only, loaded at run time (`gs_fsr4.cpp`); if it offers no 4.x for the card, FSR 3 is used. RX 7900 XT: 4.1.2.
-- Settings: `filter = sharp|smooth|fsr|fsr2|fsr3|fsr4`, `fsr_scale = 2|3`, `frame_generator = own|fsr3`.
+- Settings: `filter = sharp|smooth|fsr|fsr2|fsr3|fsr4`, `fsr_quality = 0..3` (0 = by the graphics card; replaced fsr_scale on 2026-12-28), `internal_resolution = 1..6`, `frame_generator = own|fsr3`.
 - Generated pictures: HUD copied from the finished picture, never interpolated.
 - Speech bubbles have garbage z: the start of the 2D part is recognised by their fill picture (`fillImage`). Tile seams (see-through rows in letters) came from the 0.5 texel inset in ubershader_pgs.comp.
 - Granite named VK_SHADER_STAGE_ALL for its bindless sets: lavapipe writes one slot per stage bit, past its own memory (random crashes and hangs). Now graphics + compute, in `granite.patch`.
@@ -820,3 +820,12 @@ French, German, Spanish, Italian from the player's own European disc (SLES-53521
 - Page "Android" (ps2x_android_maker.inl) -> tools/make_apk.py: make_game.py --target android (Zig, aarch64-linux-musl, x18 reserved, 16 KB pages, linked against empty stand-ins for libc.so/libm.so: only strstr is taken from the phone), then the empty app (tools/android/app.apk) + library + languages.pak, signed in plain Python (APK Signature Scheme v2, RSA 2048, key kept in game/android.key).
 - Checked: apksigner verifies it; the library was loaded by a small ELF loader under qemu-aarch64 and ps2xGameOpen accepts the app's structure sizes (1648/664/48). Never run on a phone yet.
 - pack_launcher.sh must keep Zig's musl headers for this (PHONE).
+
+## 2026-12-28, night: picture, stutters, pop-in
+
+- FSR looked grainy because it was fed 512x448 without anti-aliasing and then sharpened at 0.87 by FSR 1's pass. Levels now: 1 performance (512x448 in, 1024x896 out), 2 quality (1024x896 in, 1536x1344 out), 3 best (1024x896 with 16 samples, 2048x1792 out). Sharpness 0.18 for FSR 2-4, 0.55 for FSR 1. The HUD is laid over the upscaled picture unfiltered (`still.comp`). FSR is left out for films and 2D screens.
+- Internal resolution x3: 16 samples shrunk on the graphics card (`shrink.comp`); x4: every sample a pixel; x5, x6: the FSR 3 engine over several frames from 2048x1792. The menu shows x5 and x6 only with 16 samples.
+- Stutters: the diagnostic dump that read all of the game's memory twice every 5 seconds ran for everybody (Windows start sets PS2X_PERF_LOG=1); it needs =2 now. Shaders are compiled ahead from `gs_variants.inl` and kept in `cache/shaders.bin`; new ones met in play go to `cache/variants.txt`. `[present] ... longest wait` in the log is the longest gap between two frames shown.
+- HD textures: a card of its own with 6 GB or more loads all of them ahead and keeps them; from 4 GB 1 GB is kept; otherwise 384 MB. The log says which: `[textures]`. Without BC7 (many phones) they are unpacked at half size (`bcdec.h`); test with `PGS_NO_BC7=1`.
+- Pop-in: `DetailHook` in game_overrides.cpp (enemies, objects, chests: shadows and effects at 2x, movement at 2.5x the distance; `PS2X_FAR_DETAIL=0` turns it off) and three words in the TOML at 0x210050.. (townspeople).
+- 16 samples do not run on lavapipe: x3 to x6 and FSR "best" must be looked at on a real card.

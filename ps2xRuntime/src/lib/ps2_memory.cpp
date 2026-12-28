@@ -1215,7 +1215,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
-            static const bool s_dispLog = std::getenv("PS2X_PERF_LOG") != nullptr;
+            static const bool s_dispLog = []() { const char *v = std::getenv("PS2X_PERF_LOG"); return v && v[0] == '2'; }();
             if (s_dispLog && (regOff == 0x0000u || regOff == 0x0070u || regOff == 0x0080u || regOff == 0x0090u || regOff == 0x00A0u))
             {
                 static uint64_t s_last[0xB0 / 8 + 1] = {};

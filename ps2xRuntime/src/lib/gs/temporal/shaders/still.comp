@@ -1,0 +1,33 @@
+#version 450
+// The HUD, texts and speech bubbles as the game drew them, over the upscaled picture: they are not shifted from frame to frame like
+// the world, so gathering them over several frames would only blur them.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D finished; // with the HUD, not upscaled
+layout(set = 0, binding = 1) uniform sampler2D hud;      // y = 1 where the HUD is
+layout(set = 0, binding = 2, rgba8) uniform image2D picture;
+layout(push_constant) uniform P { ivec2 size; } p;
+vec3 f(ivec2 c) { return texelFetch(finished, clamp(c, ivec2(0), textureSize(finished, 0) - 1), 0).rgb; }
+void main()
+{
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size))) return;
+    vec2 uv = (vec2(at) + 0.5) / vec2(p.size);
+    float m = textureLod(hud, uv, 0.0).y;
+    if (m <= 0.0) return;
+    // Catmull-Rom, held between the four pixels around: no halos.
+    vec2 s = uv * vec2(textureSize(finished, 0)) - 0.5;
+    ivec2 b = ivec2(floor(s));
+    vec2 t = s - vec2(b);
+    vec4 wx = vec4(((-0.5 * t.x + 1.0) * t.x - 0.5) * t.x, (1.5 * t.x - 2.5) * t.x * t.x + 1.0, ((-1.5 * t.x + 2.0) * t.x + 0.5) * t.x, (0.5 * t.x - 0.5) * t.x * t.x);
+    vec4 wy = vec4(((-0.5 * t.y + 1.0) * t.y - 0.5) * t.y, (1.5 * t.y - 2.5) * t.y * t.y + 1.0, ((-1.5 * t.y + 2.0) * t.y + 0.5) * t.y, (0.5 * t.y - 0.5) * t.y * t.y);
+    vec3 c = vec3(0.0), lo = vec3(1.0), hi = vec3(0.0);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+        {
+            vec3 v = f(b + ivec2(x - 1, y - 1));
+            c += v * wx[x] * wy[y];
+            if ((x == 1 || x == 2) && (y == 1 || y == 2)) { lo = min(lo, v); hi = max(hi, v); }
+        }
+    c = clamp(c, lo, hi);
+    imageStore(picture, at, vec4(mix(imageLoad(picture, at).rgb, c, m), 1.0));
+}

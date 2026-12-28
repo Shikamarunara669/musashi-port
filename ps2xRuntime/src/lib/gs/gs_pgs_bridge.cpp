@@ -20,6 +20,10 @@
 #include <execinfo.h>
 #endif
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -36,7 +40,9 @@
 int ps2xSettingsStartupSuperSampling();
 extern std::atomic<int> g_ps2xPgsHalfRate;  // drawing: 0 every frame, 1 every second one, 2 by itself
 extern std::atomic<bool> g_ps2xPgsHalfNow;
-extern std::atomic<int> g_ps2xPgsUpscaler, g_ps2xPgsUpscale; // 0 or FSR 2, 3, 4; times 512x448
+std::filesystem::path ps2xCacheDir(); // ps2_runtime.cpp
+extern std::atomic<int> g_ps2xPgsInternal, g_ps2xShowW, g_ps2xShowH; // wanted times 512x448; the size the picture is shown at
+extern std::atomic<int> g_ps2xPgsUpscaler, g_ps2xPgsUpscale; // 0 or FSR 2, 3, 4; level of quality
 extern std::atomic<bool> g_ps2xPgsNoFsr4;
 extern std::atomic<int> g_ps2xPgsAmdFrames; // AMD's generated frames: 0 no, 1 always, 2 while every second frame is left out
 extern std::atomic<int> g_ps2xPgsSuperSampling;
@@ -218,7 +224,7 @@ namespace
             if (m_ready.empty())
                 return false;
             // Oldest first, so that every frame of the game is shown once.
-            rgba = std::move(m_ready.front().px);
+            Swap(rgba);
             width = m_ready.front().w;
             height = m_ready.front().h;
             m_ready.pop_front();
@@ -242,11 +248,19 @@ namespace
             std::lock_guard<std::mutex> lock(m_frameMutex);
             if (m_ready.empty() || !m_ready.front().generated)
                 return false;
-            rgba = std::move(m_ready.front().px);
+            Swap(rgba);
             width = m_ready.front().w;
             height = m_ready.front().h;
             m_ready.pop_front();
             return true;
+        }
+
+        // Takes the first picture; the memory of the one shown before is used again (fresh memory costs a millisecond and more).
+        void Swap(std::vector<uint8_t> &rgba) // m_frameMutex
+        {
+            if (!rgba.empty() && m_spare.size() < 4)
+                m_spare.push_back(std::move(rgba));
+            rgba = std::move(m_ready.front().px);
         }
 
         void SetSpriteHook(GSSpriteHook hook) { m_iface.set_sprite_hook(hook); }
@@ -336,24 +350,46 @@ namespace
                 if (m_device.supports_subgroup_size_log2(true, 4, 6))
                     maxSS = 16;
                 g_ps2xPgsMaxSuperSampling.store(maxSS);
+                g_ps2xPgsStrong.store(m_device.get_gpu_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
                 const int ss0 = std::min(ps2xSettingsStartupSuperSampling(), maxSS);
                 opts.dynamic_super_sampling = ss0 != 1; // 0 = automatic
                 opts.super_sampling = ParallelGS::SuperSampling(ss0 > 1 ? ss0 : 1);
-                m_curHiRes = ss0 >= 2 && g_ps2xPgsHiResScanout.load();
-                m_curQuad = ss0 == 16 && g_ps2xPgsQuadScanout.load();
-                g_ps2xPgsStrong.store(m_device.get_gpu_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+                m_curHiRes = ss0 >= 2 && (g_ps2xPgsHiResScanout.load() || g_ps2xPgsUpscaler.load() != 0);
+                m_curQuad = ss0 == 16 && g_ps2xPgsUpscaler.load() == 0 && g_ps2xPgsQuadScanout.load();
                 opts.super_sampled_textures = m_curHiRes; // the game copies its finished frame as a texture
                 g_ps2xPgsDynamicSuperSampling.store(opts.dynamic_super_sampling);
                 m_curSuperSampling = ss0 > 1 ? ss0 : 1;
                 std::fprintf(stderr, "[pgs] SSAA %dx at start (max %dx, live changes %s)\n", m_curSuperSampling, maxSS,
                              opts.dynamic_super_sampling ? "on" : "off");
             }
+            // Shaders finished in earlier sessions. Not every graphics driver keeps them by itself.
+            m_cacheDir = ps2xCacheDir();
+            {
+                std::ifstream in(m_cacheDir / "shaders.bin", std::ios::binary);
+                const std::vector<char> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                m_device.init_pipeline_cache(reinterpret_cast<const uint8_t *>(data.data()), data.size());
+                m_cacheSize = data.size();
+            }
+            const std::string variants = (m_cacheDir / "variants.txt").string();
+            opts.variant_file = variants.c_str();
             if (!m_iface.init(&m_device, opts))
             {
                 std::fprintf(stderr, "[pgs] paraLLEl-GS init failed\n");
                 return false;
             }
             m_iface.set_signal_interface(this);
+            {
+                // New textures: with memory of its own to spare, all of them are loaded ahead and stay. Otherwise only what is
+                // on the screen, and what has not been seen for ten seconds goes.
+                const auto &mem = m_device.get_memory_properties();
+                uint64_t own = 0;
+                for (uint32_t i = 0; i < mem.memoryHeapCount; ++i)
+                    if (mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                        own = std::max<uint64_t>(own, mem.memoryHeaps[i].size);
+                const bool card = g_ps2xPgsStrong.load(), ahead = card && own >= (uint64_t(6) << 30);
+                m_iface.set_texture_memory(ahead ? size_t(3) << 30 : card && own >= (uint64_t(4) << 30) ? size_t(1) << 30 : size_t(384) << 20, ahead);
+                std::fprintf(stderr, "[textures] %.1f GB of graphics memory, %s\n", double(own) / 1073741824.0, ahead ? "all loaded ahead" : "loaded when seen");
+            }
             std::fprintf(stderr, "[pgs] paraLLEl-GS running on %s\n", m_device.get_gpu_properties().deviceName);
             return true;
         }
@@ -628,9 +664,26 @@ namespace
             {
                 GsTemporal::Options o;
                 o.upscaler = upscaler == 2 ? GsTemporal::Upscaler::Fsr2 : upscaler == 3 ? GsTemporal::Upscaler::Fsr3 : upscaler == 4 ? GsTemporal::Upscaler::Fsr4 : GsTemporal::Upscaler::None;
-                o.scale = std::clamp(g_ps2xPgsUpscale.load(std::memory_order_relaxed), 2, 3);
+                // 1 performance: 512x448 to 1024x896. 2 quality: 1024x896 to 1536x1344. 3 best: the same from 16 samples to 2048x1792.
+                const int level = std::clamp(g_ps2xPgsUpscale.load(std::memory_order_relaxed), 1, 3);
+                o.input = level >= 2 && m_curHiRes && (m_curSuperSampling == 4 || m_curSuperSampling == 16) ? 2 : 1;
+                o.samples = m_curSuperSampling;
+                o.scale = o.input == 1 ? 2 : level + 1;
+                // Without FSR: three and more times 512x448. Up to four from the 16 samples themselves; what is above that, and
+                // everything on chips with fewer samples, is gathered over several frames.
+                m_times = 0;
+                if (upscaler == 0 && g_ps2xPgsSuperSampling.load(std::memory_order_relaxed) >= 4)
+                {
+                    const int times = g_ps2xPgsInternal.load(std::memory_order_relaxed);
+                    if (times == 3 && m_curQuad)
+                        m_times = 3;
+                    else if (times >= 5 && m_curQuad)
+                        o.upscaler = GsTemporal::Upscaler::Fsr3, o.input = 4, o.scale = std::min(times, 6);
+                    else if (times >= 3 && !m_curQuad && m_curHiRes && m_curSuperSampling == 4)
+                        o.upscaler = GsTemporal::Upscaler::Fsr3, o.input = 2, o.scale = std::min(times, 4);
+                }
                 o.generate = amd == 1 || (amd == 2 && m_half.on);
-                if (!m_temporal && (upscaler != 0 || amd != 0))
+                if (!m_temporal && (o.upscaler != GsTemporal::Upscaler::None || amd != 0))
                     m_temporal = std::make_unique<GsTemporal::Engine>(m_device, m_iface);
                 const bool use = o.upscaler != GsTemporal::Upscaler::None || o.generate;
                 m_iface.set_game_frame_listener(use ? m_temporal.get() : nullptr);
@@ -654,7 +707,8 @@ namespace
             // SSAA changed in the settings menu: switch between frames.
             if (g_ps2xPgsDynamicSuperSampling.load(std::memory_order_relaxed))
             {
-                const int asked = upscaler != 0 ? 1 : g_ps2xPgsSuperSampling.load(std::memory_order_relaxed); // FSR does the edges
+                const int level = g_ps2xPgsUpscale.load(std::memory_order_relaxed);
+                const int asked = upscaler == 0 ? g_ps2xPgsSuperSampling.load(std::memory_order_relaxed) : level >= 3 && g_ps2xPgsMaxSuperSampling.load() >= 16 ? 16 : level >= 2 ? 4 : 1;
                 const int step = asked == 0 ? AutoSuperSampling() : 0;
                 if (asked != 0) // when it is switched on again it starts to measure from there
                 {
@@ -662,8 +716,8 @@ namespace
                     m_auto.t0 = std::chrono::steady_clock::now();
                 }
                 const int want = asked == 0 ? (step == 7 ? 16 : step == 6 ? 8 : step == 3 ? 2 : std::min(step, 4)) : std::max(1, std::min(asked, g_ps2xPgsMaxSuperSampling.load()));
-                const bool hiRes = asked == 0 ? step == 3 || step >= 5 : want >= 2 && g_ps2xPgsHiResScanout.load(std::memory_order_relaxed);
-                m_curQuad = asked == 0 ? step == 7 : hiRes && want == 16 && g_ps2xPgsQuadScanout.load(std::memory_order_relaxed);
+                const bool hiRes = asked == 0 ? step == 3 || step >= 5 : want >= 2 && (upscaler != 0 || g_ps2xPgsHiResScanout.load(std::memory_order_relaxed));
+                m_curQuad = asked == 0 ? step == 7 : hiRes && upscaler == 0 && want == 16 && g_ps2xPgsQuadScanout.load(std::memory_order_relaxed);
                 if (want != m_curSuperSampling || hiRes != m_curHiRes)
                 {
                     m_iface.set_super_sampling_rate(ParallelGS::SuperSampling(want), true, hiRes);
@@ -690,6 +744,9 @@ namespace
                     sT0 = t1;
                 }
             }
+
+            if (++m_vsyncs == 1800u || m_vsyncs % 18000u == 0u)
+                SaveShaders();
 
             // The previous frame's readback is done by now (a frame of GPU time ago): publish it.
             Publish();
@@ -730,9 +787,40 @@ namespace
                 oldest->fence->wait();
                 PublishSlot(*oldest);
             }
+            uint32_t showW = uint32_t(g_ps2xShowW.load(std::memory_order_relaxed)), showH = uint32_t(g_ps2xShowH.load(std::memory_order_relaxed));
+            if (m_times == 3)
+                showW = std::min(showW ? showW : 1536u, 1536u), showH = std::min(showH ? showH : 1344u, 1344u);
             if (made.between)
-                ReadBack(*made.between, true);
-            ReadBack(made.picture ? *made.picture : *res.image, false);
+                ReadBack(m_shrinker.Fit(*made.between, showW, showH, 1), true);
+            ReadBack(m_shrinker.Fit(made.picture ? *made.picture : *res.image, showW, showH, 0), false);
+        }
+
+        // On a thread of its own: it is some ten megabytes.
+        void SaveShaders()
+        {
+            if (m_saving.exchange(true))
+                return;
+            std::thread([this]
+            {
+                struct Done { std::atomic<bool> &b; ~Done() { b.store(false); } } done{m_saving};
+                const size_t size = m_device.get_pipeline_cache_size();
+                if (size <= m_cacheSize + 1024u)
+                    return;
+                std::vector<uint8_t> data(size);
+                if (!m_device.get_pipeline_cache_data(data.data(), size))
+                    return;
+                const std::filesystem::path part = m_cacheDir / "shaders.part";
+                {
+                    std::ofstream out(part, std::ios::binary | std::ios::trunc);
+                    out.write(reinterpret_cast<const char *>(data.data()), std::streamsize(size));
+                    if (!out)
+                        return;
+                }
+                std::error_code ec;
+                std::filesystem::rename(part, m_cacheDir / "shaders.bin", ec);
+                m_cacheSize = size;
+                std::fprintf(stderr, "[pgs] shaders kept for the next start: %.1f MB\n", double(size) / 1048576.0);
+            }).detach();
         }
 
         void ReadBack(const Image &image, bool generated)
@@ -780,7 +868,7 @@ namespace
                 h.busy = 0.0;
                 if (!on)
                 {
-                    h.votes = m_curSuperSampling == 1 && wall > 17.6 && busy > (g_ps2xPgsUpscaler.load(std::memory_order_relaxed) ? 9.0 : 14.0) ? // FSR's own time is not in it
+                    h.votes = (m_curSuperSampling == 1 || g_ps2xPgsUpscaler.load(std::memory_order_relaxed) != 0) && wall > 17.6 && busy > (g_ps2xPgsUpscaler.load(std::memory_order_relaxed) ? 9.0 : 14.0) ? // FSR's own time is not in it
                                   h.votes + 1 : 0;
                     if (h.votes >= 4) // a second at the lowest quality and still too slow
                     {
@@ -927,27 +1015,45 @@ namespace
             const auto *px = static_cast<const uint8_t *>(m_device.map_host_buffer(*pend.buffer, MEMORY_ACCESS_READ_BIT));
             if (!px)
                 return;
+            const size_t bytes = size_t(pend.w) * pend.h * 4u;
+            std::vector<uint8_t> m_frame;
+            {
+                std::lock_guard<std::mutex> lock(m_frameMutex);
+                for (auto &s : m_spare)
+                    if (s.size() == bytes)
+                    {
+                        m_frame = std::move(s);
+                        s = std::move(m_spare.back());
+                        m_spare.pop_back();
+                        break;
+                    }
+                if (m_frame.empty() && m_spare.size() >= 4) // of another size
+                    m_spare.clear();
+            }
+            m_frame.resize(bytes);
+            {
+                const auto *from = reinterpret_cast<const uint32_t *>(px);
+                auto *to = reinterpret_cast<uint32_t *>(m_frame.data());
+                for (size_t i = 0; i < bytes / 4u; ++i)
+                    to[i] = from[i] | 0xff000000u;
+            }
             std::lock_guard<std::mutex> lock(m_frameMutex);
-            m_frameCv.notify_all();
             while (std::count_if(m_ready.begin(), m_ready.end(), [](const Ready &r) { return !r.generated; }) >= 3) // the display is behind (hidden window)
                 m_ready.pop_front();
-            m_ready.emplace_back();
-            auto &m_frame = m_ready.back().px;
-            m_frame.assign(px, px + size_t(pend.w) * pend.h * 4u);
-            const bool wantSum = (m_frameSerial & 63u) == 0u;
-            uint64_t sum = 0;
-            for (size_t i = 3; i < m_frame.size(); i += 4)
+            if ((m_frameSerial & 63u) == 0u) // for the log: is there a picture at all
             {
-                if (wantSum)
-                    sum += uint64_t(m_frame[i - 3]) + m_frame[i - 2] + m_frame[i - 1];
-                m_frame[i] = 0xFF;
-            }
-            if (wantSum)
+                uint64_t sum = 0;
+                for (size_t i = 0; i + 3 < bytes; i += 64)
+                    sum += uint64_t(m_frame[i]) + m_frame[i + 1] + m_frame[i + 2];
                 m_lastSum = sum;
+            }
+            m_ready.emplace_back();
+            m_ready.back().px = std::move(m_frame);
             m_ready.back().w = pend.w;
             m_ready.back().h = pend.h;
             m_ready.back().generated = pend.generated;
             ++m_frameSerial;
+            m_frameCv.notify_all();
             pend.buffer.reset();
             pend.fence.reset();
         }
@@ -984,6 +1090,12 @@ namespace
         Device m_device;
         ParallelGS::GSInterface m_iface;
         std::unique_ptr<GsTemporal::Engine> m_temporal; // FSR 2 and 3, made when first wanted
+        GsTemporal::Shrinker m_shrinker{m_device};
+        int m_times = 0; // 3: the 16 samples make 1536x1344
+        std::filesystem::path m_cacheDir;
+        size_t m_cacheSize = 0;
+        uint32_t m_vsyncs = 0;
+        std::atomic<bool> m_saving{false};
         bool m_picturesTried = false;
         bool m_newTextures = false;
         struct Pending
@@ -1008,6 +1120,7 @@ namespace
             bool generated = false;
         };
         std::deque<Ready> m_ready; // finished, not shown yet
+        std::vector<std::vector<uint8_t>> m_spare;
         std::condition_variable m_frameCv;
         uint64_t m_shownSerial = 0;
         uint64_t m_frameSerial = 0;

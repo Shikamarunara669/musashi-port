@@ -2680,3 +2680,14 @@ skip_count = 0
 uncategorized_count = 8086
 runtime_call_name_count = 667
 runtime_call_source = "embedded_ps2_call_list_snapshot"
+
+# Townspeople (CNpcPuppet::updateLOD) keep their shadow up to 400 instead of 200 units, and move up to 1000 instead of 400.
+[[patches.instructions]]
+address = "0x210050"
+value = "0x3c01481c"
+[[patches.instructions]]
+address = "0x210078"
+value = "0x3c014974"
+[[patches.instructions]]
+address = "0x21007c"
+value = "0x34212400"

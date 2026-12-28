@@ -93,6 +93,7 @@ namespace GsTemporal
             l.push_constant_size = push;
             return device.request_program(code, size, &l);
         }
+        int Input(int wanted) { return wanted >= 4 ? 4 : wanted >= 2 ? 2 : 1; }
         void Message(FfxMsgType type, const wchar_t *text)
         {
             std::fprintf(stderr, "[fsr] %s: %ls\n", type == FFX_MESSAGE_TYPE_ERROR ? "error" : "warning", text);
@@ -135,7 +136,8 @@ namespace GsTemporal
         int numCameras = 0;
         int phase = 0;
 
-        Program *grab = nullptr, *motion = nullptr, *hud = nullptr;
+        Program *grab = nullptr, *motion = nullptr, *hud = nullptr, *still = nullptr;
+        int S = 1; // pixels of the pictures below for one of the GS's: Options::input
         ImageHandle color, motionImage, reactive, depth;
 
         std::vector<uint8_t> scratch;
@@ -153,6 +155,7 @@ namespace GsTemporal
         uint32_t outW = 0, outH = 0;
         uint64_t frameId = 0;
         bool reset = true;
+        int flat = 100; // pictures in a row without a world in them
 
         Impl(Device &d, ParallelGS::GSInterface &g) : device(d), gs(g) {}
 
@@ -226,14 +229,25 @@ namespace GsTemporal
                 return false;
             if (!grab)
             {
-                grab = MakeProgram(device, k_grab, sizeof(k_grab), "bii", 28);
-                motion = MakeProgram(device, k_motion, sizeof(k_motion), "tttbtiii", 92);
+                grab = MakeProgram(device, k_grab, sizeof(k_grab), "bii", 36);
+                motion = MakeProgram(device, k_motion, sizeof(k_motion), "tttbtiii", 96);
                 hud = MakeProgram(device, k_hud, sizeof(k_hud), "tti", 8);
+                still = MakeProgram(device, k_still, sizeof(k_still), "tti", 8);
+            }
+            const int input = want.upscaler != Upscaler::None ? Input(want.input) : 1;
+            if (!color || S != input)
+            {
+                Drop();
+                S = input;
+                haveLast = freshShown = false;
+                reset = true;
+                const uint32_t kW = GsTemporal::kW * uint32_t(S), kH = GsTemporal::kH * uint32_t(S);
                 for (auto &f : frame)
                 {
                     f.color = Make(kW, kH, VK_FORMAT_R8G8B8A8_UNORM);
                     f.depth = Make(kW, kH, VK_FORMAT_R32_SFLOAT);
                     f.withHud = Make(kW, kH, VK_FORMAT_R8G8B8A8_UNORM);
+                    f.world = f.hudKnown = f.finished = false;
                 }
                 color = Make(kW, kH, VK_FORMAT_R8G8B8A8_UNORM);
                 motionImage = Make(kW, kH, VK_FORMAT_R16G16_SFLOAT);
@@ -260,6 +274,7 @@ namespace GsTemporal
             outW = w;
             outH = h;
             reset = true;
+            const uint32_t kW = GsTemporal::kW * uint32_t(S), kH = GsTemporal::kH * uint32_t(S);
             const FfxDimensions2D render = {kW, kH}, display = {w, h};
             if (now.upscaler == Upscaler::Fsr2)
             {
@@ -505,9 +520,44 @@ namespace GsTemporal
             float toPrev[16];
             int32_t size[2];
             float jitter[2], prevJitter[2];
+            int32_t scale;
             uint32_t flags;
         };
     };
+
+    const Image &Shrinker::Fit(const Image &picture, uint32_t w, uint32_t h, int slot)
+    {
+        const uint32_t iw = picture.get_width(), ih = picture.get_height();
+        if (w == 0 || h == 0 || iw < w || ih < h || uint64_t(iw) * ih * 10u < uint64_t(w) * h * 11u)
+            return picture;
+        if (!m_program)
+            m_program = MakeProgram(m_device, k_shrink, sizeof(k_shrink), "ti", 8);
+        const auto make = [&](ImageHandle &image, uint32_t iw_, uint32_t ih_, VkImageUsageFlags usage) {
+            if (image && image->get_width() == iw_ && image->get_height() == ih_)
+                return;
+            ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(iw_, ih_, VK_FORMAT_R8G8B8A8_UNORM);
+            info.usage = usage;
+            info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+            info.layout = ImageLayout::General;
+            image = m_device.create_image(info);
+        };
+        make(m_in[slot], iw, ih, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        make(m_out[slot], w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        auto cmd = m_device.request_command_buffer();
+        const auto wait = [&] { cmd->barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT); };
+        wait();
+        cmd->copy_image(*m_in[slot], picture);
+        wait();
+        cmd->set_program(m_program);
+        cmd->set_texture(0, 0, m_in[slot]->get_view(), StockSampler::NearestClamp);
+        cmd->set_storage_texture(0, 1, m_out[slot]->get_view());
+        const int32_t size[2] = {int32_t(w), int32_t(h)};
+        cmd->push_constants(size, 0, sizeof(size));
+        cmd->dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        wait();
+        m_device.submit(cmd);
+        return *m_out[slot];
+    }
 
     Engine::Engine(Device &device, ParallelGS::GSInterface &gs) : m(std::make_unique<Impl>(device, gs)) {}
     Engine::~Engine() { m->Drop(); }
@@ -532,9 +582,10 @@ namespace GsTemporal
         f.jx = f.jy = 0.0f;
         if (m->want.upscaler == Upscaler::None || m->broken)
             return muglm::ivec2(0);
-        const int phases = m->want.scale >= 3 ? 48 : 32;
+        const int input = Input(m->want.input);
+        const int phases = std::max(8, 8 * m->want.scale * m->want.scale / (input * input)); // AMD: 8 x the square of the enlargement
         m->phase = m->phase % phases + 1;
-        const int x = int(std::lround((Halton(m->phase, 2) - 0.5f) * 16.0f)), y = int(std::lround((Halton(m->phase, 3) - 0.5f) * 16.0f));
+        const int x = int(std::lround((Halton(m->phase, 2) - 0.5f) * 16.0f / float(input))), y = int(std::lround((Halton(m->phase, 3) - 0.5f) * 16.0f / float(input)));
         f.jx = float(x) / 16.0f;
         f.jy = float(y) / 16.0f;
         return muglm::ivec2(x, y);
@@ -561,7 +612,9 @@ namespace GsTemporal
 
     void Engine::Impl::Grab(const ParallelGS::GameFrameInfo &info, const ImageHandle &to, const ImageHandle &toDepth)
     {
-        const struct { int32_t w, h; uint32_t fbp, fbw, psm, zbp, zpsm; } push = {int32_t(kW), int32_t(kH), info.fbp, info.fbw, info.psm, info.zbp, info.zpsm};
+        const uint32_t kW = GsTemporal::kW * uint32_t(S), kH = GsTemporal::kH * uint32_t(S);
+        const struct { int32_t w, h; uint32_t fbp, fbw, psm, zbp, zpsm; int32_t scale, samples; } push = {int32_t(kW), int32_t(kH), info.fbp, info.fbw, info.psm, info.zbp, info.zpsm,
+                                                                                                    S == 4 && want.samples == 16 ? 4 : S >= 2 && want.samples >= 4 ? 2 : 1, want.samples};
         auto cmd = device.request_command_buffer();
         AllBarrier(*cmd);
         cmd->set_program(grab);
@@ -611,6 +664,7 @@ namespace GsTemporal
     {
         Result r;
         const uint32_t inW = scanout.get_width(), inH = scanout.get_height();
+        const uint32_t kW = GsTemporal::kW * uint32_t(Input(m->want.input)), kH = kW / 8u * 7u;
         const bool up = m->want.upscaler != Upscaler::None && inW == kW && inH == kH;
         if ((!up && !m->want.generate) || (!up && m->want.upscaler != Upscaler::None))
         {
@@ -618,20 +672,31 @@ namespace GsTemporal
             m->reset = true;
             return r;
         }
-        if (!m->Prepare(up ? kW * uint32_t(m->want.scale) : inW, up ? kH * uint32_t(m->want.scale) : inH))
+        if (!m->Prepare(up ? GsTemporal::kW * uint32_t(m->want.scale) : inW, up ? GsTemporal::kH * uint32_t(m->want.scale) : inH))
             return r;
         auto &f = m->frame[m->shown];
         auto &p = m->frame[m->last];
         const bool fresh = m->freshShown;
+        // Films, title, loading: nothing says what moves there, and gathering such pictures only smears them.
+        m->flat = fresh && f.hudKnown ? 0 : std::min(m->flat + 1, 100);
+        if (up && m->grab && !m->want.generate && m->flat > 6) // grab: made by Prepare(), nothing is known before
+        {
+            m->freshShown = false;
+            m->haveLast = false;
+            m->reset = true;
+            return r;
+        }
         m->freshShown = false;
 
         Impl::Push push = {};
+        const float S = float(m->S);
         push.size[0] = int32_t(kW);
         push.size[1] = int32_t(kH);
-        push.jitter[0] = f.jx;
-        push.jitter[1] = f.jy;
-        push.prevJitter[0] = p.jx;
-        push.prevJitter[1] = p.jy;
+        push.jitter[0] = f.jx * S;
+        push.jitter[1] = f.jy * S;
+        push.prevJitter[0] = p.jx * S;
+        push.prevJitter[1] = p.jy * S;
+        push.scale = m->S;
         float fov = 1.0f;
         bool world = fresh && f.world && p.world && m->haveLast;
         if (m->dirtyBottom > m->dirtyTop && !world)
@@ -658,14 +723,20 @@ namespace GsTemporal
             {
                 const Mat h = Multiply(a, bi);
                 m->FindMoved(f, p, h);
+                // The same for the pixels of the pictures, which can be smaller.
+                Mat grow{}, shrink{};
+                grow[0] = grow[5] = S;
+                shrink[0] = shrink[5] = 1.0 / S;
+                grow[10] = grow[15] = shrink[10] = shrink[15] = 1.0;
+                const Mat fine = Multiply(grow, Multiply(h, shrink));
                 for (size_t i = 0; i < 16; ++i)
-                    push.toPrev[i] = float(h[i]);
+                    push.toPrev[i] = float(fine[i]);
                 const auto &c = f.camera;
                 const double wl = c[3] * c[3] + c[7] * c[7] + c[11] * c[11];
                 double yl = 0.0;
                 for (size_t i = 0; i < 3; ++i)
                     yl += std::pow(c[i * 4 + 1] - 2048.0 * c[i * 4 + 3], 2.0);
-                fov = wl > 0.0 && yl > 0.0 ? float(2.0 * std::atan(kH * 0.5 / std::sqrt(yl / wl))) : 1.0f;
+                fov = wl > 0.0 && yl > 0.0 ? float(2.0 * std::atan(GsTemporal::kH * 0.5 / std::sqrt(yl / wl))) : 1.0f;
                 // A cut: the middle of the picture was somewhere else altogether.
                 const double x = 256.0, y = 224.0, z = 1.0 / 800.0;
                 const double q = h[3] * x + h[7] * y + h[11] * z + h[15];
@@ -678,7 +749,7 @@ namespace GsTemporal
 
         Device &device = m->device;
         if (m->field.empty())
-            m->field.assign(size_t(kW) * kH, Impl::Moved{});
+            m->field.assign(size_t(GsTemporal::kW) * GsTemporal::kH, Impl::Moved{});
         auto &fieldBuffer = m->fieldBuffer;
         {
             BufferCreateInfo bi = {};
@@ -727,7 +798,7 @@ namespace GsTemporal
             d.motionVectors = Impl::Res(m->motionImage);
             d.reactive = Impl::Res(m->reactive);
             d.output = Impl::Res(m->output);
-            d.jitterOffset = {f.jx, f.jy};
+            d.jitterOffset = {f.jx * S, f.jy * S};
             d.motionVectorScale = {1.0f, 1.0f};
             d.renderSize = render;
             d.enableSharpening = m->now.sharpness > 0.0f;
@@ -744,7 +815,7 @@ namespace GsTemporal
         else if (m->fsr4)
         {
             const Fsr4::Frame d = {cmd->get_command_buffer(), m->color->get_image(), m->depth->get_image(), m->motionImage->get_image(), m->reactive->get_image(),
-                                   m->output->get_image(), f.jx, f.jy, fov, kNear, kFar, kMetres, kDelta, m->now.sharpness, reset};
+                                   m->output->get_image(), f.jx * S, f.jy * S, fov, kNear, kFar, kMetres, kDelta, m->now.sharpness, reset};
             if (!m->fsr4->Dispatch(d))
             {
                 m->noFsr4 = true; // FSR 3 from the next picture on
@@ -763,7 +834,7 @@ namespace GsTemporal
             d.dilatedDepth = Impl::Res(m->shared[0][1]);
             d.dilatedMotionVectors = Impl::Res(m->shared[0][2]);
             d.output = Impl::Res(m->output);
-            d.jitterOffset = {f.jx, f.jy};
+            d.jitterOffset = {f.jx * S, f.jy * S};
             d.motionVectorScale = {1.0f, 1.0f};
             d.renderSize = render;
             d.upscaleSize = display;
@@ -778,15 +849,30 @@ namespace GsTemporal
             d.viewSpaceToMetersFactor = kMetres;
             m->Check(ffxFsr3UpscalerContextDispatch(m->fsr3.get(), &d), "FSR 3 dispatch");
         }
+        if (up && m->still)
+        {
+            Impl::AllBarrier(*cmd);
+            const int32_t size[2] = {int32_t(display.width), int32_t(display.height)};
+            device.submit(cmd); // AMD's code bound things of its own: a fresh one
+            cmd = device.request_command_buffer();
+            cmd->set_program(m->still);
+            cmd->set_texture(0, 0, m->color->get_view(), StockSampler::NearestClamp);
+            cmd->set_texture(0, 1, m->reactive->get_view(), StockSampler::LinearClamp);
+            cmd->set_storage_texture(0, 2, m->output->get_view());
+            cmd->push_constants(size, 0, sizeof(size));
+            cmd->dispatch((display.width + 7) / 8, (display.height + 7) / 8, 1);
+            Impl::AllBarrier(*cmd);
+        }
         if (m->between)
         {
+            const FfxCommandList list = ffxGetCommandListVK(cmd->get_command_buffer());
             if (reset)
                 cmd->clear_image(*m->sameScene, {});
             Impl::AllBarrier(*cmd);
             FfxFrameInterpolationPrepareDescription d = {};
             d.commandList = list;
             d.renderSize = render;
-            d.jitterOffset = {f.jx, f.jy};
+            d.jitterOffset = {f.jx * S, f.jy * S};
             d.motionVectorScale = {1.0f, 1.0f};
             d.frameTimeDelta = kDelta;
             d.cameraNear = kNear;

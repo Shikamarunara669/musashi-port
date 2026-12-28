@@ -3,6 +3,7 @@ layout(push_constant) uniform P
     mat4 toPrev;      // this frame's screen (x, y, depth, 1) -> the last frame's
     ivec2 size;
     vec2 jitter, prevJitter;
+    int scale;        // pixels here for one of the GS's
     uint flags;       // 1: there is a camera and a world, 2: tell the HUD by what changed after the world was finished
 } p;
 ivec2 clampAt(ivec2 at) { return clamp(at, ivec2(0), p.size - 1); }

@@ -1,6 +1,7 @@
 #ifdef PGS_WITH_TEMPORAL
 #include "gs_temporal.hpp"
 #endif
+#include <unistd.h>
 #include <cmath>
 // Headless replayer for PS2X_PGS_RECORD streams: feeds the recorded GS traffic to paraLLEl-GS exactly like
 // gs_pgs_bridge.cpp does, times every record, and writes scanouts as PPM files.
@@ -91,7 +92,9 @@ int main(int argc, char **argv)
 	GSOptions opts = {};
 	opts.dynamic_super_sampling = getenv("PGS_DYN") != nullptr;
 	if (getenv("PGS_SSAA")) opts.super_sampling = SuperSampling(atoi(getenv("PGS_SSAA")));
+	opts.variant_file = getenv("PGS_VARIANTS");
 	opts.super_sampled_textures = getenv("PGS_SST") != nullptr;
+	if (getenv("PGS_AHEAD")) iface.set_texture_memory(size_t(3) << 30, true);
 	if (getenv("PGS_SOFT")) iface.set_soft_frame(float(atof(getenv("PGS_SOFT"))), float(atof(getenv("PGS_SOFT"))));
 	if (getenv("PGS_HOOKLOG")) iface.set_sprite_hook(&hookLog);
 	if (!iface.init(&device, opts))
@@ -234,12 +237,15 @@ int main(int argc, char **argv)
 		const int v = getenv("PGS_FSR") ? atoi(getenv("PGS_FSR")) : 0;
 		to.upscaler = v == 2 ? GsTemporal::Upscaler::Fsr2 : v == 3 ? GsTemporal::Upscaler::Fsr3 : GsTemporal::Upscaler::None;
 		if (getenv("PGS_FSR_SCALE")) to.scale = atoi(getenv("PGS_FSR_SCALE"));
+		if (getenv("PGS_FSR_IN")) to.input = atoi(getenv("PGS_FSR_IN"));
+		to.samples = int(opts.super_sampling);
 		if (getenv("PGS_SHARP")) to.sharpness = float(atof(getenv("PGS_SHARP")));
 		to.generate = getenv("PGS_FG") != nullptr;
 		temporal->SetOptions(to);
 		iface.set_game_frame_listener(temporal.get());
 	}
 #endif
+	if (getenv("PGS_WAIT")) sleep(unsigned(atoi(getenv("PGS_WAIT")))); // until the shaders are made
 	GifPathNormalizer norm[4];
 	const bool useNorm = !getenv("PGS_NONORM");
 	unsigned stripped = 0;

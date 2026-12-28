@@ -20,6 +20,8 @@ namespace GsTemporal
     {
         Upscaler upscaler = Upscaler::None;
         int scale = 2;           // of 512x448
+        int input = 1;           // the picture it is made from: 1 = 512x448, 2 = 1024x896 out of the samples of anti-aliasing, 4 = 2048x1792 (16 samples)
+        int samples = 1;         // of anti-aliasing, 4 or more for input 2
         bool generate = false;   // also a picture between the last one and this one
         float sharpness = 0.0f;  // 0 = off
     };
@@ -27,6 +29,20 @@ namespace GsTemporal
     {
         Vulkan::ImageHandle picture; // empty: show the GS's own
         Vulkan::ImageHandle between; // goes before it; empty when there is none
+    };
+
+    // A picture larger than it is shown is made smaller here: less to carry to the display, and nothing to do for it there.
+    class Shrinker
+    {
+    public:
+        explicit Shrinker(Vulkan::Device &device) : m_device(device) {}
+        // The picture itself if it is not (clearly) larger than w x h.
+        const Vulkan::Image &Fit(const Vulkan::Image &picture, uint32_t w, uint32_t h, int slot);
+
+    private:
+        Vulkan::Device &m_device;
+        Vulkan::Program *m_program = nullptr;
+        Vulkan::ImageHandle m_in[2], m_out[2];
     };
 
     class Engine final : public ParallelGS::GameFrameListener

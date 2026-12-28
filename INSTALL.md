@@ -34,6 +34,8 @@ Get it from the [releases](https://github.com/Shikamarunara669/musashi-port/rele
 
 `VCRUNTIME140.dll` or `MSVCP140.dll` is missing on Windows? Install [Microsoft's Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
+**Updating:** unpack the new version over the old folder and start it. It uses the disc image that is already there and builds the game anew once.
+
 Go on with [Using it](#first-start).
 
 ### HD textures

@@ -22,7 +22,7 @@ it, textures, music or saves. Not affiliated with Sony or Square Enix.
 ## Platforms
 | System | State | Notes |
 | --- | --- | --- |
-| Windows 10/11, x64 | played and measured at 60 fps (RX 7900 XT) | clang-cl from the Visual Studio Build Tools |
+| Windows 10/11, x64 | played and measured at 60 fps (RX 7900 XT); NVIDIA cards: reported slow, being worked on | clang-cl from the Visual Studio Build Tools |
 | Linux, x64 | builds, the launcher too; checked without a real graphics card | clang 18, FFmpeg |
 | macOS, Apple Silicon | earlier versions played on an M1; the current code compiles for it | MoltenVK |
 | Android 10+, arm64 | experimental, not yet run on a device, expect a release soon, i'm working on it. | NDK r28c, OpenGL ES 3 + Vulkan |

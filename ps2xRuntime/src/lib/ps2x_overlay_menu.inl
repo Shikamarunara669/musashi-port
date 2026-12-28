@@ -46,6 +46,7 @@ std::atomic<bool> g_ps2xGameBlur{false}; // the game's own background blur (it l
 std::string g_ps2xPgsTexturePack; // textures/new.pak beside the settings file; empty: there is none. Set before the GS starts.
 std::atomic<int> g_ps2xPgsMaxSuperSampling{16};
 std::atomic<bool> g_ps2xPgsStrong{false}; // a graphics card of its own (gs_pgs_bridge.cpp)
+std::atomic<bool> g_ps2xPgsLarge{false};  // ... with 8 GB or more and 16 samples
 std::atomic<bool> g_ps2xPgsDynamicSuperSampling{false};
 // Cheats a game override offers in the menu (game_overrides.cpp sets them): name, one-line hint, and a function
 // called every frame on the host thread with guest RAM while the cheat is on.
@@ -165,7 +166,7 @@ namespace ps2xov
         return 2;
     }
     // What "Auto" means here: a graphics card of its own draws four times the points without noticing.
-    static int fsrLevel(int wanted) { return wanted != 0 ? wanted : g_ps2xPgsStrong.load() ? 2 : 1; }
+    static int fsrLevel(int wanted) { return wanted != 0 ? wanted : g_ps2xPgsLarge.load() ? 3 : g_ps2xPgsStrong.load() ? 2 : 1; }
 
     static void passFrames() // upscaling and frame generation, for the GS thread
     {

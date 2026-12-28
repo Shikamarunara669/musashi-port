@@ -294,6 +294,7 @@ extern std::atomic<bool (*)(uint8_t *, float, int)> g_ps2xWideFn;
 extern std::atomic<int> g_ps2xButtonStyle;
 extern std::atomic<bool> g_ps2xGameBlur;
 extern std::atomic<int64_t> g_ps2xMpegLastActiveNs; // ps2_pad.cpp
+extern std::atomic<uint64_t> g_ps2xHurryUntil;       // Kernel/EeScheduler.cpp
 // Same as in third_party/parallel-gs/gs/gs_interface.hpp.
 struct GSSpriteHookInfo
 {
@@ -1340,6 +1341,51 @@ namespace
         }
     };
 
+    // "Now loading" (CGame::LoadIngDisp, once per frame while it shows): time runs faster until two frames after the last one.
+    // The running figure keeps its pace: the time that has passed for it (+0x3C) is what the clock says.
+    struct LoadingHook
+    {
+        static inline PS2Runtime::RecompiledFunction orig = nullptr;
+        static void call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
+        {
+            uint8_t *game = rdram + (getRegU32(ctx, 4) & PS2_RAM_MASK);
+            uint32_t figure = 0u;
+            std::memcpy(&figure, game + 0x118u, 4);
+            if (figure == 0u || figure == 0xFFFFFFFFu) // called without showing anything
+            {
+                orig(rdram, ctx, rt);
+                return;
+            }
+            const uint64_t tick = rt->memory().gs().vsyncTick.load(std::memory_order_acquire);
+            static const bool slow = [] { const char *v = std::getenv("PS2X_FAST_LOADING"); return v && v[0] == '0'; }();
+            if (!slow)
+                g_ps2xHurryUntil.store(tick + 3u, std::memory_order_relaxed);
+            static auto last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            static uint64_t firstTick = 0u, lastTick = 0u;
+            static auto first = now, latest = now;
+            if (tick > lastTick + 10u)
+            {
+                if (lastTick != 0u)
+                    std::fprintf(stderr, "[loading] %llu frames in %.2f s\n", static_cast<unsigned long long>(lastTick - firstTick),
+                                 std::chrono::duration<double>(latest - first).count());
+                firstTick = tick;
+                first = now;
+            }
+            lastTick = tick;
+            latest = now;
+            int32_t step = 0;
+            std::memcpy(&step, game + 0x3Cu, 4);
+            const bool real = now - last >= std::chrono::milliseconds(16);
+            const int32_t shown = real ? step : 0;
+            if (real)
+                last = now;
+            std::memcpy(game + 0x3Cu, &shown, 4);
+            orig(rdram, ctx, rt);
+            std::memcpy(game + 0x3Cu, &step, 4);
+        }
+    };
+
     // Mods by GAME-BOZZA (gn754061-design), see musashi_mods.inl; same order as there.
     const Ps2xMod kMusashiMods[] = {
         {"Modern camera", "Right stick: camera turns the other way round"},
@@ -1513,6 +1559,9 @@ namespace
             DetailHook<0x001BBDC0u, 0x50u>::install(runtime); // CGimmickManager::main
             DetailHook<0x001C4628u, 0x50u>::install(runtime); // CTreasureBoxManager::main
         }
+        LoadingHook::orig = runtime.lookupFunction(0x00250F60u);
+        if (LoadingHook::orig)
+            runtime.replaceFunction(0x00250F60u, &LoadingHook::call);
         HeapEndHook::orig = runtime.lookupFunction(0x00107038u);
         if (HeapEndHook::orig)
             runtime.replaceFunction(0x00107038u, &HeapEndHook::call);

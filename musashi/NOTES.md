@@ -829,3 +829,6 @@ French, German, Spanish, Italian from the player's own European disc (SLES-53521
 - HD textures: a card of its own with 6 GB or more loads all of them ahead and keeps them; from 4 GB 1 GB is kept; otherwise 384 MB. The log says which: `[textures]`. Without BC7 (many phones) they are unpacked at half size (`bcdec.h`); test with `PGS_NO_BC7=1`.
 - Pop-in: `DetailHook` in game_overrides.cpp (enemies, objects, chests: shadows and effects at 2x, movement at 2.5x the distance; `PS2X_FAR_DETAIL=0` turns it off) and three words in the TOML at 0x210050.. (townspeople).
 - 16 samples do not run on lavapipe: x3 to x6 and FSR "best" must be looked at on a real card.
+- Loading screens run up to six times as fast (`LoadingHook` on CGame::LoadIngDisp + `g_ps2xHurryUntil` in EeScheduler.cpp): the game only counts frames there. `PS2X_FAST_LOADING=0` turns it off; the log says `[loading] frames in s`.
+- FSR "auto" is "best" on cards of their own with 8 GB and 16 samples. FSR 2 "quality" is fed from 16 samples too: from one sample per point it leaves steps on the edges of what moves.
+- Steady 32-33 frames shown while the game makes 60, VSync on or off, wait inside atio6axx.dll below SwapBuffers: a limiter of the AMD driver, not the port.

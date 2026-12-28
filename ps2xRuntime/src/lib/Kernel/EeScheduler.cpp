@@ -21,6 +21,8 @@ void ps2xWatchCheck(uint8_t *rdram, uint32_t fnPc, uint32_t fromPc, unsigned lon
 extern "C" volatile int ps2xAppPaused; // rcore_android.c
 #endif
 
+std::atomic<uint64_t> g_ps2xHurryUntil{0}; // vblank count
+
 namespace
 {
     constexpr int KE_OK = 0;
@@ -43,6 +45,9 @@ namespace
     constexpr uint32_t WEF_OR = 0x01u;
     constexpr uint32_t WEF_CLEAR = 0x10u;
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
+    // On a loading screen the game mostly counts frames: they are let through up to six times as fast (LoadingHook in
+    // game_overrides.cpp). A slower machine goes as fast as it can.
+    constexpr auto kHurryPeriod = std::chrono::microseconds(2778);
     constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
@@ -2050,7 +2055,7 @@ void EeScheduler::processDueDeadlines()
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + kVBlankPeriod,
+                              hostBase + (m_vsyncTick < g_ps2xHurryUntil.load(std::memory_order_relaxed) ? kHurryPeriod : kVBlankPeriod),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

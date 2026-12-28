@@ -46,7 +46,7 @@ extern std::atomic<int> g_ps2xPgsUpscaler, g_ps2xPgsUpscale; // 0 or FSR 2, 3, 4
 extern std::atomic<bool> g_ps2xPgsNoFsr4;
 extern std::atomic<int> g_ps2xPgsAmdFrames; // AMD's generated frames: 0 no, 1 always, 2 while every second frame is left out
 extern std::atomic<int> g_ps2xPgsSuperSampling;
-extern std::atomic<bool> g_ps2xPgsHiResScanout, g_ps2xPgsQuadScanout, g_ps2xPgsStrong;
+extern std::atomic<bool> g_ps2xPgsHiResScanout, g_ps2xPgsQuadScanout, g_ps2xPgsStrong, g_ps2xPgsLarge;
 extern std::atomic<bool> g_ps2xPgsNewTextures;
 extern std::string g_ps2xPgsTexturePack;
 extern std::atomic<int> g_ps2xPgsMaxSuperSampling;
@@ -351,6 +351,14 @@ namespace
                     maxSS = 16;
                 g_ps2xPgsMaxSuperSampling.store(maxSS);
                 g_ps2xPgsStrong.store(m_device.get_gpu_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+                {
+                    const auto &mem = m_device.get_memory_properties();
+                    uint64_t own = 0;
+                    for (uint32_t i = 0; i < mem.memoryHeapCount; ++i)
+                        if (mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                            own = std::max<uint64_t>(own, mem.memoryHeaps[i].size);
+                    g_ps2xPgsLarge.store(g_ps2xPgsStrong.load() && maxSS >= 16 && own >= (uint64_t(15) << 29)); // 7.5: "8 GB" cards report a little less
+                }
                 const int ss0 = std::min(ps2xSettingsStartupSuperSampling(), maxSS);
                 opts.dynamic_super_sampling = ss0 != 1; // 0 = automatic
                 opts.super_sampling = ParallelGS::SuperSampling(ss0 > 1 ? ss0 : 1);
@@ -708,7 +716,9 @@ namespace
             if (g_ps2xPgsDynamicSuperSampling.load(std::memory_order_relaxed))
             {
                 const int level = g_ps2xPgsUpscale.load(std::memory_order_relaxed);
-                const int asked = upscaler == 0 ? g_ps2xPgsSuperSampling.load(std::memory_order_relaxed) : level >= 3 && g_ps2xPgsMaxSuperSampling.load() >= 16 ? 16 : level >= 2 ? 4 : 1;
+                const int asked = upscaler == 0 ? g_ps2xPgsSuperSampling.load(std::memory_order_relaxed) : 
+                                  // FSR 2 leaves steps on the edges of what moves unless each point comes smoothed already.
+                                  (level >= 3 || (level == 2 && upscaler == 2 && g_ps2xPgsStrong.load())) && g_ps2xPgsMaxSuperSampling.load() >= 16 ? 16 : level >= 2 ? 4 : 1;
                 const int step = asked == 0 ? AutoSuperSampling() : 0;
                 if (asked != 0) // when it is switched on again it starts to measure from there
                 {

@@ -539,7 +539,8 @@ static void PaceDisplay()
     if (s_log && s_last - s_report >= std::chrono::seconds(5))
     {
         const double t = std::chrono::duration<double>(s_last - s_report).count();
-        std::fprintf(stderr, "[present] %.1f new frames/s, %.1f without a new one, %.1f generated, longest wait %.1f ms\n", s_new / t, s_none / t, s_generated / t, s_longest);
+        std::fprintf(stderr, "[present] %.1f new frames/s, %.1f without a new one, %.1f generated, longest wait %.1f ms%s\n", s_new / t, s_none / t, s_generated / t, s_longest,
+                     IsWindowMinimized() ? ", minimised" : IsWindowFocused() ? "" : ", in the background");
         s_longest = 0.0;
         s_generated = 0u;
         s_new = s_none = 0u;

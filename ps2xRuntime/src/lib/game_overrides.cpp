@@ -1046,11 +1046,11 @@ namespace
         {"Area 4 - scene 14", 4, 14},
         {"Area 4 - scene 15", 4, 15},
         {"Area 4 - scene 16", 4, 16},
-        {"Area 4 - scene 17", 4, 17},
+        
         {"Area 4 - scene 18", 4, 18},
-        {"Area 4 - scene 19", 4, 19},
-        {"Area 4 - scene 20", 4, 20},
-        {"Area 4 - scene 21", 4, 21},
+        
+        
+        
         {"Area 4 - scene 22", 4, 22},
         {"Area 5 - scene 1", 5, 1},
         {"Area 5 - scene 2", 5, 2},

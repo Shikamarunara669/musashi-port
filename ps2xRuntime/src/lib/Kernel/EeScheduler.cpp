@@ -22,6 +22,7 @@ extern "C" volatile int ps2xAppPaused; // rcore_android.c
 #endif
 
 std::atomic<uint64_t> g_ps2xHurryUntil{0}; // vblank count
+std::atomic<bool> g_ps2xHurrying{false};
 
 namespace
 {
@@ -2051,11 +2052,13 @@ void EeScheduler::processDueDeadlines()
                 // the game faster than real time until the debt is repaid.
                 const auto now = std::chrono::steady_clock::now();
                 const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
+                const bool hurry = m_vsyncTick < g_ps2xHurryUntil.load(std::memory_order_relaxed);
+                g_ps2xHurrying.store(hurry, std::memory_order_relaxed);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              hostBase + (m_vsyncTick < g_ps2xHurryUntil.load(std::memory_order_relaxed) ? kHurryPeriod : kVBlankPeriod),
+                              hostBase + (hurry ? kHurryPeriod : kVBlankPeriod),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);

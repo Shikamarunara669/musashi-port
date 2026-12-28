@@ -330,6 +330,9 @@ namespace
     std::atomic<uint64_t> g_pushedFrames{0};
 }
 
+extern std::atomic<bool> g_ps2xHurrying; // Kernel/EeScheduler.cpp
+std::atomic<int> g_ps2xLoadingPeak{0}; // tests: loudest sample since LoadingHook asked
+
 uint64_t spu2AudioPushedFrames()
 {
     return g_pushedFrames.load(std::memory_order_relaxed);
@@ -465,10 +468,32 @@ void Spu2AudioOutput::submit(const int16_t *samples, size_t frames)
 {
     static Spu2WavCapture capture;
     capture.append(samples, frames);
+    for (size_t i = 0; i < frames * 2u; ++i)
+        if (const int a = std::abs(int(samples[i])); a > g_ps2xLoadingPeak.load(std::memory_order_relaxed))
+            g_ps2xLoadingPeak.store(a, std::memory_order_relaxed);
     if (!m_impl->started && !m_impl->unavailable)
         m_impl->start();
     if (m_impl->started)
     {
+        // A loading screen that runs faster than real time (LoadingHook) makes several times the sound: it fades out, silence
+        // keeps the queue at its length, and the sound fades in again afterwards.
+        static float gain = 1.0f;
+        static std::vector<int16_t> faded;
+        const bool hurry = g_ps2xHurrying.load(std::memory_order_relaxed);
+        if (hurry || gain < 1.0f)
+        {
+            if (hurry && gain == 0.0f && m_impl->ring.available() >= kTargetLatencyFrames)
+                return;
+            faded.resize(frames * 2u);
+            const float step = hurry ? -1.0f / 1024.0f : 1.0f / 2048.0f;
+            for (size_t i = 0; i < frames; ++i)
+            {
+                gain = std::clamp(gain + step, 0.0f, 1.0f);
+                faded[i * 2u] = static_cast<int16_t>(samples[i * 2u] * gain);
+                faded[i * 2u + 1u] = static_cast<int16_t>(samples[i * 2u + 1u] * gain);
+            }
+            samples = faded.data();
+        }
         g_pushedFrames.fetch_add(frames, std::memory_order_relaxed);
 #if !defined(PLATFORM_VITA)
         g_pushedForStretch.fetch_add(frames, std::memory_order_relaxed);

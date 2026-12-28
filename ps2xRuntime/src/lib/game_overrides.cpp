@@ -294,6 +294,7 @@ extern std::atomic<bool (*)(uint8_t *, float, int)> g_ps2xWideFn;
 extern std::atomic<int> g_ps2xButtonStyle;
 extern std::atomic<bool> g_ps2xGameBlur;
 extern std::atomic<int64_t> g_ps2xMpegLastActiveNs; // ps2_pad.cpp
+extern std::atomic<int> g_ps2xLoadingPeak; // ps2_audio_stream.cpp
 extern std::atomic<uint64_t> g_ps2xHurryUntil;       // Kernel/EeScheduler.cpp
 // Same as in third_party/parallel-gs/gs/gs_interface.hpp.
 struct GSSpriteHookInfo
@@ -1363,15 +1364,22 @@ namespace
             static auto last = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
             static uint64_t firstTick = 0u, lastTick = 0u;
+            static int peakFirst = 0, peakLater = 0;
             static auto first = now, latest = now;
             if (tick > lastTick + 10u)
             {
                 if (lastTick != 0u)
-                    std::fprintf(stderr, "[loading] %llu frames in %.2f s\n", static_cast<unsigned long long>(lastTick - firstTick),
-                                 std::chrono::duration<double>(latest - first).count());
+                    std::fprintf(stderr, "[loading] %llu frames in %.2f s, sound %d then %d\n", static_cast<unsigned long long>(lastTick - firstTick),
+                                 std::chrono::duration<double>(latest - first).count(), peakFirst, peakLater);
+                peakFirst = peakLater = 0;
+                g_ps2xLoadingPeak.store(0, std::memory_order_relaxed);
                 firstTick = tick;
                 first = now;
             }
+            if (const int peak = g_ps2xLoadingPeak.exchange(0, std::memory_order_relaxed); tick < firstTick + 20u)
+                peakFirst = std::max(peakFirst, peak);
+            else
+                peakLater = std::max(peakLater, peak);
             lastTick = tick;
             latest = now;
             int32_t step = 0;

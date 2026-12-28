@@ -949,7 +949,18 @@ namespace ps2xov
         std::fprintf(stderr, "[setup] open, animation %s\n", s.runner.id ? "yes" : "no");
         // The image is here already and only files are missing: no question to ask.
         if (const std::filesystem::path here = ps2xsetup::imageIn(dir); !here.empty())
+        {
             setupTake(s, here);
+            // Set up before: this is an update of the launcher, which builds the game anew.
+            std::error_code ec;
+            for (const auto &e : std::filesystem::directory_iterator(dir / "game", ec))
+                if (!s.image.empty() && e.path().filename().string().rfind("musashi_game_", 0) == 0)
+                {
+                    std::fprintf(stderr, "[setup] an update\n");
+                    setupInstall(s);
+                    break;
+                }
+        }
         const char *test = std::getenv("PS2X_LIVE_SNAP");
         int answer = 0;
         float dark = 1.0f;

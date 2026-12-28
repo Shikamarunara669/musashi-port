@@ -30,7 +30,7 @@ namespace ps2xbuild
     namespace fs = std::filesystem;
 #define PS2X_STR2(x) #x
 #define PS2X_STR(x) PS2X_STR2(x)
-    static constexpr const char *kBuild = "2"; // raise it when the runtime and older game libraries no longer fit
+    static constexpr const char *kBuild = "3"; // raise it when the runtime and older game libraries no longer fit
 
     static fs::path gameFile(const fs::path &dir)
     {

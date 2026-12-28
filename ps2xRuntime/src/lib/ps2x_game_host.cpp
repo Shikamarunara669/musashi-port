@@ -81,9 +81,11 @@ std::string ps2xLoadGame(const std::filesystem::path &file)
 {
     if (g_game)
         return "";
+#if !defined(__ANDROID__) // there it is a name only, found among the app's own libraries
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec))
         return "The game has not been built yet.";
+#endif
 #if defined(_WIN32)
     void *lib = LoadLibraryW(file.c_str());
     const auto open = lib ? reinterpret_cast<Ps2xGameOpenFn>(GetProcAddress(lib, "ps2xGameOpen")) : nullptr;

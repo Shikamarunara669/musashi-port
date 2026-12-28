@@ -7,7 +7,7 @@ set -e
 LIB=$1 JAR=$2 OUT=$3 EXTRA=$4 ICON=$5
 HERE="$(cd "$(dirname "$0")" && pwd)"; W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 KEYSTORE="${KEYSTORE:-$HERE/player.keystore}"
-[ -f "$KEYSTORE" ] || keytool -genkeypair -keystore "$KEYSTORE" -storepass musashi -keypass musashi -alias player -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=player" 2>/dev/null
+[ "$UNSIGNED" = 1 ] || [ -f "$KEYSTORE" ] || keytool -genkeypair -keystore "$KEYSTORE" -storepass musashi -keypass musashi -alias player -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=player" 2>/dev/null
 mkdir -p "$W/lib/arm64-v8a" "$W/assets" "$W/res"
 cp -r "$HERE/app/src/main/res/." "$W/res/"; [ -z "$ICON" ] || cp "$ICON" "$W/res/mipmap-xxhdpi/icon.png"
 aapt2 compile --dir "$W/res" -o "$W/res.zip"
@@ -19,5 +19,6 @@ if [ -n "$EXTRA" ]; then
 fi
 (cd "$W" && zip -q -r app.apk lib assets)
 zipalign -f -P 16 4 "$W/app.apk" "$W/aligned.apk" 2>/dev/null || zipalign -f -p 4 "$W/app.apk" "$W/aligned.apk"
+if [ "$UNSIGNED" = 1 ]; then cp "$W/aligned.apk" "$OUT"; ls -la "$OUT"; exit; fi   # the empty app for the launcher: musashi/tools/make_apk.py signs it
 apksigner sign --ks "$KEYSTORE" --ks-pass pass:musashi --out "$OUT" "$W/aligned.apk"
 rm -f "$OUT.idsig"; ls -la "$OUT"

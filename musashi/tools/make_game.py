@@ -10,8 +10,9 @@ HERE = os.path.dirname(os.path.abspath(__file__)); REPO = os.path.dirname(os.pat
 sys.path.insert(0, HERE)
 import from_disc
 UNIT = 2500000   # bytes of source in one piece
+ANDROID = 'aarch64-linux-musl'   # --target android: Zig has no Android system files; the game's code needs only a few plain C functions, which the phone's own libc and libm bring
 
-def tell(part, text): print('@ %.4f %s' % (part, text), flush=True)
+def tell(part, text): sys.__stdout__.write('@ %.4f %s\n' % (part, text)); sys.__stdout__.flush()
 
 def cut(text, start, end):
     i = text.index(start); return text[i:text.index(end, i)]
@@ -73,13 +74,14 @@ def main():
     ap.add_argument('--jobs', type=int, default=0); ap.add_argument('--target', default=''); ap.add_argument('--keep', action='store_true'); ap.add_argument('--sse2neon', default='')
     o = ap.parse_args(); W = os.path.abspath(o.work); S = os.path.join(W, 'source'); G = os.path.join(W, 'pieces'); O = os.path.join(W, 'objects')
     arm = os.uname().machine in ('arm64', 'aarch64') if hasattr(os, 'uname') else False
-    target = o.target or ('x86_64-windows-gnu' if sys.platform == 'win32' else 'aarch64-macos.13.0' if sys.platform == 'darwin' else 'aarch64-linux-gnu.2.28' if arm else 'x86_64-linux-gnu.2.28')
+    android = o.target == 'android'
+    target = ANDROID if android else o.target or ('x86_64-windows-gnu' if sys.platform == 'win32' else 'aarch64-macos.13.0' if sys.platform == 'darwin' else 'aarch64-linux-gnu.2.28' if arm else 'x86_64-linux-gnu.2.28')
     done = os.path.join(W, 'source.done')
     if not os.path.exists(done):   # an interrupted build goes on where it was
         shutil.rmtree(W, True); os.makedirs(W); steps = [0]; real = sys.stdout
         class Tell:   # from_disc's own lines -> how far it is (0 .. 0.2)
             def write(self, t):
-                if t.strip(): steps[0] += 1; real.write('@ %.4f Step 1 of 2: turning your disc into code, part %d of 21\n' % (min(0.2, 0.0095 * steps[0]), min(21, steps[0]))); real.flush()
+                if t.strip(): steps[0] += 1; tell(min(0.2, 0.0095 * steps[0]), 'Step 1 of 2: turning your disc into code, part %d of 21' % min(21, steps[0]))
             def flush(self): real.flush()
         sys.stdout = Tell()
         try: from_disc.main([o.iso, '--recomp', o.recomp, '--work', os.path.join(W, 'disc'), '--to', S])
@@ -90,6 +92,7 @@ def main():
     env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=os.path.join(W, 'zig'), ZIG_LOCAL_CACHE_DIR=os.path.join(W, 'zig'), NO_COLOR='1')
     flags = ['-target', target, '-O2', '-std=c++20', '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics', '-fasynchronous-unwind-tables', '-fno-sanitize=all', '-fno-strict-aliasing',
              '-ffp-contract=off', '-fvisibility=hidden', '-w', '-g0', '-I' + G] + (['-DUSE_SSE2NEON'] if target.startswith('aarch64') else ['-mcpu=x86_64_v2']) + ([] if 'windows' in target else ['-fPIC'])
+    if android: flags += ['-mcpu=generic+reserve_x18']   # x18 belongs to Android
     total = sum(n for n, _ in todo); got = [0]; lock = threading.Lock(); t0 = time.time(); stop = threading.Event(); objs = []
     def one(job):
         n, src = job; obj = os.path.join(O, os.path.basename(src)[:-4] + '.o'); objs.append(obj)
@@ -106,13 +109,22 @@ def main():
         for f in [ex.submit(one, j) for j in sorted(todo, reverse=True)]: f.result()
     tell(0.965, 'Putting the game together'); rsp = os.path.join(W, 'objects.txt'); out = os.path.abspath(o.out); os.makedirs(os.path.dirname(out), exist_ok=True)
     open(rsp, 'w').write('\n'.join('"%s"' % x.replace('\\', '/') for x in sorted(objs)))
-    r = subprocess.run([o.zig, 'c++', '-target', target, '-shared', '-s', '-nostdlib++', '-o', out + '.part', '@' + rsp], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, errors='replace')
+    how = android_link(o.zig, W, env) if android else ['-nostdlib++']
+    r = subprocess.run([o.zig, 'c++', '-target', target, '-shared', '-s'] + how + ['-o', out + '.part', '@' + rsp], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, errors='replace')
     if r.returncode: raise SystemExit('The linker stopped:\n' + r.stdout[:3000])
     os.replace(out + '.part', out)
     for f in os.listdir(os.path.dirname(out)):   # Windows: the linker's import library
         if f.endswith(('.lib', '.pdb')): os.remove(os.path.join(os.path.dirname(out), f))
     if not o.keep: shutil.rmtree(W, True)
     tell(1, 'The game is built')
+
+def android_link(zig, W, env):
+    """Stand-ins for the phone's libc.so and libm.so: the names to link against, nothing in them."""
+    L = os.path.join(W, 'android'); os.makedirs(L, exist_ok=True)
+    for lib, names in (('c', 'memcpy memmove memset memcmp strcmp strlen strstr abort'), ('m', 'sinf cosf tanf sqrtf fabsf fmodf floorf ceilf roundf truncf atan2f atanf asinf acosf expf powf logf nearbyintf rintf fmaf fminf fmaxf ldexpf frexpf sqrt fabs floor ceil fmod sin cos')):
+        c = os.path.join(L, lib + '.c'); open(c, 'w').write(''.join('void %s(void) {}\n' % n for n in names.split()))
+        subprocess.run([zig, 'cc', '-target', ANDROID, '-shared', '-nostdlib', '-fno-builtin', '-w', '-Wl,-soname,lib%s.so' % lib, '-o', os.path.join(L, 'lib%s.so' % lib), c], env=env, check=True)
+    return ['-nostdlib', '-lcompiler_rt', os.path.join(L, 'libm.so'), os.path.join(L, 'libc.so'), '-Wl,-z,defs', '-Wl,--eh-frame-hdr', '-Wl,-soname,libmusashi_game.so', '-Wl,-z,max-page-size=16384']
 
 def memory_gb():
     try:

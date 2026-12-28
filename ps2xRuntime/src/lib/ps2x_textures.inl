@@ -177,8 +177,13 @@ namespace ps2xov
         if (!ps2xAndroidStorageAllowed())
             return ps2xAndroidAskStorage(); // the player presses again afterwards
         std::error_code ec;
-        for (const auto &e : std::filesystem::directory_iterator("/storage/emulated/0/Download", ec))
+        // Download and its folders ("Musashi for Android" from the launcher on the computer).
+        std::filesystem::recursive_directory_iterator at("/storage/emulated/0/Download", std::filesystem::directory_options::skip_permission_denied, ec), end;
+        for (; !ec && at != end; at.increment(ec))
         {
+            const auto &e = *at;
+            if (at.depth() >= 1)
+                at.disable_recursion_pending();
             const std::string name = ps2xsetup::upper(ps2xsetup::utf8(e.path().filename()));
             std::vector<TexturePart> parts;
             if ((name == "NEW.PAK" || (name.size() > 4 && name.substr(name.size() - 4) == ".ZIP")) && textureParts(e.path(), parts).empty())

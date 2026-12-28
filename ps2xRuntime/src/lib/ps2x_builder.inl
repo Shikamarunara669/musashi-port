@@ -6,6 +6,10 @@
 //   <dir>/game/musashi_game_<version>.dll | .so | .dylib              the result; another version is built anew
 //   <dir>/game/work                                                   while it is being made; an interrupted build goes on from there
 #include "../../gamelib/game_api.h"
+#if defined(__ANDROID__)
+// The app brings the library with it (musashi/tools/make_apk.py); nothing is built on the phone.
+namespace ps2xbuild { static std::filesystem::path gameFile(const std::filesystem::path &) { return "libmusashi_game.so"; } }
+#else
 #if !defined(_WIN32)
 #include <csignal>
 #include <fcntl.h>
@@ -17,6 +21,7 @@
 #endif
 #else
 int ps2xRunTool(const std::vector<std::filesystem::path> &args, const std::atomic<bool> &stop, const std::function<void(const std::string &)> &line); // ps2x_windows_launch.cpp
+void ps2xOpenFolder(const std::filesystem::path &folder);
 extern "C" __declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(void *, wchar_t *, unsigned long);
 #endif
 
@@ -171,3 +176,4 @@ namespace ps2xbuild
                           : "The game could not be built. The log says why.\nTry again: it goes on where it stopped.";
     }
 }
+#endif // not Android

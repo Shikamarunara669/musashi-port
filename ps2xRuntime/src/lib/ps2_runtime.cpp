@@ -92,6 +92,9 @@ using GameThread = std::thread;
 #include "ps2x_setup.inl"        // the first start: everything the game needs from the player's disc image
 #include "ps2x_textures.inl"     // HD textures the player gives the launcher
 #include "ps2x_languages.inl"    // the launcher's page Languages
+#if defined(PS2X_GAME_LIBRARY) && !defined(__ANDROID__)
+#include "ps2x_android_maker.inl" // the launcher's page Android
+#endif
 #endif
 // For the paraLLEl-GS bridge: SSAA rate wanted at start (settings file next to the ELF).
 // The settings file lives next to the runner executable: the paraLLEl-GS bridge needs it at start-up, before the

@@ -135,6 +135,9 @@ int ps2xRunTool(const std::vector<fs::path> &args, const std::atomic<bool> &stop
     return static_cast<int>(code);
 }
 
+// In the Explorer.
+void ps2xOpenFolder(const fs::path &folder) { ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+
 static void setDefault(const wchar_t *name, const std::wstring &value)
 {
     if (GetEnvironmentVariableW(name, nullptr, 0) == 0)

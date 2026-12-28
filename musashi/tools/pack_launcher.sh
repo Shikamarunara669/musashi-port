@@ -17,15 +17,17 @@ for x in "$@"; do [ "$OS" = macos ] && cp -r "$x" "$A/Frameworks/" || cp -r "$x"
 install -m755 "$RECOMP" "$T/ps2_recomp$E"
 tar xzf "$PY" -C "$T"; (cd "$T/python" && rm -rf include share lib/python3*/{test,idlelib,tkinter,turtledemo,ensurepip,site-packages,lib2to3} lib/{tcl*,tk*,itcl*,thread*,pkgconfig,Tix*} Lib/{test,idlelib,tkinter,turtledemo,ensurepip,site-packages,lib2to3} tcl DLLs/{tcl*,tk*,_tkinter*} bin/{pip*,idle*,pydoc*,2to3*} Scripts)
 W=$(mktemp -d); unzip -q "$ZIG" -d "$W"; mkdir -p "$T/zig"; mv "$W"/ziglang/lib "$W"/ziglang/LICENSE "$W/ziglang/zig$E" "$T/zig/"; rm -rf "$W"; chmod 755 "$T/zig/zig$E"
-(cd "$T/zig/lib/libc" && rm -rf wasi && case $OS in linux) rm -rf mingw darwin; rm -rf include/any-windows* include/*darwin* include/*macos*;; windows) rm -rf darwin glibc musl; find include -mindepth 1 -maxdepth 1 ! -name 'any-windows*' ! -name 'x86_64-windows*' -exec rm -rf {} +;; macos) rm -rf mingw glibc musl; find include -mindepth 1 -maxdepth 1 ! -name '*darwin*' ! -name '*macos*' -exec rm -rf {} +;; esac)
+PHONE="! -name generic-musl ! -name aarch64-linux-musl ! -name aarch64-linux-any ! -name any-linux-any"   # for the Android app (make_game.py --target android)
+(cd "$T/zig/lib/libc" && rm -rf wasi && case $OS in linux) rm -rf mingw darwin; rm -rf include/any-windows* include/*darwin* include/*macos*;; windows) rm -rf darwin glibc; find include -mindepth 1 -maxdepth 1 ! -name 'any-windows*' ! -name 'x86_64-windows*' $PHONE -exec rm -rf {} +;; macos) rm -rf mingw glibc; find include -mindepth 1 -maxdepth 1 ! -name '*darwin*' ! -name '*macos*' $PHONE -exec rm -rf {} +;; esac)
 mkdir -p "$T"/musashi/{tools,config} "$T"/ps2xRuntime/{include/runtime,src/lib/vu}
-for f in make_game from_disc extract_dlls dll_build link_dll add_overlay vu1gen; do cp "$R/musashi/tools/$f.py" "$T/musashi/tools/"; done
+for f in make_apk make_game from_disc extract_dlls dll_build link_dll add_overlay vu1gen; do cp "$R/musashi/tools/$f.py" "$T/musashi/tools/"; done
 cp "$R"/musashi/config/{SLUS-20983.toml,SLUS-20983.dllB.toml,functions.csv.gz} "$T/musashi/config/"
 cp -r "$R/ps2xRuntime/gamelib" "$T/ps2xRuntime/"
 cp "$R"/ps2xRuntime/include/{ps2_runtime.h,ps2_runtime_macros.h} "$T/ps2xRuntime/include/"
 cp "$R"/ps2xRuntime/include/runtime/{ps2_address.h,ps2_memory.h,ps2_vu1.h} "$T/ps2xRuntime/include/runtime/"
 cp "$R"/ps2xRuntime/src/lib/vu/{vu1_compiled_common.h,vu1_compiled_v2.h} "$T/ps2xRuntime/src/lib/vu/"
-[ "$OS" != macos ] || cp "${SSE2NEON:?path of sse2neon.h}" "$T/sse2neon.h"
+cp "${SSE2NEON:?path of sse2neon.h}" "$T/sse2neon.h"   # Macs with Apple Silicon, and the Android app
+mkdir -p "$T/android"; cp "${ANDROID_APP:?the empty app: UNSIGNED=1 android/build-apk.sh}" "$T/android/app.apk"
 cp "$R/LICENSE" "$DOC/licences/Musashi port and PS2Recomp (GPL).txt"; cp "$R/ps2xRuntime/third_party/fidelityfx/LICENSE.txt" "$DOC/licences/AMD FidelityFX SDK (MIT).txt"
 cp "$R/ps2xRuntime/launcher/licences/"* "$DOC/licences/" 2>/dev/null || true; cp "$T/zig/LICENSE" "$DOC/licences/Zig (MIT).txt"
 cp "$R/ps2xRuntime/launcher/Read me - $OS.txt" "$DOC/Read me.txt"
@@ -42,5 +44,6 @@ fi
 # ---- nothing from the game
 bad=$(find "$OUT" -iname "*.iso" -o -iname "SLUS_*" -o -iname "*.irx" -o -iname "*.pak" -o -name "vu?c_*" -o -name "*_0x[0-9a-f]*.cpp" -o -name "musashi_game*" -o -name "mc0"); [ -z "$bad" ] || { echo "GAME FILES: $bad"; exit 1; }
 P="$OUT/Musashi$E"; [ "$OS" = macos ] && P="$A/MacOS/Musashi"
-if grep -aqE "FUN_00[0-9a-f]{6}_0x|entry_00[0-9a-f]{6}_0x|ps2xDllRegister_Boss" "$P"; then echo "GAME CODE in $P"; exit 1; fi
+W=$(mktemp -d); unzip -q "$T/android/app.apk" -d "$W"; cp "$P" "$W/program"
+if grep -raqE "FUN_00[0-9a-f]{6}_0x|entry_00[0-9a-f]{6}_0x|ps2xDllRegister_Boss" "$W" || [ -n "$(find "$W" -name "*.pak" -o -name "*musashi_game*")" ]; then echo "GAME CODE in the program or the Android app"; exit 1; fi; rm -rf "$W"
 echo "$OS: $(du -sh "$OUT" | cut -f1), no game files"

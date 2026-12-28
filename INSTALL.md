@@ -128,11 +128,27 @@ cd ~/musashi-port
 
 ## Android
 
-Experimental, and not run on a device yet. A phone cannot build the game: the app is made on a computer. First run the script for your
-computer as above, because it turns your disc into code. Then follow [android/README.md](android/README.md). You need the Android
-SDK and NDK for it and some experience with them.
+The launcher on your computer makes the Android app for you, from your own disc. A phone cannot do that by itself.
 
-<a name="first-start"></a>
+1. Install the game on your computer with the launcher, as above.
+2. In the launcher, open the last page, **Android**, and press **Make the Android app**. It takes about as long as the first
+   installation. You can stop it: it goes on from there the next time.
+3. Press **Open the folder**. The folder `Musashi for Android` has all the phone needs: the app, your disc image and the
+   HD textures if you installed them.
+4. Connect the phone with a USB cable, choose **File transfer** on it, and copy the whole folder into its folder `Download`.
+5. On the phone, open **Files > Download > Musashi for Android** and tap `Musashi.apk`. Allow the installation when Android
+   asks. If Play Protect warns: **Install anyway**. The app does not come from the store.
+6. Open Musashi, tap **Find it for me** and allow access to the files. Then tap **Install**.
+7. HD textures: press **HD textures** in the app. It finds them in the same folder.
+8. When the game runs, delete the folder in `Download`.
+
+You need Android 10 or newer, a 64 bit phone or tablet with Vulkan 1.1, and 5 GB free while installing (8 GB with HD textures).
+Slow? On the page Video: Internal resolution at its lowest, Upscaling FSR 3, Frame generation "30 to 60".
+
+A newer launcher: open the page and press **Make it again**, then install the new app over the old one. Your saves stay.
+Keep the file `game/android.key`: Android accepts a newer app only if it was made with the same key.
+
+From the source, without the launcher: [android/README.md](android/README.md).
 
 ## Using it
 

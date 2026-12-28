@@ -815,3 +815,8 @@ French, German, Spanish, Italian from the player's own European disc (SLES-53521
 - `ps2xRuntime/launcher/menu` is drawn by `musashi/tools/launcher_art.py`; nothing comes from the game. `pack_launcher.sh` stops when it finds anything of the game.
 - HD textures: `ps2x_textures.inl` takes a stored .zip or new.pak from the player's computer. Nothing is downloaded.
 - Tests: `Launcher test.bat` logic: `Musashi.exe --setup` with PS2X_LIVE_SNAP, `dropreq`, `uireq`, `texreq`.
+
+## Android app from the launcher (2026-12-28)
+- Page "Android" (ps2x_android_maker.inl) -> tools/make_apk.py: make_game.py --target android (Zig, aarch64-linux-musl, x18 reserved, 16 KB pages, linked against empty stand-ins for libc.so/libm.so: only strstr is taken from the phone), then the empty app (tools/android/app.apk) + library + languages.pak, signed in plain Python (APK Signature Scheme v2, RSA 2048, key kept in game/android.key).
+- Checked: apksigner verifies it; the library was loaded by a small ELF loader under qemu-aarch64 and ps2xGameOpen accepts the app's structure sizes (1648/664/48). Never run on a phone yet.
+- pack_launcher.sh must keep Zig's musl headers for this (PHONE).

@@ -236,7 +236,7 @@ namespace ps2xsetup
         for (const NeededFile &f : kFiles)
             if (fs::file_size(dir / "disc" / f.name, ec) != f.size || ec)
                 return false;
-#if defined(PS2X_GAME_LIBRARY)
+#if defined(PS2X_GAME_LIBRARY) && !defined(__ANDROID__)
         if (!fs::is_regular_file(ps2xbuild::gameFile(dir), ec))
             return false;
 #endif
@@ -304,7 +304,7 @@ namespace ps2xsetup
         w.at.store(0);
         w.size.store(size);
         const uint64_t disc = size + small * 8u; // small files cost more than their size
-#if defined(PS2X_GAME_LIBRARY)
+#if defined(PS2X_GAME_LIBRARY) && !defined(__ANDROID__)
         const uint64_t all = fs::is_regular_file(ps2xbuild::gameFile(dir), ec) ? disc : disc * 14u; // building takes by far the longest
 #else
         const uint64_t all = disc;
@@ -404,7 +404,7 @@ namespace ps2xsetup
                 return w.fail("The disc image could not be put in place.");
             undo.p.clear();
         }
-#if defined(PS2X_GAME_LIBRARY)
+#if defined(PS2X_GAME_LIBRARY) && !defined(__ANDROID__)
         if (all != disc)
         {
             w.stage.store(3);
@@ -781,7 +781,7 @@ namespace ps2xov
         {
             const float top = pg.panel.y + u * 3.0f;
             gameText("Musashi is ready!", Vector2{mid, top + u * 0.3f}, u * 1.6f, 0.5f, gold, true);
-#if defined(PS2X_GAME_LIBRARY)
+#if defined(PS2X_GAME_LIBRARY) && !defined(__ANDROID__)
             static const char *const kDone[3] = {"Disc image read from start to end", "Game files unpacked and checked", "Game built for this computer"};
 #else
             static const char *const kDone[3] = {"Disc image read from start to end", "Game files unpacked and checked", "Memory cards ready"};

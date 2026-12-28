@@ -7,15 +7,21 @@
 
 namespace ps2xov
 {
+#if defined(PS2X_GAME_LIBRARY) && !defined(__ANDROID__)
+#define PS2X_ANDROID_PAGE 1 // the player's own app is made here (ps2x_android_maker.inl)
+    enum LauncherPage { L_PLAY, L_VIDEO, L_CONTROLS, L_CHEATS, L_MODS, L_LANG, L_ANDROID, L_PAGES };
+    static const char *const kLauncherTabs[L_PAGES] = {"Play", "Video", "Controls", "Cheats", "Mods", "Languages", "Android"};
+#else
     enum LauncherPage { L_PLAY, L_VIDEO, L_CONTROLS, L_CHEATS, L_MODS, L_LANG, L_PAGES };
     static const char *const kLauncherTabs[L_PAGES] = {"Play", "Video", "Controls", "Cheats", "Mods", "Languages"};
+#endif
     static const int kVideoRows[] = {I_TEX, I_MODE, I_RES, I_ASPECT, I_INTERNAL, I_SSAA, I_FILTER, I_HUD, I_BLUR, I_VSYNC, I_FGEN, I_FGKIND, I_FPS};
     static constexpr int kVideoCount = static_cast<int>(sizeof(kVideoRows) / sizeof(kVideoRows[0]));
 
     struct Launcher
     {
         Texture2D title{}, soft{};
-        int page = L_PLAY, sel[L_PAGES] = {1, 0, 0, 0, 0, 0}; // Play is chosen
+        int page = L_PLAY, sel[L_PAGES] = {1}; // Play is chosen
         float deep = 0.0f;                              // 0: the first page's sharp picture, 1: the soft one
         bool canUndo = false;
         bool again = false; // anti-aliasing was off when the graphics engine started: it can only be had by starting anew
@@ -344,12 +350,29 @@ namespace ps2xov
     static void texturesAsk();
     static void texturesWork();
     static bool texturesFresh();
+#if defined(PS2X_ANDROID_PAGE)
+    static void launcherAndroidPage();
+    static int androidRows();
+    static void androidFire(int row);
+    static void androidStop();
+#endif
 
     // ---- what the player does. Returns 1: start the game, 2: leave, 0: go on.
-    static int launcherRows() { return g_la.page == L_PLAY ? 3 : g_la.page == L_VIDEO ? kVideoCount + 1 : g_la.page == L_CONTROLS ? 1 : g_la.page == L_LANG ? languageRows() : std::max(1, g_la.page == L_MODS ? modCount() : cheatCount()); }
+    static int launcherRows()
+    {
+#if defined(PS2X_ANDROID_PAGE)
+        if (g_la.page == L_ANDROID)
+            return androidRows();
+#endif
+        return g_la.page == L_PLAY ? 3 : g_la.page == L_VIDEO ? kVideoCount + 1 : g_la.page == L_CONTROLS ? 1 : g_la.page == L_LANG ? languageRows() : std::max(1, g_la.page == L_MODS ? modCount() : cheatCount());
+    }
 
     static void launcherChange(int row, int dir)
     {
+#if defined(PS2X_ANDROID_PAGE)
+        if (g_la.page == L_ANDROID)
+            return; // buttons only: launcherFire
+#endif
         if (g_la.page == L_CHEATS)
         {
             if (row < cheatCount())
@@ -383,6 +406,13 @@ namespace ps2xov
 
     static int launcherFire(int row)
     {
+#if defined(PS2X_ANDROID_PAGE)
+        if (g_la.page == L_ANDROID)
+        {
+            androidFire(row);
+            return 0;
+        }
+#endif
         if (g_la.page == L_PLAY)
         {
             if (row == 1)
@@ -495,7 +525,12 @@ namespace ps2xov
         }
         if (fire)
         {
-            if (g_la.page == L_PLAY || (g_la.page == L_LANG && rows == 2))
+#if defined(PS2X_ANDROID_PAGE)
+            const bool beside = g_la.page == L_PLAY || g_la.page == L_ANDROID || (g_la.page == L_LANG && rows == 2);
+#else
+            const bool beside = g_la.page == L_PLAY || (g_la.page == L_LANG && rows == 2);
+#endif
+            if (beside)
                 sel = std::max(0, std::min(rows - 1, sel + (dir == -1 ? -1 : dir == 1 ? 1 : 0)));
             else if (g_la.page == L_LANG && (dir == 1 || dir == -1))
                 ; // a language is chosen with OK
@@ -538,6 +573,10 @@ namespace ps2xov
             launcherCheatsPage();
         else if (g_la.page == L_LANG)
             launcherLanguagePage();
+#if defined(PS2X_ANDROID_PAGE)
+        else if (g_la.page == L_ANDROID)
+            launcherAndroidPage();
+#endif
         else
             launcherModsPage();
         if (dark > 0.0f)
@@ -606,6 +645,9 @@ namespace ps2xov
             liveSnap(nullptr);
             EndDrawing();
         }
+#if defined(PS2X_ANDROID_PAGE)
+        androidStop(); // goes on where it was the next time
+#endif
         SetMouseCursor(MOUSE_CURSOR_DEFAULT);
         if (g_la.title.id)
         {

@@ -10,6 +10,7 @@ The game is not in here. You need your own copy: a disc image (.iso) of the Amer
 
 You need: a graphics card with a current Vulkan driver, 4 GB of memory, 7 GB free while building.
 Remade textures: "HD textures" on the page Video takes a texture pack from your computer.
+Android: the page "Android" makes an app for your own phone or tablet from your disc (Android 10 or newer).
 Something wrong? The files in the folder "logs" say what happened.
 If VCRUNTIME140.dll or MSVCP140.dll is missing: https://aka.ms/vs/17/release/vc_redist.x64.exe
 

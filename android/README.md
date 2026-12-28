@@ -1,5 +1,9 @@
 # Android runner
 
+Players do not need any of this: the launcher's page "Android" makes the app from the player's disc (`musashi/tools/make_apk.py`).
+The app it starts from has no game code: built with `-DPS2X_GAME_LIBRARY=ON`, packed with `UNSIGNED=1 ./build-apk.sh ...` and the
+pictures of `ps2xRuntime/launcher/menu`. The game library goes in beside it as `lib/arm64-v8a/libmusashi_game.so`.
+
 ## Requirements
 
 - Android Studio (recommended) or a local Gradle 8.7+ / JDK 17 install

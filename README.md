@@ -16,7 +16,7 @@ it, textures, music or saves. Not affiliated with Sony or Square Enix.
 - mods by GAME-BOZZA and cheats, switched while playing
 - FSR 1, 2 and 3 on every system, FSR 4 on Windows with a card that supports it; frame generation (built-in or AMD FSR 3): 60 to 120 or 30 to 60
 - replacement texture packs (tools only, packs are not included)
-- buttons on the screen for Android
+- buttons on the screen for Android; the launcher makes the app from your disc
 - many runtime fixes: video, sound, memory card, timing, controllers
 
 ## Platforms

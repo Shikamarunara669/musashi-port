@@ -56,7 +56,7 @@ def key(path):
 # ---- the .apk
 def write_apk(app, lib, extra, out, k, cert, spki, tell):
     """Everything of the empty app as it is, the library (packed), extra files for the app's folder; then the signature."""
-    src = zipfile.ZipFile(app); names = [i for i in src.infolist() if not i.filename.startswith('META-INF/') and i.filename != 'assets/files.txt' and i.filename not in [LIB] + ['assets/' + n for n, _ in extra]]; table = []
+    src = zipfile.ZipFile(app); names = [i for i in src.infolist() if not i.filename.endswith('/') and not i.filename.startswith('META-INF/') and i.filename != 'assets/files.txt' and i.filename not in [LIB] + ['assets/' + n for n, _ in extra]]; table = []
     with open(out + '.part', 'w+b') as f:
         def add(name, method, crc, size, packed, blocks, align=1):
             at = f.tell(); n = name.encode(); pad = -(at + 30 + len(n)) % align

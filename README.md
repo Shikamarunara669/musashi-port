@@ -25,7 +25,7 @@ it, textures, music or saves. Not affiliated with Sony or Square Enix.
 | Windows 10/11, x64 | played and measured at 60 fps (RX 7900 XT) | clang-cl from the Visual Studio Build Tools |
 | Linux, x64 | builds, the launcher too; checked without a real graphics card | clang 18, FFmpeg |
 | macOS, Apple Silicon | earlier versions played on an M1; the current code compiles for it | MoltenVK |
-| Android 10+, arm64 | experimental, not yet run on a device | NDK r28c, OpenGL ES 3 + Vulkan |
+| Android 10+, arm64 | experimental, not yet run on a device, expect a release soon, i'm working on it. | NDK r28c, OpenGL ES 3 + Vulkan |
 
 **How to install: [INSTALL.md](INSTALL.md).** The launcher in the [releases](https://github.com/Shikamarunara669/musashi-port/releases) contains nothing from the game. It builds the game on
 your computer from your own disc. Finished games are not offered: they contain code made from the game.
